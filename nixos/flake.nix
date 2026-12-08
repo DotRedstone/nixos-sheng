@@ -148,6 +148,18 @@
         inherit system;
         overlays = [ shengOverlay ];
       };
+      rootfsImagePackagingCheckFor = buildSystem:
+        let buildPkgs = import nixpkgs { system = buildSystem; };
+        in buildPkgs.runCommand "sheng-rootfs-image-packaging-check" {
+          nativeBuildInputs = [ buildPkgs.fakeroot buildPkgs.e2fsprogs ];
+        } ''
+          mkdir -p fixture/scripts
+          cp ${../build-nixos-rootfs.sh} fixture/build-nixos-rootfs.sh
+          cp ${../scripts/sheng-rootfs-image.sh} fixture/scripts/sheng-rootfs-image.sh
+          cp ${../scripts/test-sheng-rootfs-image.sh} fixture/scripts/test-sheng-rootfs-image.sh
+          bash fixture/scripts/test-sheng-rootfs-image.sh
+          touch "$out"
+        '';
       # The release outputs target aarch64-linux. Keep this host-side cross
       # entry separate so maintainers can prove the firmware build on x86_64
       # without changing device packages or image outputs.
@@ -361,6 +373,7 @@
       packages.x86_64-linux.shengUbootRawFastbootProbeBootimg = ubootRawFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
 
+      checks.x86_64-linux.rootfsImagePackaging = rootfsImagePackagingCheckFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiShengDtsPreflight = ubootShengDtsPreflightFor "x86_64-linux";
       checks.x86_64-linux.shengUbootAndroidBootimg = ubootAndroidBootimgFor "x86_64-linux";
@@ -369,6 +382,7 @@
       checks.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
 
       checks.${system} = {
+        rootfsImagePackaging = rootfsImagePackagingCheckFor system;
         shengUbootEfiPreflight = pkgs.sheng-uboot-efi-preflight;
         shengUbootEfiShengDtsPreflight = pkgs.sheng-uboot-efi-sheng-dts-preflight;
         shengUbootAndroidBootimg = pkgs.sheng-uboot-android-bootimg;
