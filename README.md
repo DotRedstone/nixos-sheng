@@ -287,6 +287,15 @@ Build and copy the rootfs image into `out/nixos-sheng-*.img`:
 ./build-nixos-rootfs.sh
 ```
 
+The wrapper runs without root privileges. The raw ext4 image and exported image
+must have a byte length equal to the ext4 block count multiplied by 4096.
+The Nix tree is owned by root, except the store directory itself
+(`0:30000`); CI checks every inode under `/nix` on a read-only mount.
+An explicit `IMAGE_SIZE` is rounded up to 4096 bytes and validated before the
+final filename is published. Run the host-native packaging regression check
+with `nix build ./nixos#checks.x86_64-linux.rootfsImagePackaging --no-link`
+on x86_64 (use `aarch64-linux` on ARM64).
+
 `fullRootfsImage` is kept as a compatibility alias for older commands. It points
 to the same Mobile NixOS generated rootfs as `mobileRootfsImage`.
 

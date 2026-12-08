@@ -251,6 +251,13 @@ nix build ./nixos#mobileFastbootImages -o out/mobile-fastboot
 ./build-nixos-rootfs.sh
 ```
 
+包装脚本无需 root 权限运行。原始 ext4 和导出镜像均须满足实际字节数等于
+ext4 块数乘以 4096；`/nix` 树的属主为 root，只有 store 目录本身为
+`0:30000`。CI 在只读挂载中检查整个 Nix 树。显式 `IMAGE_SIZE` 向上按
+4096 字节对齐，校验通过后才生成最终文件名。在 x86_64 主机上运行
+`nix build ./nixos#checks.x86_64-linux.rootfsImagePackaging --no-link`
+执行打包回归测试（ARM64 使用 `aarch64-linux`）。
+
 保留了 `fullRootfsImage` 作为旧命令的兼容别名。它与 `mobileRootfsImage` 指向同一个 Mobile NixOS 生成的 rootfs。
 
 ## 刷机指南

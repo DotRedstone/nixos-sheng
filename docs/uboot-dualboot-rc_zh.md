@@ -81,6 +81,22 @@ v4 启动链须保留与设备匹配的 `vendor_boot_b`、`dtbo_b`、`init_boot_
 配套分区备份；不要关闭验证或随意修改版本、DTBO、slot 元数据。legacy v0 直启
 探针使用不同的 gzip/DTB 和 ramdisk 布局，不是该 v4 修复的单变量对照。
 
+### RootFS 打包验收
+
+device-lab 已确认早期候选的 U-Boot、ESP、pd-mapper 和 Type-C 路径可用，
+但旧 rootfs 存在构建用户属主污染和块大小不对齐的问题。原始 CI 镜像的
+`/nix`、store 项和 profile 链接为 `1000:100`；其文件长度为 6,853,591,007
+字节，而 ext4 有效长度为 6,853,586,944 字节。前者导致 NetworkManager
+拒绝插件（与 issue #30 的症状吻合）、logrotate 和 Home Manager 失败；
+后者导致 Fastboot 无法正确处理镜像。
+
+新构建在 fakeroot 会话内生成 ext4，按 4 KiB 向上对齐估算容量，并在
+CI 只读挂载中检查完整 Nix 树属主及文件长度。旧镜像不得用于复测或发布。
+从修复后的分支重建 rootfs；若当前 boot 与 ESP 仍使用完全匹配的内核闭包，
+本次修复仅需更新 `linux`，不改变 `boot_b`、ESP 及配套 DTBO。
+下一轮重点复测 Fastboot 刷写、NetworkManager Wi-Fi 管理和联网、
+logrotate、Home Manager 与 Nix DB 访问。构建检查不替代实机验证。
+
 ## device-lab 顺序和回退
 
 1. 确认设备为 sheng、实际 A/B 槽、各分区容量和 GPT，备份 `boot_b`、`dtbo_b`、
