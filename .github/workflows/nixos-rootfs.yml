@@ -168,11 +168,31 @@ jobs:
             }
           done
 
+      - name: Record rootfs provenance
+        run: |
+          set -euo pipefail
+          case "${{ inputs.rootfs_flake_attr }}" in
+            mobileRootfsImageGnome) configuration=sheng ;;
+            mobileRootfsImage) configuration=sheng-minimal ;;
+            *) exit 1 ;;
+          esac
+          printf '%s\n' "$GITHUB_SHA" > out/rootfs.source-revision
+          nix eval --no-write-lock-file --raw \
+            "./nixos#nixosConfigurations.${configuration}.config.boot.kernelPackages.kernel.outPath" \
+            > out/rootfs.kernel.store-path
+          echo >> out/rootfs.kernel.store-path
+          (cd out && sha256sum nixos-sheng-*.img > rootfs.sha256)
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: nixos-sheng-rootfs-${{ github.event.inputs.rootfs_flake_attr }}
-          path: out/nixos-sheng-*.img
+          path: |
+            out/nixos-sheng-*.img
+            out/rootfs.source-revision
+            out/rootfs.kernel.store-path
+            out/rootfs.sha256
+          if-no-files-found: error
           retention-days: 14
 
       - name: Create release
