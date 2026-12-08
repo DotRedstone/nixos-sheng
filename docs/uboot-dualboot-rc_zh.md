@@ -1,0 +1,100 @@
+# Sheng U-Boot 双系统候选版验收指南
+
+## 范围与发布状态
+
+候选基线为 `sheng@9d7d2c8`，整合历史实验 `314df47` 的 U-Boot 固件、独立
+ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线 rfkill 提前加载、
+无线及桌面并行、pd-mapper 解压路径和 iio-sensor-proxy 关机超时修复。
+固定 Linux 7.3.0 `125eb0c0bfb52e1ce3e15c1b8c976031fba09501`，U-Boot
+固定官方 `a06e89ab05eaa2b8344d521319399333cd760ae5`；其余 flake input 不变。
+不包含其他系统的新适配、图形 Live 或 RAM Installer。独立 RAM storage recovery
+仅提供离线分区维护环境，不是安装器，不会自动改写磁盘。
+
+历史[实验记录](uboot-efi-experiment_zh.md)中的无白闪、充电、Android 直启结果属于
+此前构建，不能外推至本候选。当前分支不得视为已发布版本，正式发布前须完成下列
+构建和实机验收，并解决或明确接受硬件回归。
+
+## 内核与用户态兼容性
+
+| 项目 | 源码审计 | 候选处理及验收 |
+| --- | --- | --- |
+| 显示 | 固定显示时钟接管修订 | 冷启动及两个菜单交接无白闪需复测 |
+| Wi-Fi | rfkill、ATH12K 配置保留；主线服务未改动 | 冷启动 2.4/5 GHz、rfkill、联网、桌面并行 |
+| 传感器 | 主线 pd-mapper 路径和 iio-sensor-proxy 超时修复保留 | SSC、转屏、关机耗时与失败单元 |
+| 指纹 | QCOMTEE、TEE、UFS BSG 配置存在；缺少 FPC1552 资源驱动及对应设备树节点 | FPC1553 服务与唤醒解锁默认关闭；保留模块源码。恢复支持需独立移植和实测 |
+| 触控与笔 | 有 `nt36532e_ts` 原生输入模块，但无 `/proc/nvt_thp_{stream,raw,stylus}` 接口 | 默认关闭 THP 用户态处理器避免循环启动失败；保留原生输入与蓝牙笔状态服务，测试触点/压力/倾斜/悬停 |
+| 音频 | DTS 声卡模型 Xiaomi-Pad6SPro、六个 CS35L43 前缀、WCD9380 与 UCM2 静态匹配；相关 Kconfig 保留 | 核对实际 ALSA mixer、耳机/扬声器、录音及待机；不能仅凭名称认定兼容 |
+| MiPPS | 固定内核无 `request_vdm_cmd` 和 Xiaomi 私有认证接口 | 保留带 sysfs 条件的服务及 USB device-role 恢复；不承诺私有快充，验证普通 PD 和离线充电 |
+| 模块 | 7.1.8 配置模板用于 7.3.0 effective Kconfig，旧 FPC1552 门禁移除 | 核对构建后的配置、模块版本及 rootfs 文件，不能混用旧内核模块 |
+
+## 同一提交构建
+
+在 x86_64 主机运行：
+
+```sh
+python3 -B scripts/test-sheng-android-rom-config.py
+nix flake show ./nixos --no-write-lock-file
+nix build ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
+  --no-write-lock-file -o out/rc-uboot
+```
+
+在原生 aarch64 CI 或构建机，从同一干净提交构建：
+
+| 目标 | 输出/附件 | 部署用途 |
+| --- | --- | --- |
+| `shengUbootAndroidDirectV4ProbeBootimg` | 单文件 Android v4 镜像 / `sheng-u-boot-android-direct-v4-boot_b-experimental` | `boot_b`，须先验证该设备 ABL 对镜像头的兼容性 |
+| `shengUbootEfiEsp` | `esp/` 文件树及 manifest / `sheng-uboot-efi-esp` | `linux-boot` FAT ESP；不是可直接 fastboot flash 的磁盘镜像 |
+| `mobileRootfsImage` 或 `mobileRootfsImageGnome` | `rootfs.img` 或 CI `nixos-sheng-*.img` | `linux`，二选一，GNOME 镜像需核对容量 |
+| `mobileAndroidBootimg` | `boot_sheng_nixos.img` 和匹配模块 / `sheng-mobile-nixos-boot` | 启动对应新 rootfs 的临时传统引导及兜底 |
+| `shengUbootStorageRecoveryBootimg` | RAM-only recovery | 仅在确需存储维护时构建，禁止当安装器或持久 boot 镜像 |
+
+对应 workflow：Build Sheng U-Boot EFI boot image、Build Sheng U-Boot EFI payload、
+Build NixOS RootFS、Build Sheng Kernel、Check Public Flake；存储恢复按需单独运行。
+在分支手动触发并保持 skip_release=true；现有正式 release 打包流程针对旧启动链，
+本候选不触发 tag 或发布。各附件先核对 `source-revision`，再核对 SHA-256：
+
+```sh
+scripts/sheng-verify-efi-artifacts.sh /path/to/direct-v4-artifact /path/to/esp-artifact <commit-sha>
+# 在 rootfs artifact 目录
+sha256sum -c rootfs.sha256
+```
+
+核对 `rootfs.source-revision` 与目标提交一致，比较 `rootfs.kernel.store-path`、
+传统 boot 附件中的 `kernel.store-path` 和 ESP 的 `EFI/NixOS/*/kernel.store-path`；
+三者必须完全一致。检查 rootfs 的有效模块、固件和 ext4 完整性，保留已知可启动的
+旧 boot/rootfs 配对。默认 v4 产物的 Android header os_version 为 0；构建成功不保证
+每个 ROM/ABL 接受该头。若目标设备 ABL 不接受，先停止刷写并另行验证设备对应的
+镜像封装，不能将历史实机结果或其他 ROM 的版本字段直接套用。
+
+## device-lab 顺序和回退
+
+1. 确认设备为 sheng、实际 A/B 槽、各分区容量和 GPT，备份 `boot_b`、`dtbo_b`、
+   ESP、rootfs/用户数据及 GPT。确认 Android A 能原生启动及可回 ABL fastboot。
+   不触碰 A 槽镜像、`userdata`、`super`、固件分区。
+2. 仅在已具备独立 `linux-boot` FAT ESP 的设备继续；不存在时须另行审核 GPT、
+   离线 ext4 缩容和备份。历史 `sheng-create-efi-esp.sh` 绑定当时唯一分区布局，
+   不是通用安装脚本，禁止在不同设备布局盲用。
+3. 由原生 Android A 采集配置，随后回到 B 槽 NixOS。按
+   [ROM 配置指南](uboot-android-rom-profile_zh.md)核对 A/B DTBO 和镜像范围。
+   只有 B 槽 DTBO 全空且脚本明确通过保护检查时才考虑带备份的准备操作；
+   不执行旧安装指南中的 `fastboot erase dtbo_b`。
+4. 经授权刷入匹配 rootfs 到 `linux`。通过对应传统 Mobile NixOS boot 镜像启动新
+   rootfs，确认 `uname -r`、系统闭包与模块匹配。安装 ESP 时必须在运行匹配内核的
+   新系统中执行 `sudo sheng-efi install /path/to/esp`，并查看 `sheng-efi status`；
+   不覆盖整块 `linux-boot`。已有旧载荷及 Android 配置应备份并保留。
+5. 在新 rootfs 中完成 ROM 配置安装，再核对 ESP manifest、默认项、B 槽备份及
+   Android v4 封装接受性。仅经 device-lab 明确授权后刷候选 `boot_b` 并启动 B 槽。
+6. 验收开机和普通重启、U-Boot 双系统菜单（默认 NixOS、15 秒、实体键）、
+   EFI 世代选择/长按、内核交接无白闪、stage-2 以及同内核世代增删和回退；
+   关机插墙充跳过两级菜单、拔线/电源键和 USB 连接下 Fastboot 重启；
+   Android A 桌面与 ADB、`sys.boot_completed=1`、`ro.boot.slot_suffix=_a`，
+   核对 ABL 活动槽仍为 B 并重启回 NixOS。直启不执行 AVB，不能用 ROM 后报状态
+   认定通过 AVB。验证恢复键及 `sheng-reboot-bootloader`。
+7. 记录 `systemctl is-system-running`、`systemctl --failed`、`uname -r`、
+   `bootctl --esp-path=/boot list`、`sudo sheng-efi status`、`iw dev`、
+   `rfkill list`、`/sys/class/typec`、SSC 及音频实测。核对实际硬件回归和关机耗时。
+
+无法进入系统时，由 ABL fastboot 恢复已知可启动的同代传统 boot 镜像。
+若回退到旧 7.1.8 系统，必须同时恢复其匹配 rootfs，不能仅回刷旧 boot；必要时从
+离线环境恢复 ESP 备份、经核对后恢复 DTBO。仅当当前内核仍与旧 EFI 载荷匹配时
+才使用 `sheng-efi rollback`。任何回退都不应清空 Android A 或 userdata。

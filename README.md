@@ -6,7 +6,7 @@ Mobile NixOS port for the Xiaomi Pad 6S Pro 12.4 (`sheng`,
 Qualcomm SM8550).
 
 ![Device](https://img.shields.io/badge/device-Xiaomi%20Pad%206S%20Pro%2012.4-blue)
-![Kernel](https://img.shields.io/badge/kernel-7.1.8-blueviolet)
+![Kernel](https://img.shields.io/badge/kernel-7.3.0%20RC-blueviolet)
 ![NixOS](https://img.shields.io/badge/NixOS-Mobile%20NixOS-5277c3)
 ![License](https://img.shields.io/badge/license-MIT%20%2B%20third--party%20terms-orange)
 
@@ -15,9 +15,20 @@ the Mobile NixOS Android boot flow: a `boot.img` for the inactive Android slot
 and a Mobile NixOS generated ext4 rootfs image for the dedicated `linux`
 partition.
 
-## U-Boot / EFI experiment
+## U-Boot / EFI release candidate
 
-Device tests booted NixOS 7.3.0 and short independent rootfs probes for Alpine 3.24.3 and Debian 13 from the U-Boot / EFI menu. Android 16 booted through ABL slot A but is not in that menu; full multi-OS installation remains unverified, and the experimental image has not been formally released. See [experimental PR #51](https://github.com/DotRedstone/nixos-sheng/pull/51).
+Experimental U-Boot now reads a dedicated `linux-boot` ESP from slot B and
+offers NixOS generations through systemd-boot. Earlier 7.3.0 candidates passed persistent boot, warm reboot, disconnected cold
+boot, powered-off charger insertion into the battery UI, Volume Up + Power into
+TWRP, and restoration of the original B-slot image with a full partition hash
+check. The latest charger test reached the battery UI without showing U-Boot or
+EFI menus. A scoped Linux display clock fix removed
+the EFI handoff flash in repeated device runs; release validation remains.
+U-Boot directly booted the installed Android A image; ADB reported
+`sys.boot_completed=1` and Fastboot still reported slot B. Alpine and Debian
+have only passed short EFI PID 1 probes. This branch integrates the dual-boot release candidate, not a published release.
+See the [RC build and device acceptance guide](docs/uboot-dualboot-rc_zh.md) for paired artifacts, hardware regressions and rollback. See the [EFI experiment record](docs/uboot-efi-experiment_zh.md)
+and [multiboot roadmap](docs/uboot-multiboot-roadmap_zh.md).
 
 If this project helps you, or if you simply want to see NixOS become more real
 on mobile devices, please consider giving the repository a star. It helps other
@@ -40,11 +51,10 @@ stage-1 to stage-2 handoff; the charging loop is the actual rounded battery UI.
 - Flashable Android `boot_b` image plus dedicated `linux` rootfs image
 - Desktop-neutral public flake constructor for private dotfiles repositories
 - Optional GNOME image with touch keyboard, rotation, and cover handling
-- Stage-1 NixOS generation menu controlled by volume and power keys
+- Stage-1 generation menu on the stable boot path; experimental U-Boot/EFI generation selection
 - Android-style offline charging with a framebuffer battery UI and power-key controls
-- Working Wi-Fi, USB-C role/OTG, SSC sensors, RAW camera capture, and MiPPS
-  fast-charging authentication
-- Integrated NT36532E THP touch/stylus and FPC1553 fingerprint support
+- Wi-Fi, USB-C role/OTG, SSC sensors and RAW camera capture verified on earlier builds
+- Native NT36532E input; THP and FPC1553 are disabled by default on the RC kernel
 
 ## Status
 
@@ -52,6 +62,9 @@ The first public release is available from
 [GitHub Releases](https://github.com/DotRedstone/nixos-sheng/releases/latest).
 Some hardware remains partially supported; review the status table and known
 issues before flashing.
+This candidate pins Linux 7.3.0 at `125eb0c` for the display-clock handoff fix.
+The hardware status below describes earlier verified builds unless marked RC;
+this integrated candidate has not passed the same device acceptance.
 
 | Area | Status | Notes |
 | --- | --- | --- |
@@ -66,9 +79,9 @@ issues before flashing.
 | Audio | Partially working | ALSA playback/capture PCM and the userspace path are integrated; repeat playback, recording, and controlled tuning tests are still needed on the release image |
 | Cameras | Partially working | front/rear RAW10 frames captured; libcamera, auto exposure, and desktop camera app need integration |
 | Sensors | User-space working | accelerometer, proximity, ambient light, and compass work through SSC + iio-sensor-proxy D-Bus |
-| Touch and stylus | Working | NT36532E THP multitouch plus Xiaomi Focus Pen pressure, tilt, hover, and button events are verified; wider application compatibility still needs testing |
-| Fingerprint | Working | Graphical enrollment and verification work through the FPC1553 QTEE-backed private libfprint driver; screen-off wake-unlock needs long-term testing |
-| Charging | Working | Standard PD and Xiaomi MiPPS authentication work; Android-style offline charging is implemented and awaiting a complete power-off hardware cycle; actual power depends on charge state, temperature, charger, and cable and is not a guaranteed 120 W |
+| Touch and stylus | RC regression | Native NT36532E input remains; the THP procfs ABI and userspace processor are unavailable on this kernel |
+| Fingerprint | RC regression | The pinned kernel lacks the FPC1552 resource driver; FPC1553 services are disabled by default |
+| Charging | RC pending | Offline charging and standard PD require paired-image validation; the pinned kernel lacks MiPPS authentication hooks |
 
 ## Upstream Projects
 
@@ -87,7 +100,7 @@ issues before flashing.
 The kernel source is configured in `nixos/flake.nix`:
 
 ```nix
-shengKernelSrc.url = "github:DotRedstone/linux-sheng/upgrade/sheng-7.1.8";
+shengKernelSrc.url = "git+https://github.com/DotRedstone/linux-sheng?ref=codex/fix-sheng-dispcc-handoff&rev=125eb0c0bfb52e1ce3e15c1b8c976031fba09501&shallow=1";
 ```
 
 ## How Boot Works
@@ -115,9 +128,9 @@ only `nix/store` and `nix-path-registration` at the top level is expected for
 the Mobile NixOS generated rootfs: stage-1 uses that registration data to find
 the NixOS system closure and then runs its `init`.
 
-### Stage-1 Boot Generation Menu
+### Boot Generation Menus
 
-Because standard Android bootloaders cannot render GRUB or systemd-boot menus, this project implements a **custom framebuffer text menu** directly inside the `stage-1` initramfs.
+The released Android `boot_b` path cannot render a standard bootloader menu, so its `stage-1` initramfs provides a framebuffer generation menu.
 
 The menu appears briefly on every boot and automatically enters the newest
 generation after three seconds without input. Run
@@ -132,6 +145,26 @@ generation after three seconds without input. Run
   spends a long time choosing a generation.
 
 See [`docs/boot-generation-menu.md`](docs/boot-generation-menu.md) for details.
+
+The experimental U-Boot path uses a dedicated `linux-boot` ESP and lists NixOS
+generations in systemd-boot. Stage-1 enters the selected EFI generation without
+showing the stage-1 menu. On the EFI path, `sudo sheng-reboot-generation-menu`
+currently performs a normal reboot through U-Boot and systemd-boot; whether
+this command visibly presents the menu still needs on-device confirmation.
+Temporary U-Boot boots have
+selected generations 97 and 98 on the tablet; generation 99 has also passed
+persistent B-slot boot and warm reboot. The boot animation and offline-charging
+battery UI were visually
+confirmed on the experimental EFI path. Short and held volume-key presses now
+move through the EFI menu on-device. The updated U-Boot image has booted from
+`boot_b`; flashing the known-good backup and restoring the experimental image
+have been tested. Fastboot reboot without a prewritten normal-boot marker
+returned to the normal system. The current 7.3.0 candidate's device checks
+are summarized above. See
+[`docs/uboot-efi-experiment_zh.md`](docs/uboot-efi-experiment_zh.md)
+for the architecture, checks, and rollback procedure.
+The [multiboot roadmap](docs/uboot-multiboot-roadmap_zh.md) distinguishes the
+tested Android A-slot handoff from wider ROM compatibility and other-Linux boot options.
 
 ## Repository Layout
 
@@ -258,6 +291,8 @@ Build and copy the rootfs image into `out/nixos-sheng-*.img`:
 to the same Mobile NixOS generated rootfs as `mobileRootfsImage`.
 
 ## Flashing
+
+For the U-Boot candidate, follow the [RC guide](docs/uboot-dualboot-rc_zh.md). The commands below are for the legacy Mobile NixOS boot path only; do not erase `dtbo_b` for U-Boot Android direct boot.
 
 For a dual-boot test on slot `b`, keep Android on the other slot and flash only
 the inactive slot boot image plus the dedicated `linux` rootfs partition:

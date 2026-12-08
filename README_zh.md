@@ -5,15 +5,23 @@
 Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目。
 
 ![设备](https://img.shields.io/badge/device-Xiaomi%20Pad%206S%20Pro%2012.4-blue)
-![内核](https://img.shields.io/badge/kernel-7.1.8-blueviolet)
+![内核](https://img.shields.io/badge/kernel-7.3.0%20RC-blueviolet)
 ![NixOS](https://img.shields.io/badge/NixOS-Mobile%20NixOS-5277c3)
 ![许可证](https://img.shields.io/badge/license-MIT%20%2B%20third--party%20terms-orange)
 
 本仓库仅提供 NixOS 设备移植。当前维护的刷机路径是基于 Mobile NixOS 的 Android 启动流程：编译一个 `boot.img` 刷入非活动（inactive）的 Android slot，以及一个由 Mobile NixOS 生成的 ext4 rootfs 镜像刷入专门分配的 `linux` 分区。
 
-## U-Boot / EFI 实验
+## U-Boot / EFI 正式版候选
 
-实机已从 U-Boot / EFI 菜单启动 NixOS 7.3.0，以及 Alpine 3.24.3、Debian 13 的短时独立 rootfs 探针。Android 16 已通过 ABL A 槽启动，尚未接入该菜单；完整多系统安装尚未验证，实验镜像尚未正式发布。详见 [实验 PR #51](https://github.com/DotRedstone/nixos-sheng/pull/51)。
+实验性 U-Boot 已能从 B 槽读取独立的 `linux-boot` ESP，经 systemd-boot 选择 NixOS 世代。
+此前 7.3.0 候选已在实机完成持久启动、普通重启、断开电源冷启动、
+关机插墙充进入电池画面、音量加加电源键进入 TWRP，以及刷回原 B 槽镜像并核对完整分区哈希。
+最新关机充电测试未出现 U-Boot 或 EFI 菜单，直接进入电池界面；显示时钟修复候选在多次 EFI 正常启动实测中未见白闪，
+完整发布验收尚未完成。U-Boot 已直接加载现有 Android A 镜像；ADB 报告 `sys.boot_completed=1`，Fastboot 仍显示活动槽位 B。Alpine 与 Debian 仅通过短时 EFI PID 1 探针。
+本分支整合双系统候选，尚未发布。构建配对、硬件回归与验收见
+[候选版交接指南](docs/uboot-dualboot-rc_zh.md)。历史实现与证据见
+[U-Boot / EFI 实验记录](docs/uboot-efi-experiment_zh.md)，后续多系统范围见
+[路线图](docs/uboot-multiboot-roadmap_zh.md)。
 
 如果这个项目帮到了你，或者你只是想看到 NixOS 在移动设备上变得更真实，
 欢迎给仓库点一个 star。它能帮助更多 sheng 用户找到这个移植项目，也能让深夜
@@ -34,15 +42,17 @@ Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目�
 - 可刷入 Android `boot_b` 的 boot 镜像，以及专用 `linux` 分区 rootfs 镜像
 - 面向私人 dotfiles 仓库的桌面无关公开 flake 构造器
 - 可选 GNOME 镜像，集成触屏键盘、自动旋转和盖板开合处理
-- 可通过音量键和电源键操作的 stage-1 NixOS 世代菜单
-- Wi-Fi、USB-C role/OTG、SSC 传感器、RAW 相机抓取与 MiPPS 快充认证已可用
-- NT36532E THP 触控/触控笔与 FPC1553 指纹已完成实机接入
+- 稳定启动路径提供 stage-1 世代菜单；实验性 U-Boot/EFI 路径在引导器中选择世代
+- Wi-Fi、USB-C role/OTG、SSC 传感器和 RAW 相机抓取已在早期构建验证
+- 原生 NT36532E 输入；候选内核默认禁用不匹配的 THP 与 FPC1553 服务
 
 ## 当前状态
 
 首个公开版本可从
 [GitHub Releases](https://github.com/DotRedstone/nixos-sheng/releases/latest)
 下载。部分硬件仍未完全支持，刷写前请阅读下方状态表和已知问题。
+本候选固定含显示时钟接管修复的 Linux 7.3.0 修订 `125eb0c`。下表除明确标注候选版外，
+均为先前构建的实机状态；本次集成尚未完成同等实机验收。
 
 | 领域 | 状态 | 备注 |
 | --- | --- | --- |
@@ -57,9 +67,9 @@ Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目�
 | 音频 | 部分可用 | ALSA 播放/录音 PCM 与用户态链路已接入；发布镜像仍需重复播放、录音和受控音质对比 |
 | 相机 | 部分可用 | 前后摄 RAW10 实际画面已抓取；libcamera、自动曝光与桌面相机应用待完善 |
 | 传感器 | 用户态可用 | 加速度计、距离传感器、光感、指南针已通过 SSC + iio-sensor-proxy D-Bus 路径验证 |
-| 触控与触控笔 | 可用 | NT36532E THP 多点触控、压感、倾斜、悬停和 Focus Pen 按键事件已验证；应用兼容性仍需扩大测试 |
-| 指纹 | 可用 | FPC1553 已通过 QTEE 私有 libfprint 驱动完成图形化录入与验证；熄屏唤醒解锁仍需长期测试 |
-| 充电 | 可用 | 支持标准 PD 与小米 MiPPS 私有快充认证；实际功率受电量、温度、充电器和线材影响，不承诺固定 120W |
+| 触控与触控笔 | 候选版回归 | 保留原生 NT36532E 输入；缺少 THP procfs ABI，用户态处理器默认禁用 |
+| 指纹 | 候选版回归 | 固定内核缺少 FPC1552 资源驱动，默认禁用 FPC1553 服务 |
+| 充电 | 候选版待验收 | 标准 PD 和关机充电需配对实测；固定内核缺少 MiPPS 认证接口 |
 
 ## 上游项目
 
@@ -77,7 +87,7 @@ Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目�
 内核源码在 `nixos/flake.nix` 中配置：
 
 ```nix
-shengKernelSrc.url = "github:DotRedstone/linux-sheng/upgrade/sheng-7.1.8";
+shengKernelSrc.url = "git+https://github.com/DotRedstone/linux-sheng?ref=codex/fix-sheng-dispcc-handoff&rev=125eb0c0bfb52e1ce3e15c1b8c976031fba09501&shallow=1";
 ```
 
 ## 启动原理
@@ -102,9 +112,9 @@ linux 分区
 
 这里的 rootfs 镜像故意没有采用标准的 PC 风格根目录。对于 Mobile NixOS 生成的 rootfs 而言，顶层只有 `nix/store` 和 `nix-path-registration` 是正常的现象：stage-1 会使用这些注册数据来寻找 NixOS 系统闭包并运行其 `init`。
 
-### Stage-1 世代回滚菜单
+### 世代回滚菜单
 
-由于 Android 设备的 Bootloader 无法直接引导标准的 GRUB/systemd-boot 菜单，本项目在 `stage-1` initramfs 中专门开发了一套**纯文本 framebuffer 启动菜单**。
+已发布的 Android `boot_b` 路径无法直接显示标准引导器菜单，因此在 `stage-1` initramfs 中提供 framebuffer 世代菜单。
 
 每次启动都会短暂显示菜单，3 秒无操作后自动进入最新世代。也可以在系统中执行
 `sudo sheng-reboot-generation-menu` 主动重启到菜单：
@@ -117,6 +127,14 @@ linux 分区
 
 这使移动设备也能使用 NixOS 的原子升级与回滚。详细文档见
 [`docs/boot-generation-menu_zh.md`](docs/boot-generation-menu_zh.md)。
+
+实验性 U-Boot 路径使用独立的 `linux-boot` ESP，在 systemd-boot 中列出 NixOS 世代；
+stage-1 根据选中的 EFI 条目进入对应系统，不再显示上述 stage-1 菜单。在 EFI 路径执行
+`sudo sheng-reboot-generation-menu` 会正常重启，进入已显示的 systemd-boot 菜单。第 97 与第 98 世代
+已经通过临时 U-Boot 引导完成实机切换，第 99 世代也通过持久 B 槽启动和热重启；
+开机动画与关机充电的电池画面已在早期实验 EFI 路径现场确认。实体音量键短按及长按连续切换均已实机确认。现用 7.3.0 候选的实机结果见本页开发进展，架构、验证与回退步骤见
+[`docs/uboot-efi-experiment_zh.md`](docs/uboot-efi-experiment_zh.md)。
+Android A 槽及其他 Linux 的适配范围见[多系统路线图](docs/uboot-multiboot-roadmap_zh.md)。
 
 ## 仓库结构
 
@@ -236,6 +254,8 @@ nix build ./nixos#mobileFastbootImages -o out/mobile-fastboot
 保留了 `fullRootfsImage` 作为旧命令的兼容别名。它与 `mobileRootfsImage` 指向同一个 Mobile NixOS 生成的 rootfs。
 
 ## 刷机指南
+
+U-Boot 候选请先阅读[候选版交接指南](docs/uboot-dualboot-rc_zh.md)。以下仅适用旧 Mobile NixOS 路径；Android 直启不得清空 `dtbo_b`。
 
 对于插槽 `b` 的双启动测试，请将 Android 保留在另一个插槽，并仅刷入非活动插槽的 boot 镜像以及专用的 `linux` rootfs 分区：
 
