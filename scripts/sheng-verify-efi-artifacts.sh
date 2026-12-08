@@ -23,7 +23,8 @@ esp_dir=$2
 expected_sha=$3
 [[ $expected_sha =~ ^[0-9a-f]{40}$ ]] || die "expected commit must be a 40-character lowercase SHA"
 
-boot_img="$boot_dir/sheng-u-boot-experimental-boot_b/sheng-u-boot-experimental-boot_b.img"
+boot_name=sheng-u-boot-android-direct-v4-boot_b.img
+boot_img="$boot_dir/$boot_name"
 boot_sum="$boot_img.sha256"
 boot_revision="$boot_img.source-revision"
 esp="$esp_dir/sheng-uboot-efi-esp/esp"
@@ -46,7 +47,7 @@ esp_sha=$(tr -d '\n' < "$esp_revision")
 
 read -r recorded_boot_hash recorded_boot_name < "$boot_sum"
 [[ $recorded_boot_hash =~ ^[0-9a-f]{64}$ ]] || die "invalid boot SHA-256 record"
-[[ $recorded_boot_name == out/sheng-u-boot-experimental-boot_b.img ]] ||
+[[ $recorded_boot_name == "$boot_name" ]] ||
   die "unexpected boot SHA-256 filename"
 actual_boot_hash=$(sha256sum "$boot_img")
 [[ ${actual_boot_hash%% *} == "$recorded_boot_hash" ]] || die "boot image SHA-256 mismatch"
