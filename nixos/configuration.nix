@@ -104,10 +104,12 @@
 
   services.xiaomi-mipps-auth.enable = true;
   services.xiaomi-pen-status.enable = true;
-  services.xiaomi-sheng-thp.enable = true;
+  # 125eb0c 的 NT36532E 使用内核原生输入，不提供 THP procfs ABI。
+  services.xiaomi-sheng-thp.enable = lib.mkDefault false;
   services.sheng-uboot-efi.enable = true;
-  services.sheng-fingerprint.enable = true;
-  services.sheng-fingerprint.wakeUnlock = true;
+  # 固定的显示接管内核缺少 FPC1552 资源驱动；保留模块待内核移植。
+  services.sheng-fingerprint.enable = lib.mkDefault false;
+  services.sheng-fingerprint.wakeUnlock = lib.mkDefault false;
 
   console = {
     earlySetup = true;

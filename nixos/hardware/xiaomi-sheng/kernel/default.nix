@@ -15,7 +15,7 @@ let
   llvmPkgs = pkgs.llvmPackages;
 in
 mobile-nixos.kernel-builder-clang {
-  # Experimental upstream bring-up. Do not use as a daily-driver kernel.
+  # 固定已验证 EFI 显示接管的 7.3.0 基线；完整硬件验收仍待完成。
   version = "7.3.0";
   modDirVersion = "7.3.0";
   src = shengKernelSrc;
@@ -73,8 +73,7 @@ mobile-nixos.kernel-builder-clang {
     require_config "CONFIG_VFAT_FS=m"
     require_config "CONFIG_BTRFS_FS=m"
     require_config "CONFIG_EROFS_FS=m"
-    # INPUT_FPC1552 is not provided by the pristine upstream 7.3 tree.
-    # The fingerprint bring-up will be tested in a later patch stage.
+    # 125eb0c 不含 FPC1552；指纹服务在候选版中默认禁用。
 
     # These groups can disappear without making the image unbootable. Check
     # the effective Kconfig so dependency changes fail in CI instead of later
