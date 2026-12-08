@@ -35,7 +35,7 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 python3 -B scripts/test-sheng-android-rom-config.py
 nix flake show ./nixos --no-write-lock-file
 nix build ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
-  --no-write-lock-file -o out/rc-uboot
+  --no-write-lock-file -o out/rc-uboot-v2
 ```
 
 在原生 aarch64 CI 或构建机，从同一干净提交构建：
@@ -62,9 +62,24 @@ sha256sum -c rootfs.sha256
 核对 `rootfs.source-revision` 与目标提交一致，比较 `rootfs.kernel.store-path`、
 传统 boot 附件中的 `kernel.store-path` 和 ESP 的 `EFI/NixOS/*/kernel.store-path`；
 三者必须完全一致。检查 rootfs 的有效模块、固件和 ext4 完整性，保留已知可启动的
-旧 boot/rootfs 配对。默认 v4 产物的 Android header os_version 为 0；构建成功不保证
-每个 ROM/ABL 接受该头。若目标设备 ABL 不接受，先停止刷写并另行验证设备对应的
-镜像封装，不能将历史实机结果或其他 ROM 的版本字段直接套用。
+旧 boot/rootfs 配对。
+
+### B 槽 v4 封装兼容性
+
+初始候选（`288b7ec`）的 v4 镜像省略了版本字段。在 device-lab 的首次实机测试中，
+ABL 未进入 U-Boot 即返回 A 槽，B 槽为 unbootable、successful=no、retry-count=6。
+该现象与独立 sheng-u-boot 仓库 `e569053` 修复前的历史记录一致。候选现已同步
+其经过先前冷启动验证的封装参数，且构建时校验 v4 header 大小及版本字段。
+本次 x86_64 重建只改变版本字段内的三个字节，U-Boot 固件、DTB 和其余镜像内容均
+保持一致。仍须在此次目标设备上确认冷启动；这些字段不是 Android ROM 版本或
+实际安全补丁状态的证明，也不能推广给其他 ABL/ROM。
+
+v4 启动链须保留与设备匹配的 `vendor_boot_b`、`dtbo_b`、`init_boot_b`（若使用）、
+`vbmeta_b` 及相关配套分区。已有 B 槽备份时先核对它们的兼容性和完整性，避免
+因配套分区同时变更而无法定位。没有 ABL 具体错误日志时，槽位状态无法唯一证明
+故障原因。若修订后仍失败，应保留日志，停止重复刷写并核对已知可启动的 B 槽
+配套分区备份；不要关闭验证或随意修改版本、DTBO、slot 元数据。legacy v0 直启
+探针使用不同的 gzip/DTB 和 ramdisk 布局，不是该 v4 修复的单变量对照。
 
 ## device-lab 顺序和回退
 
