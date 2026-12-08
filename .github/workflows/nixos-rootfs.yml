@@ -117,6 +117,7 @@ jobs:
         run: |
           chmod +x build-nixos-rootfs.sh
           sudo env "PATH=$PATH" "NIX_PATH=$NIX_PATH" IMAGE_SIZE="${{ github.event.inputs.image_size }}" ROOTFS_FLAKE_ATTR="${{ github.event.inputs.rootfs_flake_attr }}" ./build-nixos-rootfs.sh
+          sudo chown -R "$(id -u):$(id -g)" out
 
       - name: Verify rootfs integrity features
         run: |
