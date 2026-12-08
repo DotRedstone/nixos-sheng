@@ -24,10 +24,14 @@ runCommand "sheng-u-boot-android-direct-v4-probe.img" {
 } ''
   test -s ${firmware}/u-boot.bin
   strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=run menucmd; run boot_linux; reset'
+  # 沿用独立 sheng-u-boot e569053 已通过 B 槽冷启动的封装参数。
+  # 仅是已验证设备的 ABL 兼容性配置，不代表 Android ROM 或补丁状态。
   mkbootimg \
     --header_version 4 \
     --kernel ${firmware}/u-boot.bin \
     --ramdisk /dev/null \
+    --os_version 17.0.0 \
+    --os_patch_level 2026-11 \
     --pagesize 4096 \
     -o "$out"
 
@@ -39,9 +43,11 @@ import sys
 image = pathlib.Path(sys.argv[1]).read_bytes()
 firmware = pathlib.Path(sys.argv[2]).read_bytes()
 assert image[:8] == b"ANDROID!"
-kernel_size, ramdisk_size = struct.unpack_from("<II", image, 8)
+kernel_size, ramdisk_size, os_version, header_size = struct.unpack_from("<4I", image, 8)
 header_version = struct.unpack_from("<I", image, 40)[0]
 assert header_version == 4
+assert header_size == 1584, header_size
+assert os_version == 0x220001AB, hex(os_version)
 assert kernel_size == len(firmware)
 assert ramdisk_size == 0
 assert image[4096 : 4096 + kernel_size] == firmware
