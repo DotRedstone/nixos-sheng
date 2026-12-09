@@ -189,3 +189,143 @@ zram 模块哈希未变，原 loader.conf 字节一致。保留当前实验系�
 `out/damon-outcome/latest-73-run/`，其中
 `matrix-12-results/`、`summary-12-seeds.json`、
 `matrix-12-results.csv`、`analyze-12-seeds.py` 为主要证据。
+
+## 2026-12-10 P0：非过滤失败与 swap-full 恢复
+
+按主线裁决冻结 P1/P4 的 72 轮实验及 54 项 ARM64 KUnit；
+以下新增实验只比较 N 与 Y0（spatial=0、qsplit stride=4），
+不重新执行 M3 消融或参数网格。P2/P3 先分别做一对带 trace 门控，
+再各执行 12 对 AB/BA 交替、共 **48/48** 个无 trace 正式轮次；
+seed 与十二种子矩阵一致。测量 12 s，5 ms sample、100 ms
+aggregation/apply，fail charge 1/1024、quota reset 500 ms。
+
+- P2：同一后台实验 memcg 中 256 MiB mlock、64 MiB 冷匿名
+  目标，8 MiB/500 ms quota。使用原 zram0；
+  Y0 门控记录 468 个 fail_class=3（isolate）事件。
+- P3：独立临时 64 MiB zstd zram，前台 filler 占满交换空间，
+  后台 48 MiB 冷匿名目标，4 MiB/500 ms quota。释放 filler 前
+  保持约 4 s（所有正式轮次 SwapFree=0），随后观测恢复。
+  Y0 门控记录 73 个 fail_class=2（PAGEOUT 失败）事件。
+  启动前要求原 swap used=0、可用内存大于 4 GiB；实验期间
+  runtime mask 原 swap unit 避免健康服务自动激活；每轮退出恢复
+  原 zram0 generator、删除临时 zram、还原 DAMON 参数。
+  早期 P3 门控因 generator 自动重新激活 zram0 而无效，
+  保留日志但不纳入正式样本；最终门控及正式轮次均检查只有
+  实验 swap 活跃，退出恢复原系统 swap。原空闲 zram0 曾被
+  generator 重新初始化，不涉及持久化数据或分区写入。
+
+配对统计采用双侧 exact sign-flip permutation（log ratio，2^12
+种组合）；变化为同 seed 百分比的中位数，而非组中位数相除。
+
+| 场景/指标 | N 中位数 | Y0 中位数 | 配对变化 | exact p |
+| --- | ---: | ---: | ---: | ---: |
+| P2 tried GiB | 99.82 | 32.27 | −65.98% | 0.000488 |
+| P2 applied MiB | 64.27 | 64.26 | −0.018% | 0.06836 |
+| P2 kdamond CPU ms | 3610 | 3400 | −8.12% | 0.003418 |
+| P3 阻塞窗口 tried GiB | 27.97 | 18.29 | −28.04% | 0.000488 |
+| P3 全窗口 tried GiB | 42.50 | 30.74 | −29.35% | 0.000488 |
+| P3 applied MiB | 41.16 | 42.86 | +4.04% | 0.171875 |
+| P3 kdamond CPU ms | 3395 | 3100 | −2.29% | 0.09668 |
+
+P2 tried、P3 阻塞窗口 tried、P3 全窗口 tried 均 12/12 对下降。
+阻塞窗口采用配对内两轮均 swap_free=0 且尚未检测到释放的最后
+同序号采样，排除释放边界。Y0 12/12 轮释放后恢复非零回收；
+250 ms 采样粒度下从检测释放到首次检测后台 swap 的延迟
+中位数 N 531 ms、Y0 176 ms（同一采样周期内恢复记为 0）。
+但固定 12 s 窗内达到后台 48 MiB 的 80% 门槛仅 N 11/12、
+Y0 10/12（seed 103、109 未达到）；Y0 最终 applied 范围
+36.79–46.20 MiB。不能声称达到全部轮次 80% 门槛，
+也不将失败 seed 排除或延长其窗口。结果支持恢复非零回收而非
+永久饥饿，并支持阻塞期间显著减少无效尝试。
+
+P2/P3 Y0 带 trace 门控分别 79/78 个 active quota 事件，
+collapse=0（raw_sz>0、raw_min>0、eff_min=0 的事件数），
+overrun/drop=0；N 不产生 outcome quota 事件。正式测量关闭 trace，
+不直接观测 collapse。全部正式温度快照最高 40.6°C；
+三组 CPU policy 的 scaling_max_freq 始终为
+2016000/2803200/2956800 kHz，未见 OOM 或 thermal throttling
+内核日志；该快照不能排除采样间短时限频。结束后 systemd running，
+仅原 zram0 active（3,804,668 KiB、used=0），kdamond=0，
+无临时 zram。设备插电且 battery current_now 读数为零，
+不额外声称功耗收益。
+
+原始数据、门控、分析脚本与 JSON 摘要保存于实验工作区
+`out/damon-outcome/latest-73-run/{p0-results,p0-smoke,p0-summary.json,analyze-p0-app.py}`，
+harness 保存于 `out/damon-outcome/target-harness-73-p0/`。
+
+## 2026-12-10 P1：SQLite 前台应用案例
+
+原有 P1/P4 合成负载矩阵保持冻结。本新增应用案例使用平板现有
+原生 ARM64 SQLite 3.51.2 动态库（不替换系统软件），在独立前台
+memcg 内创建 65,536 行、每行 1 KiB payload 的内存数据库。
+单客户端以 seed 固定的伪随机主键执行 prepared SELECT，
+逐次读取完整 payload 并校验长度、累加 checksum；测量
+bind/step/读取/reset 的单次延迟与吞吐。后台独立 memcg 分配
+1 GiB structured 冷匿名页，使用系统原 zram0；DAMOS ops filter
+限定后台 memcg。该负载使用真实 SQLite 引擎，但不是生产业务
+或持久化数据库 I/O benchmark。后台数据高度可压缩，
+不可将结果解释为任意压缩率或实际存储设备上的收益。
+
+固定 48 s 测量、2 s warmup、quota 32 MiB/500 ms，
+其它反馈和监控参数同 P0。最初 trace 对的延迟 histogram
+仅 0.1 µs 分辨率，无法可靠区分 2% 延迟变化；在正式测量之前
+统一提升至 0.01 µs 并重做 trace 门控，原日志保留。
+最终门控 N/Y0 均完成、前台 swap=0，Y0 380 个 active quota
+事件，collapse/overrun/drop=0。正式矩阵 **12/12** 完整，
+6 对 AB/BA 交替（seed 101/103/107/109/113/127），不启用
+trace；12 轮均有 48 个采样、前台 swap=0、histogram overflow=0。
+
+| 指标 | N 中位数 | Y0 中位数 | 配对变化 | exact p |
+| --- | ---: | ---: | ---: | ---: |
+| tried GiB | 1609.94 | 125.40 | −92.01% | 0.03125 |
+| applied MiB | 1024.84 | 1024.21 | −0.064% | 0.03125 |
+| 后台 VmSwap KiB | 1048656 | 1048656 | 0.000% | 1 |
+| kdamond CPU ms | 7655 | 4475 | −40.01% | 0.03125 |
+| SQLite ops/s | 1122530 | 1122798 | +0.249% | 0.46875 |
+| SQLite p99 µs | 0.99 | 0.99 | 0.000% | 1 |
+
+六对 tried 均下降（−94.05% 至 −91.26%），kdamond CPU 均
+下降（−52.07% 至 −5.15%）。后台 VmSwap 配对差异绝对值
+最大 0.000382%，吞吐变化范围 −0.749% 至 +1.008%，
+p99 在所有轮次均为 0.99 µs（按 0.01 µs 分桶测量）。
+满足本案例预定的实测回收量、吞吐/尾延迟变化及 tried
+显著性门槛；不等同于统计学意义的非劣效检验，也不将
+单一 SQLite 负载推广为所有交互应用。正式无 trace 不直接
+观测 collapse。应用轮次 CPU 温度快照最大 58.9°C，
+policy 最大频率与 P0 相同，无记录到的 OOM 或限频日志。
+
+P0 与应用案例结束状态：原 zram0 active/used=0，
+仅一个 zram 设备，kdamond=0、实验 memcg/trace 实例与
+runtime mask 均清除、反馈参数恢复（spatial=2、stride=4），
+systemd running、无失败 unit，内存 PSI avg10/60/300 均为 0。
+原 boot_b、正常 7.3.0 zram 模块 SHA256 与前一轮完全一致，
+EFI 默认项仍为原 7.3.0，timeout=3。无分区刷写、无 flake.lock
+修改；本次仅新增测试记录，不需要再次构建/部署。实验内核
+仍在运行，正常重启即按默认 EFI 项返回原内核。
+
+完整数据位于实验工作区
+`out/damon-outcome/latest-73-run/{app-results,app-smoke-coarse,app-summary.json,app-summary.txt}`，
+源码和 harness 位于 `out/damon-outcome/target-harness-73-app/`。
+执行入口 `run-app-matrix.sh` 和分析入口 `analyze-p0-app.py`
+与原始日志保存在同一实验目录。
+
+关键脚本/产物 SHA256：
+
+| 文件 | SHA256 |
+| --- | --- |
+| P0 run-p0-trial.sh | `43c2cd3bed4d48c954ae97d52c8f984f8e8f27963832a5c1764c634acc695179` |
+| P0 run_damon_pageout_zram.sh | `b081e561fd5f898b1ac963f1762348cd9088e34d8ef2d3bd59405d39b632c9fb` |
+| 应用 run_damon_pageout_zram.sh | `383ffa50fd708c96d56c8b36a169ea80fb379a96d74ab806d3caebfc7df057c5` |
+| sqlite_read_client.c | `da62c9d91241c8a8c1500622e911638b770769979ed9244de2f07b55bc54ad28` |
+| sqlite_read_client.elf | `bfbfba5e5f479c18fbbaaf651d681d04cea59acc0267eeeff41983d152e7759c` |
+| analyze-p0-app.py | `096485879074bb5143eb09df167ad0f7b78af847357b5741e6336b6bf1f5c814` |
+
+## 冻结结论
+
+7.3.0-damon ARM64 实机正式测量共 132 轮：P1/P4 原 72 轮、
+P2/P3 48 轮、SQLite 应用 12 轮，全部完整。带 trace 的
+门控与正式无 trace 数据分别保存；合成负载及单一应用案例
+支持 outcome feedback + qsplit 在同等回收量下减少尝试，
+P3 证明 swap-full 释放后所有 Y0 轮均恢复回收，但固定
+窗口的 80% 目标并非每轮达成。M3 独立收益仍不一致，
+不进一步扩大结论或补跑新的参数格点。
