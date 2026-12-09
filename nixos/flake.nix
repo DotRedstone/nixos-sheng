@@ -18,7 +18,7 @@
       inputs.nixpkgs.follows = "nixpkgs";
     };
     shengKernelSrc = {
-      url = "git+https://github.com/DotRedstone/linux-sheng?ref=codex/fix-sheng-dispcc-handoff&rev=125eb0c0bfb52e1ce3e15c1b8c976031fba09501&shallow=1";
+      url = "github:DotRedstone/linux-sheng/eea4cb24aa600393960e2755b5cc81c6373879cf";
       flake = false;
     };
     shengFirmware = {

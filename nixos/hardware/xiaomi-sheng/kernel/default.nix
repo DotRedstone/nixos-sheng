@@ -17,7 +17,7 @@ in
 mobile-nixos.kernel-builder-clang {
   # Experimental upstream bring-up. Do not use as a daily-driver kernel.
   version = "7.3.0";
-  modDirVersion = "7.3.0";
+  modDirVersion = "7.3.0-damon";
   src = shengKernelSrc;
   configfile = ./config.aarch64;
   patches = [ ];
@@ -34,6 +34,8 @@ mobile-nixos.kernel-builder-clang {
     pkgs.buildPackages.zstd
   ];
   makeFlags = [
+    # 独立 release 后缀，避免覆盖正常启动内核的 /lib/modules/7.3.0。
+    "LOCALVERSION=-damon"
     "LLVM=1"
     "CC=${llvmPkgs.clang-unwrapped}/bin/clang"
     "LD=${pkgs.lld}/bin/ld.lld"
@@ -85,6 +87,17 @@ mobile-nixos.kernel-builder-clang {
     require_config "CONFIG_UCLAMP_TASK=y"
     require_config "CONFIG_ENERGY_MODEL=y"
     require_config "CONFIG_LRU_GEN=y"
+
+    require_config "CONFIG_DAMON=y"
+    require_config "CONFIG_DAMON_PADDR=y"
+    require_config "CONFIG_DAMON_SYSFS=y"
+    require_config "CONFIG_DAMON_OUTCOME_FEEDBACK=y"
+    require_config "CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM=y"
+    require_config "CONFIG_DAMON_OUTCOME_BACKOFF=y"
+    require_config "CONFIG_MEMCG=y"
+    require_config "CONFIG_ZRAM=m"
+    require_config "CONFIG_TRACING=y"
+    require_config "# CONFIG_DAMON_STAT_ENABLED_DEFAULT is not set"
     require_config "CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y"
     require_config "CONFIG_ARM_QCOM_CPUFREQ_HW=y"
     require_config "CONFIG_ARM_PSCI_CPUIDLE=y"

@@ -101,20 +101,18 @@
     "shengKernelSrc": {
       "flake": false,
       "locked": {
-        "lastModified": 1793208639,
-        "narHash": "sha256-JTCs68IQn4w7+jRbU6YheZEd1drA4dnmjA8MnLxd+Z4=",
-        "ref": "codex/fix-sheng-dispcc-handoff",
-        "rev": "125eb0c0bfb52e1ce3e15c1b8c976031fba09501",
-        "shallow": true,
-        "type": "git",
-        "url": "https://github.com/DotRedstone/linux-sheng"
+        "lastModified": 1796819000,
+        "narHash": "sha256-AfFjmqxSyhzHcMg+NhB2CwiTyUTptSnQP8nwxPbGXvU=",
+        "owner": "DotRedstone",
+        "repo": "linux-sheng",
+        "rev": "eea4cb24aa600393960e2755b5cc81c6373879cf",
+        "type": "github"
       },
       "original": {
-        "ref": "codex/fix-sheng-dispcc-handoff",
-        "rev": "125eb0c0bfb52e1ce3e15c1b8c976031fba09501",
-        "shallow": true,
-        "type": "git",
-        "url": "https://github.com/DotRedstone/linux-sheng"
+        "owner": "DotRedstone",
+        "repo": "linux-sheng",
+        "rev": "eea4cb24aa600393960e2755b5cc81c6373879cf",
+        "type": "github"
       }
     },
     "shengUbootSrc": {
