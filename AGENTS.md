@@ -43,6 +43,12 @@ cleanup/kernel-patches
 
 实验性分支必须明确说明风险。未经验证的实验分支不要默认合并到稳定分支。
 
+### Orca 工作区规范（模式 B）
+
+* 本仓库采用 **主线 + 临时任务 worktree** 模式，**不设常驻职能分区白名单**，仅保留主线 `sheng` 常驻。
+* 开发新功能、硬件 bring-up 实验或排查独立支线时，通过 Orca 临时创建子 worktree（`orca worktree create`），合并或完结后及时使用 `orca worktree rm` 清理。
+* 不在 `sheng` 主线上直接堆叠长周期实验改动。
+
 ## 提交规范
 
 commit message 使用中文，并采用类似 Conventional Commits 的格式：

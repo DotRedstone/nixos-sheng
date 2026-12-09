@@ -43,6 +43,12 @@ cleanup/kernel-patches
 
 Experimental branches must explicitly state the risks. Do not default to merging unverified experimental branches into stable branches.
 
+### Orca Workspace Convention (Mode B)
+
+* This repository follows the **mainline + temporary task worktree** model with **no permanent functional partition whitelist**; only the `sheng` mainline stays persistent.
+* For new features, hardware bring-up experiments, or isolated branches, create temporary child worktrees via Orca (`orca worktree create`) and remove them via `orca worktree rm` after merging or completion.
+* Do not stack long-running experimental changes directly on the `sheng` mainline.
+
 ## Commit Conventions
 
 Commit messages must use Chinese, adopting a format similar to Conventional Commits:
