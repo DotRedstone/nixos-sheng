@@ -100,16 +100,16 @@
     "shengKernelSrc": {
       "flake": false,
       "locked": {
-        "lastModified": 1790159858,
-        "narHash": "sha256-wYi8eRdqDGy6Ta8K6udnEgjFyANiz4Fk0q53dfyNGSE=",
+        "lastModified": 1796812016,
+        "narHash": "sha256-AA8778af2WH3+0kMPYvfv21opkOBM+lcK4o1wBJVmNY=",
         "owner": "DotRedstone",
         "repo": "linux-sheng",
-        "rev": "c4b27e2cec1371e166f443877812639d4d0d33da",
+        "rev": "a8d55f4d5e2f26a3d7f495d97349095894b2fb68",
         "type": "github"
       },
       "original": {
         "owner": "DotRedstone",
-        "ref": "upgrade/sheng-7.1.8",
+        "ref": "exp/damon-outcome-7.1.8",
         "repo": "linux-sheng",
         "type": "github"
       }

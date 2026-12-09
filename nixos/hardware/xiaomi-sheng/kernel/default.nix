@@ -80,6 +80,18 @@ mobile-nixos.kernel-builder-clang {
     require_config "CONFIG_UCLAMP_TASK=y"
     require_config "CONFIG_ENERGY_MODEL=y"
     require_config "CONFIG_LRU_GEN=y"
+
+    # 实验镜像必须保留完整的 Outcome-Aware DAMOS 可测量路径。
+    require_config "CONFIG_DAMON=y"
+    require_config "CONFIG_DAMON_PADDR=y"
+    require_config "CONFIG_DAMON_SYSFS=y"
+    require_config "CONFIG_DAMON_OUTCOME_FEEDBACK=y"
+    require_config "CONFIG_DAMON_OUTCOME_YIELD_HISTOGRAM=y"
+    require_config "CONFIG_DAMON_OUTCOME_BACKOFF=y"
+    require_config "CONFIG_MEMCG=y"
+    require_config "CONFIG_ZRAM=m"
+    require_config "CONFIG_TRACING=y"
+    require_config "# CONFIG_DAMON_STAT_ENABLED_DEFAULT is not set"
     require_config "CONFIG_WQ_POWER_EFFICIENT_DEFAULT=y"
     require_config "CONFIG_ARM_QCOM_CPUFREQ_HW=y"
     require_config "CONFIG_ARM_PSCI_CPUIDLE=y"
