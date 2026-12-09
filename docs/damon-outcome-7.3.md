@@ -28,8 +28,19 @@
 - ARM64 Clang 21.1.8：基于当前实机配置，feedback=y/n 两种配置
   `mm/damon/` 各 11 个编译单元无告警或错误。
 - 本地内核 release 为 `7.3.0-damon`。
-- 完整 Nix boot 镜像及匹配模块待 CI 构建和校验；上述验证不证明
-  实机显示、zram 端到端回收或性能。
+- [完整 ARM64 CI 48301946181](https://github.com/DotRedstone/nixos-sheng/actions/runs/48301946181)
+  成功，boot 和匹配模块下载后 SHA256 校验通过：
+
+  | 文件 | 字节数 | SHA256 |
+  | --- | ---: | --- |
+  | `boot_sheng_nixos.img` | 57,683,968 | `8f7d7071faf102aebc1213ae418b6e8ae14a3a4cbf457ea09e069012a7c675fa` |
+  | `sheng-linux-7.3.0-damon-modules.tar.gz` | 219,815,107 | `ad6ffca941a785d6ccb788dc16cebaffadc5552520098e5242da194ddea26033` |
+
+- 从 boot 镜像提取的 7.3 DTB，与实机正常 7.3.0 EFI DTB 的 SHA256
+  **完全相同**（`7c0b1fe2dc8479a20af3bcc04834b9c16e80b7459cb4d8d383ba8d19a05839eb`）。
+  对照实机 `/proc/config.gz`，新镜像仅新增/启用 DAMON 相关配置及
+  依赖 `PAGE_IDLE_FLAG`，其它 Kconfig 项相同。
+- 上述验证不证明实机显示、zram 端到端回收或性能。
 
 ## 设备实验边界
 
