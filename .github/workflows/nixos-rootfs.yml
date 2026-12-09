@@ -166,6 +166,22 @@ jobs:
             }
           done
 
+          (
+            cd "$mount_dir/lib/firmware/ath12k/WCN7850/hw2.0"
+            for firmware in amss.bin m3.bin board-2.bin; do
+              if [[ ! -f "$firmware" || -L "$firmware" || "$(stat -c '%u:%g' "$firmware")" != 0:0 ]]; then
+                echo "ERROR: $firmware must be a regular file owned by 0:0" >&2
+                exit 1
+              fi
+            done
+            # c7-00108 upstream firmware pair and the unchanged Sheng board database.
+            sha256sum --check --strict <<'EOF'
+          43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68  amss.bin
+          0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055  m3.bin
+          aac797ca0a7f67175658105755f4595e9e6b751ae38433b632920e6ea48b421a  board-2.bin
+          EOF
+          )
+
           for module in hid-nanosic-wn8030.ko nt36532e_ts.ko; do
             find -L "$mount_dir/lib/modules" -type f -name "$module*" -size +0c \
               -print -quit | grep -q . || {
