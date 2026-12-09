@@ -19,7 +19,7 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 | 项目 | 源码审计 | 候选处理及验收 |
 | --- | --- | --- |
 | 显示 | 固定显示时钟接管修订 | 冷启动及两个菜单交接无白闪需复测 |
-| Wi-Fi | rfkill、ATH12K 配置保留；主线服务未改动 | 冷启动 2.4/5 GHz、rfkill、联网、桌面并行 |
+| Wi-Fi | WCN7850 单次加载，rfkill 提前加载，NetworkManager 通过 udev 管理接口 | 冷启动 2.4/5 GHz、rfkill、联网、桌面并行 |
 | 传感器 | 主线 pd-mapper 路径和 iio-sensor-proxy 超时修复保留 | SSC、转屏、关机耗时与失败单元 |
 | 指纹 | QCOMTEE、TEE、UFS BSG 配置存在；缺少 FPC1552 资源驱动及对应设备树节点 | FPC1553 服务与唤醒解锁默认关闭；保留模块源码。恢复支持需独立移植和实测 |
 | 触控与笔 | 有 `nt36532e_ts` 原生输入模块，但无 `/proc/nvt_thp_{stream,raw,stylus}` 接口 | 默认关闭 THP 用户态处理器避免循环启动失败；保留原生输入与蓝牙笔状态服务，测试触点/压力/倾斜/悬停 |
@@ -96,6 +96,27 @@ CI 只读挂载中检查完整 Nix 树属主及文件长度。旧镜像不得用
 本次修复仅需更新 `linux`，不改变 `boot_b`、ESP 及配套 DTBO。
 下一轮重点复测 Fastboot 刷写、NetworkManager Wi-Fi 管理和联网、
 logrotate、Home Manager 与 Nix DB 访问。构建检查不替代实机验证。
+
+### Wi-Fi 单次加载
+
+device-lab 已验证修订后的 RootFS 可直接刷入，NetworkManager 能加载 Wi-Fi
+插件并管理 `wlp1s0`。随后发现 7.3.0 的旧两轮初始化在首次枚举成功后，
+卸载驱动时出现 QMI mode-off 超时，重载后又出现 WMI 超时，接口停在
+`unavailable`。
+
+参考 `exp/7.3-wifi-single-pass` 的 `ca0d619`，启动服务只显式加载一次
+`ath12k_wifi7`。NetworkManager 通过常规 udev 事件管理板载接口，
+桌面和网络服务继续与模块初始化并行。历史实验在纯净 7.3.0 上消除了
+QMI mode-off 超时，但激活网卡时仍返回 `-11`。当前候选的内核固定到
+`125eb0c`，需重新验证冷启动后的接口激活、2.4/5 GHz 扫描和联网。
+
+```sh
+journalctl -b -u sheng-wifi-modules -u NetworkManager -u wpa_supplicant --no-pager
+journalctl -b -k --no-pager | grep -Ei 'ath12k|wmi|qmi'
+nmcli -f DEVICE,TYPE,STATE device status
+nmcli -f FREQ,IN-USE device wifi list --rescan yes
+systemd-analyze critical-chain graphical.target
+```
 
 ## device-lab 顺序和回退
 
