@@ -21,7 +21,7 @@
 
   hardware.enableRedistributableFirmware = true;
   hardware.firmware = [
-    pkgs.sheng-firmware
+    pkgs.sheng-stage2-firmware
     pkgs.sheng-touch-firmware
   ];
   hardware.wirelessRegulatoryDatabase = true;

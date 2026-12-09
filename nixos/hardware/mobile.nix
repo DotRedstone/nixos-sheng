@@ -34,7 +34,7 @@ let
   rootfsFirmware = pkgs.buildEnv {
     name = "sheng-rootfs-firmware";
     paths = [
-      pkgs.sheng-firmware
+      pkgs.sheng-stage2-firmware
       pkgs.sheng-touch-firmware
       pkgs.wireless-regdb
     ];

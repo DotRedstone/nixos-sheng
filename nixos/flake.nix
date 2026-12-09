@@ -90,6 +90,7 @@
         sheng-boot-animation = final.callPackage ./packages/sheng-boot-animation.nix { };
         sheng-fb-painter = final.callPackage ./packages/sheng-fb-painter.nix { };
         sheng-libssc = final.callPackage ./hardware/xiaomi-sheng/sensors/libssc.nix { };
+        sheng-stage2-firmware = final.callPackage ./packages/sheng-stage2-firmware.nix { };
         sheng-touch-firmware = final.callPackage ./packages/xiaomi-sheng-touch-firmware.nix { };
         sheng-uboot-efi-preflight = final.callPackage ./packages/sheng-uboot-efi-preflight.nix {
           inherit shengUbootSrc;
