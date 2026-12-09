@@ -42,6 +42,12 @@ feedback/histogram/backoff。STAT 默认不启动；M0 和 KUnit 不进入设备
   feedback=y/n 分别强制重编 `mm/damon/` 11 个编译单元，均无告警和错误。
 - ARM64 QEMU virt 独立 KUnit 配置：damon 45/45、damon-operations 5/5、
   damon-sysfs 1/1。17 个 outcome 用例全部通过。
+- 实际设备 config（KUnit=n），Clang 21.1.8 + ARM64 binutils 的独立
+  `mm/damon/` 编译：11 个编译单元，无告警和错误。
+- 使用同一 ARM64 设备配置以 Kbuild 编译结构尺寸探针：feedback=n/y
+  的 `damon_region` 分别为 56/120 B，四槽数组为 64 B
+  （单槽 16 B），`damos` 为 408/432 B；10,000 个 region 的
+  对象净增约 625 KiB，不含 slab 页开销。
 - 以上不证明真实 folio 回收、zram 性能、模块 ABI 或 Sheng 启动成功。
 
 ## 构建与刷机
@@ -56,6 +62,21 @@ nix build ./nixos#nixosConfigurations.sheng.config.boot.kernelPackages.kernel \
 
 也可在实验分支运行 `Build Sheng Kernel` workflow，保持
 `skip_release=true`。其 artifact 包含 boot 镜像、匹配模块包及 SHA256 清单。
+本次 [ARM64 CI run 48282014178](https://github.com/DotRedstone/nixos-sheng/actions/runs/48282014178)
+以分发仓 `a061d6ebecbb520102fd1d574dd2e3bb4010b3ef` 构建，
+boot、匹配模块打包及上传均成功，release 跳过。下载并本地校验了：
+
+| 文件 | 字节数 | SHA256 |
+| --- | ---: | --- |
+| `boot_sheng_nixos.img` | 57,384,960 | `5140bf36cada21c23f481384a78d94a5010f14fd9eccf2bd9105cd0d90c5ae47` |
+| `sheng-linux-7.1.8-modules.tar.gz` | 214,581,565 | `dee01eaf0e68dfa4383f99b2f935d30c5cdab76464d89099df952f64098484bc` |
+
+镜像具有 Android boot magic，成功提取内嵌 kernel config 与 stage-1
+initrd；DAMON 全功能、MEMCG、TRACING、ZRAM 模块及 STAT 默认禁用
+均已回读。模块 tar 中存在 zram、zsmalloc、nt36532e_ts；
+zram 的 vermagic 为 `7.1.8 SMP preempt mod_unload aarch64`。
+尚未刷机或在物理设备上加载模块。
+
 检查镜像大小不超过 `boot_b` 的 192 MiB，校验 SHA256，并将当前可启动
 7.1.8 镜像及其配套模块留作回滚；不要用不同版本的 boot 作盲目替代。
 
