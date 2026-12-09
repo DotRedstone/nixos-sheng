@@ -19,7 +19,7 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 | 项目 | 源码审计 | 候选处理及验收 |
 | --- | --- | --- |
 | 显示 | 固定显示时钟接管修订 | 冷启动及两个菜单交接无白闪需复测 |
-| Wi-Fi | WCN7850 单次加载，rfkill 提前加载，NetworkManager 通过 udev 管理接口 | 冷启动 2.4/5 GHz、rfkill、联网、桌面并行 |
+| Wi-Fi | WCN7850 单次加载，rfkill 提前加载，NetworkManager 通过 udev 管理接口 | c7 固件已通过双频扫描 A/B 验证。新镜像待验证冷启动、关联和联网 |
 | 传感器 | 主线 pd-mapper 路径和 iio-sensor-proxy 超时修复保留 | SSC、转屏、关机耗时与失败单元 |
 | 指纹 | QCOMTEE、TEE、UFS BSG 配置存在；缺少 FPC1552 资源驱动及对应设备树节点 | FPC1553 服务与唤醒解锁默认关闭；保留模块源码。恢复支持需独立移植和实测 |
 | 触控与笔 | 有 `nt36532e_ts` 原生输入模块，但无 `/proc/nvt_thp_{stream,raw,stylus}` 接口 | 默认关闭 THP 用户态处理器避免循环启动失败；保留原生输入与蓝牙笔状态服务，测试触点/压力/倾斜/悬停 |
@@ -97,7 +97,7 @@ CI 只读挂载中检查完整 Nix 树属主及文件长度。旧镜像不得用
 下一轮重点复测 Fastboot 刷写、NetworkManager Wi-Fi 管理和联网、
 logrotate、Home Manager 与 Nix DB 访问。构建检查不替代实机验证。
 
-### Wi-Fi 单次加载
+### Wi-Fi 单次加载与固件验证
 
 device-lab 已验证修订后的 RootFS 可直接刷入，NetworkManager 能加载 Wi-Fi
 插件并管理 `wlp1s0`。随后发现 7.3.0 的旧两轮初始化在首次枚举成功后，
@@ -106,9 +106,22 @@ device-lab 已验证修订后的 RootFS 可直接刷入，NetworkManager 能加�
 
 参考 `exp/7.3-wifi-single-pass` 的 `ca0d619`，启动服务只显式加载一次
 `ath12k_wifi7`。NetworkManager 通过常规 udev 事件管理板载接口，
-桌面和网络服务继续与模块初始化并行。历史实验在纯净 7.3.0 上消除了
-QMI mode-off 超时，但激活网卡时仍返回 `-11`。当前候选的内核固定到
-`125eb0c`，需重新验证冷启动后的接口激活、2.4/5 GHz 扫描和联网。
+桌面和网络服务继续与模块初始化并行。RootFS v3（`8d32c07`）消除了卸载时的
+QMI mode-off 超时，旧固件在首次激活接口时仍出现 WMI 16387 超时。
+
+device-lab 在内核 `125eb0c`、单次加载和原始 `board-2.bin` 下，只将
+`amss.bin` 和 `m3.bin` 换成上游 `c7-00108`。启动日志确认
+`WLAN.HMT.1.1.c7-00108-QCAHMTSWPL_V1.0_V2.0_SILICONZ_UPSTREAM-3`，
+本轮未见 WMI 16387 或 QMI 错误。NetworkManager 中的 `wlp1s0` 到达
+`disconnected`，一次扫描发现 2.4 GHz 11 个和 5 GHz 12 个接入点。
+
+stage-2 固件包从 [linux-firmware 固定提交](https://kernel.googlesource.com/pub/scm/linux/kernel/git/iwlwifi/linux-firmware/+/6fb33265936075ee1bb5a31786a4fe1b30fdd001)
+按 SHA-256 获取这两个文件，保留 Sheng 的板级数据库，并同时供
+NixOS 运行时固件搜索路径和 RootFS 的 `/lib/firmware` 使用。
+CI 从只读挂载的镜像校验三个文件的 SHA-256 和 `0:0` 属主。
+首次使用集成镜像时验证固件版本、两频段扫描、关联和实际联网。
+在已通过验收的启动链上，确认 ESP 内核与新 RootFS 的内核闭包一致后，只需更新
+`linux` 分区。Wi-Fi 在 stage-2 加载，回退可恢复此前的配对 RootFS。
 
 ```sh
 journalctl -b -u sheng-wifi-modules -u NetworkManager -u wpa_supplicant --no-pager
