@@ -75,7 +75,8 @@
         "mobile-nixos": "mobile-nixos",
         "nixpkgs": "nixpkgs",
         "shengFirmware": "shengFirmware",
-        "shengKernelSrc": "shengKernelSrc"
+        "shengKernelSrc": "shengKernelSrc",
+        "shengUbootSrc": "shengUbootSrc"
       }
     },
     "shengFirmware": {
@@ -100,17 +101,36 @@
     "shengKernelSrc": {
       "flake": false,
       "locked": {
-        "lastModified": 1790159858,
-        "narHash": "sha256-wYi8eRdqDGy6Ta8K6udnEgjFyANiz4Fk0q53dfyNGSE=",
-        "owner": "DotRedstone",
-        "repo": "linux-sheng",
-        "rev": "c4b27e2cec1371e166f443877812639d4d0d33da",
+        "lastModified": 1793208639,
+        "narHash": "sha256-JTCs68IQn4w7+jRbU6YheZEd1drA4dnmjA8MnLxd+Z4=",
+        "ref": "codex/fix-sheng-dispcc-handoff",
+        "rev": "125eb0c0bfb52e1ce3e15c1b8c976031fba09501",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/DotRedstone/linux-sheng"
+      },
+      "original": {
+        "ref": "codex/fix-sheng-dispcc-handoff",
+        "rev": "125eb0c0bfb52e1ce3e15c1b8c976031fba09501",
+        "shallow": true,
+        "type": "git",
+        "url": "https://github.com/DotRedstone/linux-sheng"
+      }
+    },
+    "shengUbootSrc": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1790028721,
+        "narHash": "sha256-P8/MBaIueMPC5cuCBcWfYLPKDhyZHVwEcEimoYC3tGE=",
+        "owner": "u-boot",
+        "repo": "u-boot",
+        "rev": "a06e89ab05eaa2b8344d521319399333cd760ae5",
         "type": "github"
       },
       "original": {
-        "owner": "DotRedstone",
-        "ref": "upgrade/sheng-7.1.8",
-        "repo": "linux-sheng",
+        "owner": "u-boot",
+        "repo": "u-boot",
+        "rev": "a06e89ab05eaa2b8344d521319399333cd760ae5",
         "type": "github"
       }
     }

@@ -93,6 +93,18 @@ jobs:
             exit 1
           fi
 
+          sha256sum out/kernel/boot_sheng_nixos.img > out/kernel/boot.sha256
+
+      - name: Upload boot_b diagnostic image
+        uses: actions/upload-artifact@v7
+        with:
+          name: sheng-boot-b-diagnostic
+          path: |
+            out/kernel/boot_sheng_nixos.img
+            out/kernel/boot.sha256
+          if-no-files-found: error
+          retention-days: 14
+
       - name: Package matching kernel modules
         run: |
           set -euo pipefail
@@ -115,28 +127,26 @@ jobs:
             -czf "out/kernel/sheng-linux-$kernel_version-modules.tar.gz" \
             "$kernel_version"
 
-          grep -qxF 'CONFIG_INPUT_FPC1552=y' out/kernel-package/build.config || {
-              echo "ERROR: FPC1552 fingerprint resource driver is not built in"
-              exit 1
-            }
-
           grep -qxF 'CONFIG_TOUCHSCREEN_NT36532E_SPI=m' out/kernel-package/build.config || {
               echo "ERROR: NT36532E touchscreen driver is not built as a module"
               exit 1
             }
 
-          thp_module="$(find "$modules_dir" -type f -name 'nt36532e_ts.ko*' -print -quit)"
-          if [ -z "$thp_module" ]; then
-            echo "ERROR: NT36532E THP module is missing from the kernel package"
+          touchscreen_module="$(find "$modules_dir" -type f -name 'nt36532e_ts.ko*' -print -quit)"
+          if [ -z "$touchscreen_module" ]; then
+            echo "ERROR: NT36532E native touchscreen module is missing from the kernel package"
             exit 1
           fi
 
-          mkdir -p out/thp-module
-          cp "$thp_module" out/thp-module/
-          sha256sum out/thp-module/nt36532e_ts.ko* \
-            > out/thp-module/sha256sums.txt
+          mkdir -p out/touchscreen-module
+          cp "$touchscreen_module" out/touchscreen-module/
+          sha256sum out/touchscreen-module/nt36532e_ts.ko* \
+            > out/touchscreen-module/sha256sums.txt
 
-          sha256sum out/kernel/* > out/kernel/sha256sums.txt
+          printf '%s\n' "$GITHUB_SHA" > out/kernel/source-revision
+          readlink -f out/kernel-package > out/kernel/kernel.store-path
+          (cd out/kernel && sha256sum -- * > ../kernel.sha256sums.txt)
+          mv out/kernel.sha256sums.txt out/kernel/sha256sums.txt
 
       - name: Upload kernel artifact
         uses: actions/upload-artifact@v7
@@ -145,11 +155,11 @@ jobs:
           path: out/kernel/
           retention-days: 14
 
-      - name: Upload standalone NT36532E THP module
+      - name: Upload standalone NT36532E native touchscreen module
         uses: actions/upload-artifact@v7
         with:
-          name: sheng-nt36532e-thp-module
-          path: out/thp-module/
+          name: sheng-nt36532e-native-module
+          path: out/touchscreen-module/
           retention-days: 14
 
       - name: Create release

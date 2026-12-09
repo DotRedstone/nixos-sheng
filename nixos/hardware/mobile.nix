@@ -34,7 +34,7 @@ let
   rootfsFirmware = pkgs.buildEnv {
     name = "sheng-rootfs-firmware";
     paths = [
-      pkgs.sheng-firmware
+      pkgs.sheng-stage2-firmware
       pkgs.sheng-touch-firmware
       pkgs.wireless-regdb
     ];
@@ -81,22 +81,18 @@ in
     location = "/rootfs.img";
     extraPadding = 1024 * 1024 * 1024;
 
-    # Mobile NixOS defaults to Android's legacy make_ext4fs. Use current
-    # e2fsprogs so new images carry checksums for directories, inodes, block
-    # bitmaps, and the journal instead of discovering damage only on access.
+    # 使用 e2fsprogs 生成带元数据校验和的 ext4，并在 fakeroot 中
+    # 保留 Nix 系统属主；容量预估在 mkfs 前重新按 4 KiB 对齐。
+    nativeBuildInputs = [ pkgs.buildPackages.fakeroot ];
     buildPhases.copyPhase = lib.mkForce ''
-      faketime -f "1970-01-01 00:00:01" \
-        mkfs.ext4 \
-          -F \
-          -b "$blockSize" \
-          -e remount-ro \
-          -m 0 \
-          -O metadata_csum,64bit,dir_index,extent,flex_bg,huge_file,extra_isize,dir_nlink \
-          -E lazy_itable_init=0,lazy_journal_init=0 \
-          -L linux \
-          -U ee8d3593-59b1-480e-a3b6-4fefb17ee7d8 \
-          -d . \
-          "$img"
+      bash ${../../scripts/sheng-rootfs-image.sh} create \
+        "$img" "$blockSize" "${toString config.users.groups.nixbld.gid}" \
+        ee8d3593-59b1-480e-a3b6-4fefb17ee7d8
+    '';
+
+    # 新建镜像应当无错；不得依赖自动修复掩盖打包缺陷。
+    buildPhases.checkPhase = lib.mkForce ''
+      e2fsck -fn "$img"
     '';
 
     # Keep this aligned with Mobile NixOS' default rootfs.nix populate logic.
@@ -146,6 +142,7 @@ in
     '';
 
     additionalCommands = ''
+      bash ${../../scripts/sheng-rootfs-image.sh} geometry "$img"
       echo ":: Adding hydra-build-products"
       (PS4=" $ "; set -x
       mkdir -p $out_path/nix-support

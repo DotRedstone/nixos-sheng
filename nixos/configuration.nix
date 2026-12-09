@@ -16,6 +16,7 @@
     ./modules/sheng-fingerprint.nix
     ./modules/sheng-performance.nix
     ./modules/sheng-rootfs-health.nix
+    ./modules/sheng-uboot-efi.nix
     ./modules/xiaomi-mipps-auth.nix
     ./modules/xiaomi-pen-status.nix
     ./modules/xiaomi-sheng-thp.nix
@@ -103,9 +104,12 @@
 
   services.xiaomi-mipps-auth.enable = true;
   services.xiaomi-pen-status.enable = true;
-  services.xiaomi-sheng-thp.enable = true;
-  services.sheng-fingerprint.enable = true;
-  services.sheng-fingerprint.wakeUnlock = true;
+  # 125eb0c 的 NT36532E 使用内核原生输入，不提供 THP procfs ABI。
+  services.xiaomi-sheng-thp.enable = lib.mkDefault false;
+  services.sheng-uboot-efi.enable = true;
+  # 固定的显示接管内核缺少 FPC1552 资源驱动；保留模块待内核移植。
+  services.sheng-fingerprint.enable = lib.mkDefault false;
+  services.sheng-fingerprint.wakeUnlock = lib.mkDefault false;
 
   console = {
     earlySetup = true;
@@ -133,11 +137,23 @@
         exit 1
       fi
 
+      # EFI 世代菜单由 systemd-boot 显示；不要留下旧 stage-1 菜单标记。
+      if [ -d /sys/firmware/efi ]; then
+        exec systemctl reboot
+      fi
+
       install -d -m 0755 /var/lib/sheng-boot-menu
       : > /var/lib/sheng-boot-menu/requested
       sync
       systemctl reboot
     '';
+    sheng-reboot-bootloader = pkgs.writeShellApplication {
+      name = "sheng-reboot-bootloader";
+      runtimeInputs = [ pkgs.perl ];
+      text = ''
+        exec perl ${./scripts/sheng-reboot-bootloader.pl}
+      '';
+    };
     sheng-nixos-rebuild = pkgs.writeShellScriptBin "sheng-nixos-rebuild" ''
       set -eu
 
@@ -199,6 +215,7 @@
     sheng-check
     sheng-nixos-rebuild
     sheng-reboot-generation-menu
+    sheng-reboot-bootloader
     sheng-alsa-ucm
     alsa-ucm-conf
     alsa-utils

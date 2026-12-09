@@ -21,7 +21,7 @@
 
   hardware.enableRedistributableFirmware = true;
   hardware.firmware = [
-    pkgs.sheng-firmware
+    pkgs.sheng-stage2-firmware
     pkgs.sheng-touch-firmware
   ];
   hardware.wirelessRegulatoryDatabase = true;
@@ -46,66 +46,35 @@
     "rfkill"
   ];
 
-  # WCN7850 occasionally exposes only 2.4 GHz after its first firmware boot.
-  # 保留两阶段探测。udev 暂时阻止 NetworkManager 管理第一轮网卡，桌面可并行启动。
+  # 由服务控制板载 WCN7850 的加载顺序，避免 PCI modalias 提前触发探测。
   boot.blacklistedKernelModules = [ "ath12k_wifi7" ];
-  services.udev.extraRules = ''
-    ACTION=="add|change|move", SUBSYSTEM=="net", DRIVERS=="ath12k_wifi7_pci", TEST!="/run/sheng-wifi/ready", ENV{NM_UNMANAGED}!="1|true", ENV{NM_UNMANAGED}="1", ENV{SHENG_WIFI_PROBE}="1"
-    ACTION=="change", SUBSYSTEM=="net", DRIVERS=="ath12k_wifi7_pci", IMPORT{db}="SHENG_WIFI_PROBE", ENV{SHENG_WIFI_PROBE}=="1", TEST=="/run/sheng-wifi/ready", ENV{NM_UNMANAGED}="", ENV{SHENG_WIFI_PROBE}=""
-  '';
 
   systemd.services.sheng-wifi-modules = {
     description = "Load sheng Wi-Fi PCIe/MHI/ath12k modules";
     wantedBy = [ "multi-user.target" ];
     after = [ "systemd-modules-load.service" ];
+    # NetworkManager 通过 udev 接收新网卡事件，桌面可与固件初始化并行。
     serviceConfig = {
       Type = "exec";
       RemainAfterExit = true;
-      RuntimeDirectory = "sheng-wifi";
-      RuntimeDirectoryPreserve = "yes";
     };
     script = ''
-      rm -f /run/sheng-wifi/ready
-      release_wifi() {
-        touch /run/sheng-wifi/ready
-        for interface in /sys/class/net/wlan0 /sys/class/net/wlp1s0; do
-          if [ -e "$interface" ]; then
-            ${pkgs.systemd}/bin/udevadm trigger --action=change "$interface" || true
-          fi
-        done
-      }
-      trap release_wifi EXIT
       for module in pwrseq_qcom_wcn mhi mhi_pci_generic qrtr_mhi mhi_wwan_ctrl mhi_wwan_mbim mhi_net cfg80211; do
         ${pkgs.kmod}/bin/modprobe "$module" || true
       done
 
-      # The first WCN firmware cycle can leave all 5 GHz BSSes invisible even
-      # after the regulatory domain settles. A driver-only second cycle fixes
-      # it without rebooting the tablet or resetting shared Bluetooth power.
-      ${pkgs.kmod}/bin/modprobe ath12k_wifi7
-      for attempt in $(seq 1 10); do
-        if [ -e /sys/class/net/wlan0 ] || [ -e /sys/class/net/wlp1s0 ]; then
-          break
-        fi
-        sleep 1
-      done
-      sleep 2
-
-      ${pkgs.kmod}/bin/modprobe -r ath12k_wifi7 || true
-      ${pkgs.kmod}/bin/modprobe -r ath12k || true
-      sleep 1
-      release_wifi
-      trap - EXIT
+      # 7.3 上卸载时可能出现 QMI mode-off 超时，重载后 WMI 命令也会超时。
       ${pkgs.kmod}/bin/modprobe ath12k_wifi7
 
       for attempt in $(seq 1 15); do
         if [ -e /sys/class/net/wlan0 ] || [ -e /sys/class/net/wlp1s0 ]; then
+          echo "WCN7850 appeared after single-pass initialization"
           exit 0
         fi
         sleep 1
       done
 
-      echo "WCN7850 interface did not return after the recovery cycle" >&2
+      echo "WCN7850 interface missing after single-pass initialization" >&2
       exit 1
     '';
   };

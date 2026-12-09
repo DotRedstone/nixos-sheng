@@ -15,8 +15,9 @@ let
   llvmPkgs = pkgs.llvmPackages;
 in
 mobile-nixos.kernel-builder-clang {
-  version = "7.1.8";
-  modDirVersion = "7.1.8";
+  # 固定已验证 EFI 显示接管的 7.3.0 基线；完整硬件验收仍待完成。
+  version = "7.3.0";
+  modDirVersion = "7.3.0";
   src = shengKernelSrc;
   configfile = ./config.aarch64;
   patches = [ ];
@@ -42,6 +43,9 @@ mobile-nixos.kernel-builder-clang {
     "OBJDUMP=${llvmPkgs.llvm}/bin/llvm-objdump"
     "READELF=${llvmPkgs.llvm}/bin/llvm-readelf"
     "STRIP=${llvmPkgs.llvm}/bin/llvm-strip"
+    # Linux 7.3 uses certs/extract-cert at build time; embed OpenSSL's Nix store
+    # runtime library path in host tools so libcrypto.so.3 can be resolved.
+    "HOSTLDFLAGS=-Wl,-rpath,${buildPackages.openssl.out}/lib"
     "KCFLAGS=-Wno-error=unused-command-line-argument"
     "KCPPFLAGS=-Wno-error=unused-command-line-argument"
   ];
@@ -69,7 +73,7 @@ mobile-nixos.kernel-builder-clang {
     require_config "CONFIG_VFAT_FS=m"
     require_config "CONFIG_BTRFS_FS=m"
     require_config "CONFIG_EROFS_FS=m"
-    require_config "CONFIG_INPUT_FPC1552=y"
+    # 125eb0c 不含 FPC1552；指纹服务在候选版中默认禁用。
 
     # These groups can disappear without making the image unbootable. Check
     # the effective Kconfig so dependency changes fail in CI instead of later
@@ -110,6 +114,9 @@ mobile-nixos.kernel-builder-clang {
     require_config "CONFIG_TOUCHSCREEN_NT36532E_SPI=m"
     require_config "CONFIG_VIDEO_S5KJN1_SHENG=m"
     require_config "CONFIG_VIDEO_OV32D40=m"
+
+    echo "--- upstream baseline capability gaps (expected) ---"
+    grep -nE "^CONFIG_INPUT_FPC1552=|^# CONFIG_INPUT_FPC1552 is not set" build/.config || true
 
     echo "--- io_uring ---"
     grep -nE '^CONFIG_IO_URING=|^# CONFIG_IO_URING is not set' build/.config || true

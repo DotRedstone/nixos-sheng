@@ -63,6 +63,9 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
+      - name: Test rootfs packaging
+        run: nix build ./nixos#checks.aarch64-linux.rootfsImagePackaging --no-link --no-write-lock-file
+
       - name: Inject dynamic credentials
         env:
           INPUT_USERNAME: ${{ inputs.username }}
@@ -114,9 +117,10 @@ jobs:
             --fallback
 
       - name: Build image
-        run: |
-          chmod +x build-nixos-rootfs.sh
-          sudo env "PATH=$PATH" "NIX_PATH=$NIX_PATH" IMAGE_SIZE="${{ github.event.inputs.image_size }}" ROOTFS_FLAKE_ATTR="${{ github.event.inputs.rootfs_flake_attr }}" ./build-nixos-rootfs.sh
+        env:
+          IMAGE_SIZE: ${{ inputs.image_size }}
+          ROOTFS_FLAKE_ATTR: ${{ inputs.rootfs_flake_attr }}
+        run: ./build-nixos-rootfs.sh
 
       - name: Verify rootfs integrity features
         run: |
@@ -124,6 +128,7 @@ jobs:
 
           image="$(find out -maxdepth 1 -type f -name 'nixos-sheng-*.img' -print -quit)"
           test -n "$image"
+          bash scripts/sheng-rootfs-image.sh geometry "$image"
           sudo e2fsck -fn "$image"
 
           features="$(sudo dumpe2fs -h "$image" 2>/dev/null | awk -F: '/Filesystem features/ { print $2 }')"
@@ -147,7 +152,8 @@ jobs:
             rmdir "$mount_dir"
           }
           trap cleanup EXIT
-          sudo mount -o loop,ro "$image" "$mount_dir"
+          sudo mount -o loop,ro,noload "$image" "$mount_dir"
+          sudo bash scripts/sheng-rootfs-image.sh ownership "$mount_dir"
 
           for firmware in \
             lib/firmware/novatek/novatek_nt36532_n81a_fw_csot.bin \
@@ -160,6 +166,22 @@ jobs:
             }
           done
 
+          (
+            cd "$mount_dir/lib/firmware/ath12k/WCN7850/hw2.0"
+            for firmware in amss.bin m3.bin board-2.bin; do
+              if [[ ! -f "$firmware" || -L "$firmware" || "$(stat -c '%u:%g' "$firmware")" != 0:0 ]]; then
+                echo "ERROR: $firmware must be a regular file owned by 0:0" >&2
+                exit 1
+              fi
+            done
+            # c7-00108 upstream firmware pair and the unchanged Sheng board database.
+            sha256sum --check --strict <<'EOF'
+          43aadfd3df887f27de74020273aee484bac6a31dd53068f91baf2a9b094d6a68  amss.bin
+          0e72f44df7defc269fe92dcea25d4d409046c04b77d41c510c52879b3dfc1055  m3.bin
+          aac797ca0a7f67175658105755f4595e9e6b751ae38433b632920e6ea48b421a  board-2.bin
+          EOF
+          )
+
           for module in hid-nanosic-wn8030.ko nt36532e_ts.ko; do
             find -L "$mount_dir/lib/modules" -type f -name "$module*" -size +0c \
               -print -quit | grep -q . || {
@@ -168,11 +190,31 @@ jobs:
             }
           done
 
+      - name: Record rootfs provenance
+        run: |
+          set -euo pipefail
+          case "${{ inputs.rootfs_flake_attr }}" in
+            mobileRootfsImageGnome) configuration=sheng ;;
+            mobileRootfsImage) configuration=sheng-minimal ;;
+            *) exit 1 ;;
+          esac
+          printf '%s\n' "$GITHUB_SHA" > out/rootfs.source-revision
+          nix eval --no-write-lock-file --raw \
+            "./nixos#nixosConfigurations.${configuration}.config.boot.kernelPackages.kernel.outPath" \
+            > out/rootfs.kernel.store-path
+          echo >> out/rootfs.kernel.store-path
+          (cd out && sha256sum nixos-sheng-*.img > rootfs.sha256)
+
       - name: Upload artifact
         uses: actions/upload-artifact@v7
         with:
           name: nixos-sheng-rootfs-${{ github.event.inputs.rootfs_flake_attr }}
-          path: out/nixos-sheng-*.img
+          path: |
+            out/nixos-sheng-*.img
+            out/rootfs.source-revision
+            out/rootfs.kernel.store-path
+            out/rootfs.sha256
+          if-no-files-found: error
           retention-days: 14
 
       - name: Create release

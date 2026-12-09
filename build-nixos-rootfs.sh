@@ -7,6 +7,8 @@
 # ---
 set -euo pipefail
 
+IMAGE_HELPER="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/scripts/sheng-rootfs-image.sh"
+
 IMAGE_SIZE="${IMAGE_SIZE:-auto}"
 ROOTFS_FLAKE_ATTR="${ROOTFS_FLAKE_ATTR:-mobileRootfsImage}"
 FILESYSTEM_UUID="${FILESYSTEM_UUID:-ee8d3593-59b1-480e-a3b6-4fefb17ee7d8}"
@@ -64,31 +66,38 @@ if [ -z "${ROOTFS_SOURCE}" ] || [ ! -f "${ROOTFS_SOURCE}" ]; then
     exit 1
 fi
 
-echo "==> Copying rootfs image to ${OUT_DIR}/${ROOTFS_IMG}"
+# 校验完成前不要将临时文件暴露为可刷写的 .img。
+ROOTFS_OUTPUT="${OUT_DIR}/${ROOTFS_IMG}"
+ROOTFS_TEMP="$(mktemp "${ROOTFS_OUTPUT}.partial.XXXXXX")"
+trap 'rm -f -- "${ROOTFS_TEMP}"' EXIT
+
+echo "==> Copying rootfs image to ${ROOTFS_OUTPUT}"
 case "${ROOTFS_SOURCE}" in
     *.zst)
         if ! command -v zstd >/dev/null 2>&1; then
             echo "zstd is required to decompress ${ROOTFS_SOURCE}"
             exit 1
         fi
-        zstd -dc "${ROOTFS_SOURCE}" > "${OUT_DIR}/${ROOTFS_IMG}"
+        zstd -dc "${ROOTFS_SOURCE}" > "${ROOTFS_TEMP}"
         ;;
     *)
-        cp "${ROOTFS_SOURCE}" "${OUT_DIR}/${ROOTFS_IMG}"
+        cp --reflink=auto --sparse=always "${ROOTFS_SOURCE}" "${ROOTFS_TEMP}"
         ;;
 esac
 
-chmod +w "${OUT_DIR}/${ROOTFS_IMG}"
+chmod u+w "${ROOTFS_TEMP}"
+bash "${IMAGE_HELPER}" geometry "${ROOTFS_TEMP}"
 
 if [ "${IMAGE_SIZE}" != "auto" ]; then
     echo "==> Resizing rootfs image to ${IMAGE_SIZE}"
-    e2fsck -fy "${OUT_DIR}/${ROOTFS_IMG}"
-    truncate -s "${IMAGE_SIZE}" "${OUT_DIR}/${ROOTFS_IMG}"
-    resize2fs "${OUT_DIR}/${ROOTFS_IMG}"
+    bash "${IMAGE_HELPER}" resize "${ROOTFS_TEMP}" "${IMAGE_SIZE}"
 fi
 
 echo "==> Setting rootfs UUID ${FILESYSTEM_UUID}"
-tune2fs -U "${FILESYSTEM_UUID}" "${OUT_DIR}/${ROOTFS_IMG}" >/dev/null
+tune2fs -U "${FILESYSTEM_UUID}" "${ROOTFS_TEMP}" >/dev/null
+bash "${IMAGE_HELPER}" geometry "${ROOTFS_TEMP}"
+e2fsck -fn "${ROOTFS_TEMP}"
+mv -- "${ROOTFS_TEMP}" "${ROOTFS_OUTPUT}"
 
 echo "Done: ${OUT_DIR}/${ROOTFS_IMG}"
 echo "Note: a Mobile NixOS rootfs is expected to contain nix/store and nix-path-registration."
