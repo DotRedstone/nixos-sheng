@@ -175,3 +175,54 @@ orig/compr/mem_used、pswpin/out、memory PSI、前台延迟 p50/p95/p99，
 无 OOM/BUG/卡死、前台未被错误回收，退出后 DAMON 与测试资源清理。
 若减少 tried 或 CPU 但实际目标回收明显下降，不能将其解读为优化。
 没有达到门槛或未采集到有效目标的轮次报告为失败/无效，不混入性能统计。
+
+## Sheng 实机首轮：2026-12-09
+
+设备已采用 U-Boot/EFI、systemd-boot 和 7.3.0 stage-2，故不刷
+`boot_b`。从上述 CI boot 镜像提取 ARM64 EFI-stub Image、独立 Sheng
+DTB 和配套 initrd，在 ESP 新建实验项，另行安装 7.1.8 模块目录并执行
+`depmod -a 7.1.8`。EFI 变量只读，使用手动选择实验项；原默认项保持
+不变，进入试验后恢复原 3 秒倒计时。
+
+7.1.8 进入 stage-2、systemd running、无失败 unit，实际 `/proc/config.gz`
+与已校验镜像配置一致。zram 成功使用匹配模块，zstd，3,803,132 KiB swap；
+节点 `0`，三个内建 DAMON 策略均未运行。**EFI 启动路径下物理屏幕黑屏**，
+尽管 DRM DSI connected、背光节点和 framebuffer 存在；仅以 ADB 无头
+方式完成本轮，不认定显示验收通过。
+
+### 协议与首轮结果
+
+使用源实验辅助器 ARM64 编译结果及安全改造的脚本副本：保持
+系统 zram0 配置，限定 P1/P4，用独立 memcg（1 GiB memory.max）和
+tracefs instance，只在无其它 kdamond 时启动。保留 21 个 System RAM
+不连续区间、初始 135 regions、min/max 128/512，5 ms sample、100 ms
+aggregation/apply、配额 8 MiB/500 ms、fail charge 1/1024、12 s 窗口；
+退出恢复反馈参数，不重置系统 swap。两场景各顺序执行同一 seed 101
+的对照、spatial=0 反馈和完整栈（stride=4）。
+
+| 场景 | Arm | tried GiB | applied MiB | kdamond CPU ms | 前台 swap KiB | M3 split trace |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| P1 | N | 115.12 | 64.20 | 3030 | 0 | 0 |
+| P1 | Y spatial=0 | 28.70 | 64.19 | 2180 | 0 | 0 |
+| P1 | Y spatial=2 | 26.53 | 64.20 | 2170 | 0 | 8 |
+| P4 | N | 112.72 | 64.07 | 2630 | 0 | 0 |
+| P4 | Y spatial=0 | 25.44 | 64.09 | 1540 | 0 | 0 |
+| P4 | Y spatial=2 | 24.33 | 64.08 | 1470 | 0 | 17 |
+
+完整栈相对对照 P1 tried/CPU 降低 76.95%/28.38%，P4 降低
+78.41%/44.11%。applied 基本不变，前台 swap 始终为 0；P1 前台 p99
+分别为 1170/1161/1157 µs，major fault 均为 0，操作速率小幅下降。
+六轮都有结束标记，trace overrun/drop 均为 0，M3 分裂事件实际出现。
+无内存 PSI stall、无 OOM/BUG，退出后 kdamond=0、zram 已用 0、
+测试 cgroup 与 tracefs 实例均清理。tried 是累计尝试量，可能重复覆盖
+同一物理区间，不能解读为唯一物理页数。
+
+该结果仅是单种子、固定顺序、带 trace 的首轮功能及效果信号，
+不代表统计显著性、总体应用性能或生产验收；需交错多种子和无 trace
+复测。原始日志、执行脚本副本与摘要保存在本地 ignored 输出目录
+`out/damon-outcome/latest-device-run/` 和 `out/damon-outcome/target-harness/`。
+
+本轮结束重启返回 7.3.0，stage-2 profile 一致，systemd running。
+`boot_b` 哈希和 `loader.conf` 与起始快照一致，现有启动项未被覆盖；
+实际返回的旧 7.3.0 EFI entry 与首轮起始 entry 不同，不能声称精确
+启动载荷相同。实验 EFI 项及 7.1.8 独立模块目录保留，便于继续复测。
