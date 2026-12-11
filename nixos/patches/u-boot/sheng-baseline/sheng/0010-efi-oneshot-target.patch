@@ -1,0 +1,133 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] sheng: add one-shot EFI handoff target hook for UEFI frontends
+
+Future UEFI graphical boot frontends need a clean, self-clearing contract
+to hand control back to U-Boot for non-UEFI actions such as staging a
+next-boot Android A-slot handoff or returning to the U-Boot recovery menu.
+
+Declare efi_platform_consume_oneshot_target() in include/efi_loader.h,
+invoke it whenever do_bootefi_exec() returns to U-Boot, unconditionally
+delete ShengOneShotTarget (under Sheng's vendor GUID) once read, decode
+either UTF-16LE (CHAR16) or ASCII/UTF-8 payloads, and export only
+allowlisted targets ("android-a", "linux-fallback", "menu") to the
+volatile U-Boot environment variable sheng_oneshot_target.
+
+--- a/include/efi_loader.h
++++ b/include/efi_loader.h
+@@ -623,6 +623,8 @@
+ efi_status_t efi_install_initrd(void *initrd, size_t initd_sz);
+ /* Execute loaded UEFI image */
+ efi_status_t do_bootefi_exec(efi_handle_t handle, void *load_options);
++/* Consume a board-specific one-shot handoff request on return from EFI */
++void efi_platform_consume_oneshot_target(void);
+ /* Run loaded UEFI image with given fdt */
+ efi_status_t efi_binary_run(void *image, size_t size, void *fdt, void *initrd, size_t initrd_sz);
+ 
+--- a/lib/efi_loader/efi_helper.c
++++ b/lib/efi_loader/efi_helper.c
+@@ -24,6 +24,11 @@
+ #include <linux/libfdt.h>
+ #include <linux/list.h>
+ 
++/* A board may consume a one-shot UEFI handoff request on return to U-Boot. */
++void __weak efi_platform_consume_oneshot_target(void)
++{
++}
++
+ #undef BOOTEFI_NAME
+ 
+ #if HOST_ARCH == HOST_ARCH_X86_64
+@@ -716,6 +721,8 @@
+ 	/* Control is returned to U-Boot, disable EFI watchdog */
+ 	efi_set_watchdog(0);
+ 
++	efi_platform_consume_oneshot_target();
++
+ 	return ret;
+ }
+ 
+--- a/arch/arm/mach-snapdragon/board.c
++++ b/arch/arm/mach-snapdragon/board.c
+@@ -754,3 +754,82 @@
+ 	}
+ 	dcache_enable();
+ }
++
++/*
++ * Consume a one-shot handoff request set by a UEFI frontend before returning
++ * control to U-Boot. Always delete the EFI variable so a non-volatile write
++ * cannot trap subsequent boots. Accept UTF-16LE (CHAR16) or ASCII payloads.
++ */
++void efi_platform_consume_oneshot_target(void)
++{
++	static const efi_guid_t guid =
++		EFI_GUID(0xf14997e2, 0x2327, 0x432f, 0x9f, 0x1c,
++			 0x11, 0x53, 0x99, 0xfb, 0xe7, 0xa7);
++	static const char *const allowed[] = {
++		"android-a",
++		"linux-fallback",
++		"menu",
++	};
++	u8 raw[64];
++	char target[32];
++	efi_uintn_t size = sizeof(raw);
++	efi_status_t ret;
++	size_t len = 0, off, i;
++
++	if (!of_machine_is_compatible("xiaomi,sheng"))
++		return;
++
++	env_set("sheng_oneshot_target", NULL);
++
++	ret = efi_get_variable_int(u"ShengOneShotTarget", &guid,
++				   NULL, &size, raw, NULL);
++	if (ret == EFI_NOT_FOUND)
++		return;
++
++	efi_set_variable_int(u"ShengOneShotTarget", &guid,
++			     0, 0, NULL, false);
++
++	if (ret != EFI_SUCCESS || !size || size > sizeof(raw))
++		return;
++
++	if (size >= 2 && (size % 2) == 0 && raw[0] != 0 && raw[1] == 0) {
++		for (off = 0; off < size; off += 2) {
++			if (raw[off + 1] != 0)
++				return;
++			if (raw[off] == 0)
++				break;
++			if (len + 1 >= sizeof(target))
++				return;
++			target[len++] = (char)raw[off];
++		}
++		for (; off < size; off += 2) {
++			if (raw[off] != 0 || raw[off + 1] != 0)
++				return;
++		}
++	} else {
++		for (off = 0; off < size; off++) {
++			if (raw[off] == 0)
++				break;
++			if (len + 1 >= sizeof(target))
++				return;
++			target[len++] = (char)raw[off];
++		}
++		for (; off < size; off++) {
++			if (raw[off] != 0)
++				return;
++		}
++	}
++
++	if (!len)
++		return;
++	target[len] = '\0';
++
++	for (i = 0; i < ARRAY_SIZE(allowed); i++) {
++		if (!strcmp(target, allowed[i])) {
++			env_set("sheng_oneshot_target", allowed[i]);
++			return;
++		}
++	}
++
++	log_warning("Ignoring unknown Sheng EFI one-shot target\n");
++}
