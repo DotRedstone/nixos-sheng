@@ -268,6 +268,8 @@ else
     strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${android_esp_dev}"; then'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0x100'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0'
+    strings ${firmwareImage} | grep -Fq 'sheng_next}" = touch-probe'
+    strings ${firmwareImage} | grep -Fq 'sheng_touch_probe --auto-log'
     ! strings ${firmwareImage} | grep -Fq 'sheng_oneshot_target}" = shell'
     ! strings ${firmwareImage} | grep -Fq 'androidboot.boot_devices=soc/1d84000.ufshc'
   ''}
