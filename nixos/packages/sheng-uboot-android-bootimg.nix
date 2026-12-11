@@ -51,6 +51,8 @@ let
       ../patches/u-boot/sheng-baseline/sheng/0003-sheng-abl-framebuffer.patch
       ../patches/u-boot/sheng-baseline/sheng/0004-efi-abl-boot-reason.patch
       ../patches/u-boot/sheng-baseline/sheng/0005-charger-hide-efi-menu.patch
+      ../patches/u-boot/sheng-baseline/sheng/0009-efi-esp-linux-boot-only.patch
+      ../patches/u-boot/sheng-baseline/sheng/0010-efi-oneshot-target.patch
     ] ++ lib.optionals androidDirectProbe [
       ../patches/u-boot/sheng-baseline/sheng/0006-charger-bypass-direct-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0007-abl-boot-reason-embedded-dt.patch
@@ -90,12 +92,46 @@ let
       # The ARM64 header subtracts Snapdragon's 0x80000000 RAM base.
       CONFIG_TEXT_BASE=0x80000000
       CONFIG_PHY_QCOM_PM8550B_EUSB2=y
+      # [UEFI Core & Boot Manager]
       CONFIG_EFI_LOADER=y
+      CONFIG_EFI_BINARY_EXEC=y
+      CONFIG_EFI_BOOTMGR=y
       CONFIG_CMD_BOOTEFI=y
+      CONFIG_CMD_BOOTEFI_BINARY=y
+      CONFIG_CMD_BOOTEFI_BOOTMGR=y
+      CONFIG_CMD_NVEDIT_EFI=y
+      CONFIG_CMD_EFIDEBUG=y
+      CONFIG_CMD_EFICONFIG=y
+      # [UEFI Persistent Variable Store (linux-boot ESP /ubootefi.var)]
+      CONFIG_EFI_VARIABLE_FILE_STORE=y
+      # CONFIG_EFI_VARIABLE_NO_STORE is not set
+      # CONFIG_EFI_RT_VOLATILE_STORE is not set
+      CONFIG_EFI_VAR_BUF_SIZE=131072
+      # [UEFI Protocols for Graphical Frontends & Kernel Handoff]
+      CONFIG_EFI_DT_FIXUP=y
+      CONFIG_EFI_LOAD_FILE2_INITRD=y
+      CONFIG_EFI_RNG_PROTOCOL=y
+      CONFIG_EFI_DEVICE_PATH_TO_TEXT=y
+      CONFIG_EFI_DEVICE_PATH_UTIL=y
+      CONFIG_EFI_LOADER_HII=y
+      CONFIG_EFI_UNICODE_COLLATION_PROTOCOL2=y
+      CONFIG_EFI_UNICODE_CAPITALIZATION=y
+      # [UEFI GOP Display & Physical Key Input]
+      CONFIG_VIDEO=y
+      CONFIG_VIDEO_SIMPLE=y
+      CONFIG_VIDEO_BPP32=y
+      CONFIG_VIDEO_ANSI=y
+      CONFIG_BUTTON_KEYBOARD=y
+      CONFIG_CONSOLE_MUX=y
+      # [Partition & FAT ESP Support]
+      CONFIG_EFI_PARTITION=y
+      CONFIG_PARTITION_UUIDS=y
+      CONFIG_PARTITION_TYPE_GUID=y
       CONFIG_CMD_PART=y
       ${lib.optionalString androidDirectProbe ''
       CONFIG_CMD_ABOOTIMG=y
       CONFIG_CMD_ADTIMG=y
+      CONFIG_CMD_EXPORTENV=y
       CONFIG_CMD_IMPORTENV=y
       CONFIG_CMD_ITEST=y
       CONFIG_OF_LIBFDT_OVERLAY=y
@@ -106,12 +142,15 @@ let
       ''}
       CONFIG_CMD_FAT=y
       CONFIG_FS_FAT=y
+      CONFIG_FAT_WRITE=y
+      CONFIG_FAT_RENAME=y
       CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH=y
       CONFIG_CMD_PMIC=y
       CONFIG_NO_FB_CLEAR=y
       # 继承的 ABL 帧缓冲会在关机充电启动时短暂显示 U-Boot 标志。
       # CONFIG_VIDEO_LOGO is not set
       # This firmware only reads its EFI payload; Android slot writes stay with ABL.
+      # CONFIG_EFI_HAVE_RUNTIME_RESET is not set
       # CONFIG_EFI_RUNTIME_UPDATE_CAPSULE is not set
       # CONFIG_EFI_CAPSULE_ON_DISK is not set
       # CONFIG_EFI_CAPSULE_FIRMWARE_RAW is not set
@@ -146,6 +185,11 @@ let
       test -s drivers/phy/qcom/phy-pm8550b-eusb2.c
       grep -Fq 'generic_phy_init(&qcom_snps_eusb2->repeater)' drivers/phy/qcom/phy-qcom-snps-eusb2.c
       grep -Fq 'qcom,pm8550b-eusb2-repeater' drivers/phy/qcom/phy-pm8550b-eusb2.c
+      grep -Fq 'strcmp((const char *)part_info->name, "linux-boot")' lib/efi_loader/efi_disk.c
+      grep -Fq 'diskobj->media.read_only = 1;' lib/efi_loader/efi_disk.c
+      grep -Fq 'void efi_platform_consume_oneshot_target(void);' include/efi_loader.h
+      grep -Fq 'efi_platform_consume_oneshot_target' lib/efi_loader/efi_helper.c
+      grep -Fq 'ShengOneShotTarget' arch/arm/mach-snapdragon/board.c
     '';
   });
   firmwareImage = if androidDirectProbe then "${firmware}/u-boot.bin" else "${firmware}/u-boot-nodtb.bin";
@@ -195,6 +239,7 @@ else
   ${lib.optionalString androidDirectProbe ''
     grep -Fx 'CONFIG_CMD_ABOOTIMG=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_ADTIMG=y' ${firmware}/.config
+    grep -Fx 'CONFIG_CMD_EXPORTENV=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_IMPORTENV=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_ITEST=y' ${firmware}/.config
     grep -Fx 'CONFIG_OF_LIBFDT_OVERLAY=y' ${firmware}/.config
@@ -204,10 +249,25 @@ else
     grep -Fx 'CONFIG_ENV_DEFAULT_ENV_TEXT_FILE="board/qualcomm/sheng-android-direct.env"' ${firmware}/.config
     strings ${firmwareImage} | grep -Fq '/SHENG/ANDROID.ENV'
     strings ${firmwareImage} | grep -Fq 'android_profile_version'
-    strings ${firmwareImage} | grep -Fq 'sheng_charger_boot'
+    strings ${firmwareImage} | grep -Fq 'preboot=setenv android_esp_dev; setenv sheng_oneshot_target; setenv sheng_next;'
+    strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${android_esp_dev}"; then'
+    strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${android_esp_dev}"; then'
+    strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0x100'
+    strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0'
+    ! strings ${firmwareImage} | grep -Fq 'sheng_oneshot_target}" = shell'
     ! strings ${firmwareImage} | grep -Fq 'androidboot.boot_devices=soc/1d84000.ufshc'
   ''}
+  ${lib.optionalString (!autoFastboot) ''
+    strings ${firmwareImage} | grep -Fq 'boot_linux=setenv sheng_oneshot_target;'
+    strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=for bootdev in 0 1 2 3 4 5 6 7; do'
+    strings ${firmwareImage} | grep -Fq 'efi_handle_oneshot=if test "''${sheng_charger_boot}" = 1; then setenv sheng_oneshot_target; exit; fi;'
+    strings ${firmwareImage} | grep -Fq 'if bootefi bootmgr; then run efi_handle_oneshot;'
+  ''}
   grep -Fx '# CONFIG_VIDEO_LOGO is not set' ${firmware}/.config
+  grep -Fx '# CONFIG_EFI_RUNTIME_UPDATE_CAPSULE is not set' ${firmware}/.config
+  grep -Fx '# CONFIG_EFI_CAPSULE_ON_DISK is not set' ${firmware}/.config
+  grep -Fx '# CONFIG_EFI_HAVE_RUNTIME_RESET is not set' ${firmware}/.config
+  grep -Fx '# CONFIG_FASTBOOT_FLASH is not set' ${firmware}/.config
   strings ${firmwareImage} | grep -Fq 'qcom,pm8550b-eusb2-repeater'
   test "$(fdtget -t s ${firmwareDtb} /soc@0/usb@a600000 dr_mode)" = 'peripheral'
   fdtget ${firmwareDtb} /soc@0/usb@a600000 qcom,select-utmi-as-pipe-clk >/dev/null
@@ -218,10 +278,40 @@ else
     strings ${firmwareImage} | grep -Fqx 'bootcmd=run fastboot'
   ''}
   grep -Fx 'CONFIG_EFI_LOADER=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_BINARY_EXEC=y' ${firmware}/.config
   grep -Fx 'CONFIG_EFI_BOOTMGR=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_BOOTEFI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_BOOTEFI_BINARY=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_BOOTEFI_BOOTMGR=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_NVEDIT_EFI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_EFIDEBUG=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_EFICONFIG=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_VARIABLE_FILE_STORE=y' ${firmware}/.config
+  grep -Fx '# CONFIG_EFI_VARIABLE_NO_STORE is not set' ${firmware}/.config
+  grep -Fx '# CONFIG_EFI_RT_VOLATILE_STORE is not set' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_VAR_BUF_SIZE=131072' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_DT_FIXUP=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_LOAD_FILE2_INITRD=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_RNG_PROTOCOL=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_DEVICE_PATH_TO_TEXT=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_DEVICE_PATH_UTIL=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_LOADER_HII=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_UNICODE_COLLATION_PROTOCOL2=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_UNICODE_CAPITALIZATION=y' ${firmware}/.config
+  grep -Fx 'CONFIG_VIDEO=y' ${firmware}/.config
+  grep -Fx 'CONFIG_VIDEO_SIMPLE=y' ${firmware}/.config
+  grep -Fx 'CONFIG_VIDEO_BPP32=y' ${firmware}/.config
+  grep -Fx 'CONFIG_VIDEO_ANSI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_BUTTON_KEYBOARD=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CONSOLE_MUX=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_PARTITION=y' ${firmware}/.config
+  grep -Fx 'CONFIG_PARTITION_UUIDS=y' ${firmware}/.config
+  grep -Fx 'CONFIG_PARTITION_TYPE_GUID=y' ${firmware}/.config
   grep -Fx 'CONFIG_UFS_QCOM=y' ${firmware}/.config
   grep -Fx 'CONFIG_CMD_SCSI=y' ${firmware}/.config
   grep -Fx 'CONFIG_FS_FAT=y' ${firmware}/.config
+  grep -Fx 'CONFIG_FAT_WRITE=y' ${firmware}/.config
+  grep -Fx 'CONFIG_FAT_RENAME=y' ${firmware}/.config
   test "$(fdtget -t s ${firmwareDtb} / model)" = 'Xiaomi Pad 6S Pro 12.4'
   fdtget -t s ${firmwareDtb} / compatible | grep -Fqx 'xiaomi,sheng qcom,sm8550'
 

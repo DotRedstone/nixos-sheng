@@ -22,6 +22,8 @@ runCommand "sheng-u-boot-android-direct-v4-probe.img" {
     mode = "android-direct-v4-probe";
   };
 } ''
+  # Reuse the direct-probe derivation's full .config, DTB, and string assertions.
+  test -s ${directProbe}
   test -s ${firmware}/u-boot.bin
   strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=run menucmd; run boot_linux; reset'
   # 沿用独立 sheng-u-boot e569053 已通过 B 槽冷启动的封装参数。

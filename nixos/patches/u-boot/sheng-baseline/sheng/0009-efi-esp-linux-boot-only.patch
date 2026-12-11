@@ -1,0 +1,90 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] efi_loader: isolate Sheng EFI storage writes and SFS to linux-boot ESP
+
+Qualcomm UFS storage exposes multiple SCSI LUNs and Android/firmware
+partitions (such as NON-HLOS, efisp, logfs, userdata, super, and A/B slots).
+With FAT_WRITE enabled for EFI variable storage, leaving other partitions or
+whole-disk handles writable or exposing Simple File System on them creates
+an unnecessary write hazard to non-Linux partitions.
+
+On Xiaomi Pad 6S Pro (xiaomi,sheng), restrict writable EFI BlockIO,
+Simple File System protocol installation, ESP GUID publication, and
+efi_system_partition selection strictly to the dedicated UFS GPT partition
+named "linux-boot". Mark every other partition and whole-disk handle
+read-only (enforced by efi_disk_write_blocks -> EFI_WRITE_PROTECTED).
+
+--- a/lib/efi_loader/efi_disk.c
++++ b/lib/efi_loader/efi_disk.c
+@@ -414,8 +414,14 @@
+ 	struct efi_disk_obj *diskobj;
+ 	struct efi_object *handle;
+ 	const efi_guid_t *esp_guid = NULL;
++	bool sheng_writable_esp;
+ 	efi_status_t ret;
+ 
++	sheng_writable_esp = !of_machine_is_compatible("xiaomi,sheng") ||
++		(part && desc->uclass_id == UCLASS_SCSI && part_info &&
++		 (part_info->bootable & PART_EFI_SYSTEM_PARTITION) &&
++		 !strcmp((const char *)part_info->name, "linux-boot"));
++
+ 	/* Don't add empty devices */
+ 	if (!desc->lba)
+ 		return EFI_NOT_READY;
+@@ -492,9 +498,10 @@
+ 		diskobj->dp = efi_dp_append_node(dp_parent, node);
+ 		efi_free_pool(node);
+ 		diskobj->media.last_block = part_info->size - 1;
+-		if (part_info->bootable & PART_EFI_SYSTEM_PARTITION) {
++		if ((part_info->bootable & PART_EFI_SYSTEM_PARTITION) &&
++		    sheng_writable_esp) {
+ 			esp_guid = &efi_system_partition_guid;
+ 			info->system = 1;
+ 		}
+ 
+ 	} else {
+@@ -530,9 +537,10 @@
+ 	 * On partitions or whole disks without partitions install the
+ 	 * simple file system protocol if a file system is available.
+ 	 */
+-	if ((part || desc->part_type == PART_TYPE_UNKNOWN) &&
++	if (sheng_writable_esp &&
++	    (part || desc->part_type == PART_TYPE_UNKNOWN) &&
+ 	    efi_fs_exists(desc, part)) {
+ 		ret = efi_create_simple_file_system(desc, part, diskobj->dp,
+ 						    &diskobj->volume);
+ 		if (ret != EFI_SUCCESS)
+ 			goto error;
+@@ -556,29 +564,32 @@
+ 	diskobj->media.block_size = desc->blksz;
+ 	diskobj->media.io_align = desc->blksz;
+ 	if (part)
+ 		diskobj->media.logical_partition = 1;
++	if (!sheng_writable_esp)
++		diskobj->media.read_only = 1;
+ 	diskobj->ops.media = &diskobj->media;
+ 	if (disk)
+ 		*disk = diskobj;
+ 
+ 	EFI_PRINT("BlockIO: part %u, present %d, logical %d, removable %d"
+ 		  ", last_block %llu\n",
+ 		  part,
+ 		  diskobj->media.media_present,
+ 		  diskobj->media.logical_partition,
+ 		  diskobj->media.removable_media,
+ 		  diskobj->media.last_block);
+ 
+ 	/* Store first EFI system partition */
+ 	if (part && efi_system_partition.uclass_id == UCLASS_INVALID) {
+ 		if (part_info &&
+-		    part_info->bootable & PART_EFI_SYSTEM_PARTITION) {
++		    (part_info->bootable & PART_EFI_SYSTEM_PARTITION) &&
++		    sheng_writable_esp) {
+ 			efi_system_partition.uclass_id = desc->uclass_id;
+ 			efi_system_partition.devnum = desc->devnum;
+ 			efi_system_partition.part = part;
+ 			EFI_PRINT("EFI system partition: %s %x:%x\n",
+ 				  blk_get_uclass_name(desc->uclass_id),
+ 				  desc->devnum, part);
+ 		}
+ 	}
+ 	return EFI_SUCCESS;
