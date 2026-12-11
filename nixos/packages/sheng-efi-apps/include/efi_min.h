@@ -601,6 +601,11 @@ static const EFI_GUID EFI_DEVICE_PATH_PROTOCOL_GUID = {
     { 0x8EU, 0x39U, 0x00U, 0xA0U, 0xC9U, 0x69U, 0x72U, 0x3BU }
 };
 
+static const EFI_GUID EFI_FILE_INFO_GUID = {
+    0x09576E92U, 0x6D3FU, 0x11D2U,
+    { 0x8EU, 0x39U, 0x00U, 0xA0U, 0xC9U, 0x69U, 0x72U, 0x3BU }
+};
+
 /* systemd-boot Boot Loader Interface GUID (LoaderEntryOneShot / LoaderInfo) */
 static const EFI_GUID EFI_LOADER_GUID = {
     0x4A67B082U, 0x0A4CU, 0x41CFU,

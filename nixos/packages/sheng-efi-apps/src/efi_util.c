@@ -10,6 +10,7 @@ void *memcpy(void *dst, const void *src, UINTN n)
     const UINT8 *s = (const UINT8 *)src;
     while (n--) {
         *d++ = *s++;
+        __asm__ volatile("" ::: "memory");
     }
     return dst;
 }
@@ -20,6 +21,7 @@ void *memset(void *dst, int val, UINTN n)
     UINT8 v = (UINT8)val;
     while (n--) {
         *d++ = v;
+        __asm__ volatile("" ::: "memory");
     }
     return dst;
 }

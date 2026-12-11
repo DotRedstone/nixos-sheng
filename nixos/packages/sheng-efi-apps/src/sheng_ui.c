@@ -259,17 +259,19 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
         c->accent_badge = FALSE;
         c->secondary_tone = FALSE;
 
-        /* Card 3: U-Boot Menu */
-        c = &ui->cards[n++];
-        c->action = SHENG_CARD_UBOOT_MENU;
-        c->entry_idx = -1;
-        ui_strcpy(c->title, sizeof(c->title), "U-Boot Menu");
-        ui_strcpy(c->subtitle, sizeof(c->subtitle), "Return to U-Boot console and recovery menu");
-        ui_strcpy(c->badge, sizeof(c->badge), "U-BOOT");
-        c->accent_badge = FALSE;
-        c->secondary_tone = TRUE;
+        /* Card 3: U-Boot Menu (only when running top-level under U-Boot, never nested). */
+        if (!ui->nested_mode) {
+            c = &ui->cards[n++];
+            c->action = SHENG_CARD_UBOOT_MENU;
+            c->entry_idx = -1;
+            ui_strcpy(c->title, sizeof(c->title), "U-Boot Menu");
+            ui_strcpy(c->subtitle, sizeof(c->subtitle), "Return to U-Boot console and recovery menu");
+            ui_strcpy(c->badge, sizeof(c->badge), "U-BOOT");
+            c->accent_badge = FALSE;
+            c->secondary_tone = TRUE;
+        }
 
-        /* Card 4: Reboot */
+        /* Last Card: Reboot */
         c = &ui->cards[n++];
         c->action = SHENG_CARD_REBOOT;
         c->entry_idx = -1;

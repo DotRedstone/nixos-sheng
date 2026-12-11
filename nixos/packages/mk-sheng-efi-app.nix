@@ -72,6 +72,40 @@ let
         f"entry_rva={entry_rva:#x} subsystem={subsystem} timestamp={timestamp}"
     )
   '';
+  memfnVerifyScript = buildPackages.writeText "sheng-verify-nonrecursive-memfn.py" ''
+    import re
+    import subprocess
+    import sys
+
+    objdump = sys.argv[1]
+    obj_files = sys.argv[2:]
+    checked = set()
+
+    for obj in obj_files:
+        out = subprocess.check_output([objdump, "-dr", obj], text=True)
+        cur_fn = None
+        for line in out.splitlines():
+            m = re.match(r"^[0-9a-fA-F]+\s+<([^>]+)>:$", line.strip())
+            if m:
+                cur_fn = m.group(1)
+                if cur_fn in ("memcpy", "memset"):
+                    checked.add(cur_fn)
+                continue
+            if cur_fn not in ("memcpy", "memset"):
+                continue
+            stripped = line.strip()
+            # Reject any relocation referencing memcpy/memset inside its own body.
+            if "IMAGE_REL_" in stripped and re.search(r"\b(memcpy|memset)\b", stripped):
+                raise SystemExit(f"Recursive relocation in {cur_fn} ({obj}): {stripped}")
+            # Reject any call (bl) or tail-branch (b) to memcpy/memset itself.
+            if re.search(r"\b(bl|b)\s+.*<(memcpy|memset)>", stripped):
+                raise SystemExit(f"Self-recursive branch in {cur_fn} ({obj}): {stripped}")
+            if re.search(r"\bbl\s+", stripped):
+                raise SystemExit(f"Unexpected call inside freestanding {cur_fn} ({obj}): {stripped}")
+
+    assert checked == {"memcpy", "memset"}, f"expected memcpy & memset definitions, found {sorted(checked)}"
+    print(f"Verified non-recursive freestanding primitives: {', '.join(sorted(checked))}")
+  '';
 in
 runCommand "${pname}-${version}" {
   nativeBuildInputs = [
@@ -110,6 +144,9 @@ runCommand "${pname}-${version}" {
     objs+=("$obj")
     idx=$((idx + 1))
   done
+
+  # Verify compiled freestanding memcpy/memset contain no self-recursive calls.
+  python3 ${memfnVerifyScript} ${llvmObjdump} "''${objs[@]}"
 
   efi_out="$out/EFI/sheng/${efiFileName}"
   ${lldLink} \

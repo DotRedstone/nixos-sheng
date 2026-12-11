@@ -33,6 +33,36 @@ static EFI_STATUS fail_step(EFI_SYSTEM_TABLE *st, const CHAR16 *step, EFI_STATUS
     return status;
 }
 
+/* [Best-Effort Rollback Cleanup of /SHENG/NEXT.ENV] */
+static VOID delete_next_env_file(EFI_BOOT_SERVICES *bs, EFI_HANDLE device_handle)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_FILE_PROTOCOL *sheng_dir = NULL;
+    EFI_FILE_PROTOCOL *next_file = NULL;
+
+    if (!bs || !bs->HandleProtocol || !device_handle) {
+        return;
+    }
+    if (EFI_ERROR(bs->HandleProtocol(device_handle, &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, (VOID **)&sfs)) ||
+        !sfs || !sfs->OpenVolume) {
+        return;
+    }
+    if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root) {
+        return;
+    }
+    if (!EFI_ERROR(root->Open(root, &sheng_dir, (CHAR16 *)L"SHENG",
+                              EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && sheng_dir) {
+        if (!EFI_ERROR(sheng_dir->Open(sheng_dir, &next_file, (CHAR16 *)L"NEXT.ENV",
+                                       EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && next_file) {
+            (VOID)next_file->Delete(next_file);
+        }
+        (VOID)sheng_dir->Flush(sheng_dir);
+        (VOID)sheng_dir->Close(sheng_dir);
+    }
+    (VOID)root->Close(root);
+}
+
 /* [UEFI Application Entry Point] */
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
 {
@@ -43,6 +73,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     EFI_FILE_PROTOCOL *sheng_dir = NULL;
     EFI_FILE_PROTOCOL *existing = NULL;
     EFI_FILE_PROTOCOL *next_file = NULL;
+    UINT64 info_buf[32]; /* 256 bytes, 8-byte aligned for EFI_FILE_INFO */
+    UINTN info_sz = sizeof(info_buf);
     EFI_STATUS status;
     UINTN expected_len = sizeof(SHENG_NEXT_ENV_PAYLOAD) - 1;
     UINTN write_len = expected_len;
@@ -126,26 +158,36 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
 
     status = next_file->Write(next_file, &write_len, (VOID *)SHENG_NEXT_ENV_PAYLOAD);
     if (EFI_ERROR(status) || write_len != expected_len) {
-        next_file->Close(next_file);
+        (VOID)next_file->Delete(next_file);
         sheng_dir->Close(sheng_dir);
         root->Close(root);
         return fail_step(systab, L"Write(\\SHENG\\NEXT.ENV)",
                          EFI_ERROR(status) ? status : EFI_DEVICE_ERROR);
     }
 
-    /* 6. Flush and close all handles before resetting. */
+    /* 6. Flush, verify exact 21-byte FileSize via GetInfo, and close all handles. */
     status = next_file->Flush(next_file);
     if (EFI_ERROR(status)) {
-        next_file->Close(next_file);
+        (VOID)next_file->Delete(next_file);
         sheng_dir->Close(sheng_dir);
         root->Close(root);
         return fail_step(systab, L"Flush(\\SHENG\\NEXT.ENV)", status);
+    }
+
+    status = next_file->GetInfo(next_file, &EFI_FILE_INFO_GUID, &info_sz, info_buf);
+    if (EFI_ERROR(status) || ((EFI_FILE_INFO *)info_buf)->FileSize != (UINT64)expected_len) {
+        (VOID)next_file->Delete(next_file);
+        sheng_dir->Close(sheng_dir);
+        root->Close(root);
+        return fail_step(systab, L"VerifySize(\\SHENG\\NEXT.ENV == 21)",
+                         EFI_ERROR(status) ? status : EFI_DEVICE_ERROR);
     }
 
     status = next_file->Close(next_file);
     if (EFI_ERROR(status)) {
         sheng_dir->Close(sheng_dir);
         root->Close(root);
+        delete_next_env_file(bs, loaded_image->DeviceHandle);
         return fail_step(systab, L"Close(\\SHENG\\NEXT.ENV)", status);
     }
 
@@ -156,10 +198,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     /* 7. Cold reset so U-Boot preboot consumes /SHENG/NEXT.ENV before EFI init. */
     efi_println(systab->ConOut, L"android-a.efi: staged /SHENG/NEXT.ENV, requesting cold reset...");
     if (!systab->RuntimeServices || !systab->RuntimeServices->ResetSystem) {
+        delete_next_env_file(bs, loaded_image->DeviceHandle);
         return fail_step(systab, L"ResetSystem unavailable", EFI_UNSUPPORTED);
     }
 
     systab->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
 
+    /* If ResetSystem unexpectedly returns, remove /SHENG/NEXT.ENV immediately. */
+    delete_next_env_file(bs, loaded_image->DeviceHandle);
     return fail_step(systab, L"ResetSystem returned unexpectedly", EFI_DEVICE_ERROR);
 }

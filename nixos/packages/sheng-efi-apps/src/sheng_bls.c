@@ -315,14 +315,18 @@ BOOLEAN sheng_bls_parse_entry_buf(
     }
 
     if (str_istarts_with(filename, "nixos-sheng-") ||
+        str_istarts_with(filename, "nixos-generation-") ||
         str_istarts_with(out->sort_key, "nixos-sheng")) {
         out->is_nixos = TRUE;
     } else if (has_linux && out->efi_path[0] == '\0') {
         out->is_nixos = TRUE;
     }
 
-    if (str_istarts_with(filename, "nixos-sheng-generation-")) {
-        const char *num_start = filename + 23;
+    if (str_istarts_with(filename, "nixos-sheng-generation-") ||
+        str_istarts_with(filename, "nixos-generation-")) {
+        const char *num_start = str_istarts_with(filename, "nixos-sheng-generation-")
+            ? (filename + 23)
+            : (filename + 17);
         char num_buf[24];
         UINTN j = 0;
         while (num_start[j] >= '0' && num_start[j] <= '9' && j + 1 < sizeof(num_buf)) {
@@ -466,7 +470,7 @@ EFI_STATUS sheng_bls_load_from_esp(
     EFI_STATUS status;
     char text_buf[2048];
     UINTN text_len = 0;
-    UINT8 dir_buf[512];
+    UINT64 dir_buf_storage[128]; /* 1024 bytes, 8-byte aligned for EFI_FILE_INFO */
 
     sheng_bls_catalog_init(cat);
 
@@ -503,24 +507,45 @@ EFI_STATUS sheng_bls_load_from_esp(
     status = loader_dir->Open(loader_dir, &entries_dir, (CHAR16 *)L"entries", EFI_FILE_MODE_READ, 0);
     if (!EFI_ERROR(status) && entries_dir) {
         for (;;) {
-            UINTN buf_sz = sizeof(dir_buf);
+            UINTN buf_sz = sizeof(dir_buf_storage);
+            VOID *read_buf = (VOID *)dir_buf_storage;
+            VOID *dyn_buf = NULL;
             EFI_FILE_INFO *info;
             char fname[96];
 
-            status = entries_dir->Read(entries_dir, &buf_sz, dir_buf);
+            status = entries_dir->Read(entries_dir, &buf_sz, read_buf);
+            if (status == EFI_BUFFER_TOO_SMALL && buf_sz > sizeof(dir_buf_storage) &&
+                buf_sz <= 8192U && bs->AllocatePool) {
+                if (!EFI_ERROR(bs->AllocatePool(EfiBootServicesData, buf_sz, &dyn_buf)) && dyn_buf) {
+                    read_buf = dyn_buf;
+                    status = entries_dir->Read(entries_dir, &buf_sz, read_buf);
+                }
+            }
             if (EFI_ERROR(status) || buf_sz == 0) {
+                if (dyn_buf && bs->FreePool) {
+                    bs->FreePool(dyn_buf);
+                }
                 break;
             }
-            info = (EFI_FILE_INFO *)dir_buf;
+            info = (EFI_FILE_INFO *)read_buf;
             if ((info->Attribute & EFI_FILE_DIRECTORY) != 0) {
+                if (dyn_buf && bs->FreePool) {
+                    bs->FreePool(dyn_buf);
+                }
                 continue;
             }
 
             utf16_to_ascii(fname, sizeof(fname), info->FileName);
             if (!str_iends_with(fname, ".conf")) {
+                if (dyn_buf && bs->FreePool) {
+                    bs->FreePool(dyn_buf);
+                }
                 continue;
             }
             if (cat->nixos_count >= SHENG_BLS_MAX_ENTRIES) {
+                if (dyn_buf && bs->FreePool) {
+                    bs->FreePool(dyn_buf);
+                }
                 break;
             }
 
@@ -530,6 +555,9 @@ EFI_STATUS sheng_bls_load_from_esp(
                 if (sheng_bls_parse_entry_buf(&entry, fname, text_buf, text_len) && entry.is_nixos) {
                     cat->nixos_entries[cat->nixos_count++] = entry;
                 }
+            }
+            if (dyn_buf && bs->FreePool) {
+                bs->FreePool(dyn_buf);
             }
         }
         entries_dir->Close(entries_dir);

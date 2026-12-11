@@ -247,7 +247,7 @@ BOOLEAN sheng_input_poll(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *out_event)
 }
 
 /* [Timed Wait Across Key + Touch Events] */
-BOOLEAN sheng_input_wait(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPUT_EVENT *out_event)
+SHENG_WAIT_RESULT sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPUT_EVENT *out_event)
 {
     EFI_EVENT timer = NULL;
     EFI_EVENT events[3];
@@ -256,16 +256,16 @@ BOOLEAN sheng_input_wait(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPU
     EFI_STATUS status;
 
     if (!ctx || !out_event) {
-        return FALSE;
+        return SHENG_WAIT_SPURIOUS;
     }
 
     /* Return immediately if an event is already queued. */
     if (sheng_input_poll(ctx, out_event)) {
-        return TRUE;
+        return SHENG_WAIT_EVENT;
     }
 
     if (!ctx->bs) {
-        return FALSE;
+        return SHENG_WAIT_SPURIOUS;
     }
 
     if (ctx->bs->CreateEvent && ctx->bs->SetTimer && ctx->bs->WaitForEvent && ctx->bs->CloseEvent) {
@@ -286,10 +286,14 @@ BOOLEAN sheng_input_wait(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPU
                 ctx->bs->SetTimer(timer, TimerCancel, 0);
                 ctx->bs->CloseEvent(timer);
 
-                if (!EFI_ERROR(status)) {
-                    return sheng_input_poll(ctx, out_event);
+                if (EFI_ERROR(status)) {
+                    return SHENG_WAIT_SPURIOUS;
                 }
-                return FALSE;
+                if (sheng_input_poll(ctx, out_event)) {
+                    return SHENG_WAIT_EVENT;
+                }
+                /* Only report timeout when events[0] (the timer) actually fired. */
+                return (triggered_idx == 0) ? SHENG_WAIT_TIMEOUT : SHENG_WAIT_SPURIOUS;
             }
             ctx->bs->CloseEvent(timer);
         }
@@ -302,10 +306,16 @@ BOOLEAN sheng_input_wait(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPU
             ctx->bs->Stall(10000);
             elapsed += 10;
             if (sheng_input_poll(ctx, out_event)) {
-                return TRUE;
+                return SHENG_WAIT_EVENT;
             }
         }
+        return SHENG_WAIT_TIMEOUT;
     }
 
-    return FALSE;
+    return SHENG_WAIT_SPURIOUS;
+}
+
+BOOLEAN sheng_input_wait(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPUT_EVENT *out_event)
+{
+    return (sheng_input_wait_ex(ctx, timeout_ms, out_event) == SHENG_WAIT_EVENT) ? TRUE : FALSE;
 }

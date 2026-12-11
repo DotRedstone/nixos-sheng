@@ -58,6 +58,13 @@ typedef struct {
     UINT32                           screen_h;
 } SHENG_INPUT_CONTEXT;
 
+/* [Timed Wait Outcome] */
+typedef enum {
+    SHENG_WAIT_TIMEOUT  = 0,
+    SHENG_WAIT_EVENT    = 1,
+    SHENG_WAIT_SPURIOUS = 2
+} SHENG_WAIT_RESULT;
+
 /* [API] */
 VOID sheng_input_init(SHENG_INPUT_CONTEXT *ctx, EFI_SYSTEM_TABLE *st);
 VOID sheng_input_set_screen(SHENG_INPUT_CONTEXT *ctx, UINT32 screen_w, UINT32 screen_h);
@@ -66,6 +73,7 @@ INTN sheng_input_hit_test(const SHENG_RECT *rects, UINTN count, INT32 px, INT32 
 SHENG_KEY_ACTION sheng_input_decode_key(EFI_INPUT_KEY key);
 const CHAR16 *sheng_input_action_name(SHENG_KEY_ACTION action);
 BOOLEAN sheng_input_poll(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *out_event);
+SHENG_WAIT_RESULT sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPUT_EVENT *out_event);
 BOOLEAN sheng_input_wait(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPUT_EVENT *out_event);
 
 #endif /* SHENG_INPUT_H */

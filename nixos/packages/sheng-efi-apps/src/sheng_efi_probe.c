@@ -320,8 +320,12 @@ static VOID probe_interactive_input(EFI_SYSTEM_TABLE *st, SHENG_INPUT_CONTEXT *i
 
     while (idle_secs < PROBE_IDLE_TIMEOUT_SECS) {
         SHENG_INPUT_EVENT ev;
-        if (!sheng_input_wait(input, PROBE_POLL_SLICE_MS, &ev)) {
+        SHENG_WAIT_RESULT wr = sheng_input_wait_ex(input, PROBE_POLL_SLICE_MS, &ev);
+        if (wr == SHENG_WAIT_TIMEOUT) {
             idle_secs++;
+            continue;
+        }
+        if (wr != SHENG_WAIT_EVENT) {
             continue;
         }
 

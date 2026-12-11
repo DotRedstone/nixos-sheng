@@ -26,6 +26,7 @@ void *memcpy(void *dst, const void *src, UINTN n)
     const UINT8 *s = (const UINT8 *)src;
     while (n--) {
         *d++ = *s++;
+        __asm__ volatile("" ::: "memory");
     }
     return dst;
 }
@@ -36,6 +37,7 @@ void *memset(void *dst, int val, UINTN n)
     UINT8 v = (UINT8)val;
     while (n--) {
         *d++ = v;
+        __asm__ volatile("" ::: "memory");
     }
     return dst;
 }
@@ -289,17 +291,12 @@ static EFI_STATUS read_esp_binary(
     EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
     EFI_FILE_PROTOCOL *root = NULL;
     EFI_FILE_PROTOCOL *file = NULL;
-    UINT8 info_buf[256];
+    UINT64 info_buf[32]; /* 256 bytes, 8-byte aligned for EFI_FILE_INFO */
     UINTN info_sz = sizeof(info_buf);
     EFI_FILE_INFO *finfo;
     UINTN file_size;
     VOID *buf = NULL;
     EFI_STATUS status;
-
-    static const EFI_GUID file_info_guid = {
-        0x09576E92U, 0x6D3FU, 0x11D2U,
-        { 0x8EU, 0x39U, 0x00U, 0xA0U, 0xC9U, 0x69U, 0x72U, 0x3BU }
-    };
 
     if (!bs || !bs->HandleProtocol || !bs->AllocatePool || !out_buf || !out_size) {
         return EFI_INVALID_PARAMETER;
@@ -321,7 +318,7 @@ static EFI_STATUS read_esp_binary(
         return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
     }
 
-    status = file->GetInfo(file, &file_info_guid, &info_sz, info_buf);
+    status = file->GetInfo(file, &EFI_FILE_INFO_GUID, &info_sz, info_buf);
     if (EFI_ERROR(status)) {
         file->Close(file);
         root->Close(root);
@@ -379,6 +376,7 @@ static EFI_STATUS handoff_nixos_entry(
 
     dp = build_file_device_path(bs, self_image->DeviceHandle, L"\\EFI\\BOOT\\BOOTAA64.EFI");
     if (!dp) {
+        (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
         return EFI_NOT_FOUND;
     }
 
@@ -394,6 +392,9 @@ static EFI_STATUS handoff_nixos_entry(
     if (!EFI_ERROR(status) && child_handle != NULL) {
         status = bs->StartImage(child_handle, NULL, NULL);
     }
+
+    /* Always clear LoaderEntryOneShot on any return path so no stale one-shot remains. */
+    (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
 
     if (fallback_buf && bs->FreePool) {
         bs->FreePool(fallback_buf);
@@ -436,6 +437,35 @@ static EFI_STATUS handoff_uboot_oneshot(
 }
 
 /* [Handoff 3: Nested Fallback for Android A (/SHENG/NEXT.ENV + EfiResetCold)] */
+static VOID delete_next_env_file(EFI_BOOT_SERVICES *bs, EFI_HANDLE device_handle)
+{
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *sfs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL;
+    EFI_FILE_PROTOCOL *sheng_dir = NULL;
+    EFI_FILE_PROTOCOL *next_file = NULL;
+
+    if (!bs || !bs->HandleProtocol || !device_handle) {
+        return;
+    }
+    if (EFI_ERROR(bs->HandleProtocol(device_handle, &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, (VOID **)&sfs)) ||
+        !sfs || !sfs->OpenVolume) {
+        return;
+    }
+    if (EFI_ERROR(sfs->OpenVolume(sfs, &root)) || !root) {
+        return;
+    }
+    if (!EFI_ERROR(root->Open(root, &sheng_dir, (CHAR16 *)L"SHENG",
+                              EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && sheng_dir) {
+        if (!EFI_ERROR(sheng_dir->Open(sheng_dir, &next_file, (CHAR16 *)L"NEXT.ENV",
+                                       EFI_FILE_MODE_READ | EFI_FILE_MODE_WRITE, 0)) && next_file) {
+            (VOID)next_file->Delete(next_file);
+        }
+        (VOID)sheng_dir->Flush(sheng_dir);
+        (VOID)sheng_dir->Close(sheng_dir);
+    }
+    (VOID)root->Close(root);
+}
+
 static EFI_STATUS handoff_android_a_next_env(
     EFI_SYSTEM_TABLE *st,
     EFI_LOADED_IMAGE_PROTOCOL *self_image)
@@ -446,6 +476,8 @@ static EFI_STATUS handoff_android_a_next_env(
     EFI_FILE_PROTOCOL *sheng_dir = NULL;
     EFI_FILE_PROTOCOL *existing = NULL;
     EFI_FILE_PROTOCOL *next_file = NULL;
+    UINT64 info_buf[32]; /* 256 bytes, 8-byte aligned for EFI_FILE_INFO */
+    UINTN info_sz = sizeof(info_buf);
     UINTN expected_len = sizeof(NEXT_ENV_ANDROID_A) - 1;
     UINTN write_len = expected_len;
     EFI_STATUS status;
@@ -502,7 +534,7 @@ static EFI_STATUS handoff_android_a_next_env(
 
     status = next_file->Write(next_file, &write_len, (VOID *)NEXT_ENV_ANDROID_A);
     if (EFI_ERROR(status) || write_len != expected_len) {
-        next_file->Close(next_file);
+        (VOID)next_file->Delete(next_file);
         sheng_dir->Close(sheng_dir);
         root->Close(root);
         return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
@@ -510,10 +542,19 @@ static EFI_STATUS handoff_android_a_next_env(
 
     status = next_file->Flush(next_file);
     if (EFI_ERROR(status)) {
-        next_file->Close(next_file);
+        (VOID)next_file->Delete(next_file);
         sheng_dir->Close(sheng_dir);
         root->Close(root);
         return status;
+    }
+
+    /* Verify exact 21-byte file size via GetInfo (catches stale trailing bytes if prior Delete failed). */
+    status = next_file->GetInfo(next_file, &EFI_FILE_INFO_GUID, &info_sz, info_buf);
+    if (EFI_ERROR(status) || ((EFI_FILE_INFO *)info_buf)->FileSize != (UINT64)expected_len) {
+        (VOID)next_file->Delete(next_file);
+        sheng_dir->Close(sheng_dir);
+        root->Close(root);
+        return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
     }
 
     status = next_file->Close(next_file);
@@ -521,13 +562,18 @@ static EFI_STATUS handoff_android_a_next_env(
     (VOID)sheng_dir->Close(sheng_dir);
     (VOID)root->Close(root);
     if (EFI_ERROR(status)) {
+        delete_next_env_file(bs, self_image->DeviceHandle);
         return status;
     }
 
     if (!st->RuntimeServices || !st->RuntimeServices->ResetSystem) {
+        delete_next_env_file(bs, self_image->DeviceHandle);
         return EFI_UNSUPPORTED;
     }
     st->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+
+    /* If ResetSystem unexpectedly returns, remove /SHENG/NEXT.ENV so it cannot arm a later reboot. */
+    delete_next_env_file(bs, self_image->DeviceHandle);
     return EFI_DEVICE_ERROR;
 }
 
@@ -621,6 +667,11 @@ static BOOLEAN execute_card(
         return FALSE;
 
     case SHENG_CARD_UBOOT_MENU:
+        if (ui->nested_mode) {
+            set_status_msg(ui, "U-Boot Menu is unavailable in nested EFI mode", TRUE);
+            sheng_ui_draw_footer(gfx, ui);
+            return FALSE;
+        }
         set_status_msg(ui, "Returning to U-Boot menu...", FALSE);
         sheng_ui_draw_footer(gfx, ui);
         status = handoff_uboot_oneshot(st, image_handle, "menu", 4U, gfx->surface.pixels);
@@ -757,13 +808,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     /* 7. Main event loop: local dirty-rect Blt updates only. */
     for (;;) {
         SHENG_INPUT_EVENT ev;
+        SHENG_WAIT_RESULT wr;
         UINT64 wait_ms = (ui.view == SHENG_VIEW_MAIN && ui.countdown_active) ? 1000ULL : 250ULL;
 
-        if (!sheng_input_wait(&input, wait_ms, &ev)) {
+        wr = sheng_input_wait_ex(&input, wait_ms, &ev);
+        if (wr == SHENG_WAIT_TIMEOUT) {
             if (ui.view == SHENG_VIEW_MAIN && ui.countdown_active) {
                 if (ui.countdown_secs <= 1U) {
                     ui.countdown_active = FALSE;
                     ui.countdown_secs = 0;
+                    touch_down_card = -1;
                     sheng_ui_draw_pill(&gfx, &ui);
                     if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                      0U, &exit_status)) {
@@ -774,6 +828,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                     sheng_ui_draw_pill(&gfx, &ui);
                 }
             }
+            continue;
+        }
+        if (wr != SHENG_WAIT_EVENT) {
+            /* Spurious wakeup (e.g. NOT_READY touch jitter): do not tick countdown. */
             continue;
         }
 
@@ -803,11 +861,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                 sheng_ui_draw_card(&gfx, &ui, prev);
                 sheng_ui_draw_card(&gfx, &ui, ui.selected);
             } else if (ev.action == SHENG_ACTION_CONFIRM) {
+                touch_down_card = -1;
                 if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                  ui.selected, &exit_status)) {
                     return exit_status;
                 }
             } else if (ev.action == SHENG_ACTION_BACK && ui.view == SHENG_VIEW_GENERATIONS) {
+                touch_down_card = -1;
                 ui.view = SHENG_VIEW_MAIN;
                 ui.selected = 2U;
                 sheng_ui_build_cards(&ui, &catalog);
@@ -832,7 +892,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
             }
         } else if (ev.type == SHENG_INPUT_TOUCH_UP && ev.touch_mapped) {
             INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
-            if (hit >= 0 && (touch_down_card < 0 || hit == touch_down_card)) {
+            if (hit >= 0 && touch_down_card >= 0 && hit == touch_down_card) {
                 if ((UINT32)hit != ui.selected) {
                     UINT32 prev = ui.selected;
                     ui.selected = (UINT32)hit;
