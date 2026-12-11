@@ -25,11 +25,22 @@ typedef enum {
     SHENG_INPUT_TOUCH_UP   = 4
 } SHENG_INPUT_EVENT_TYPE;
 
+/* [Hit-Test Rectangle] */
 typedef struct {
-    SHENG_INPUT_EVENT_TYPE type;
-    EFI_INPUT_KEY          key;
-    SHENG_KEY_ACTION       action;
+    INT32 x;
+    INT32 y;
+    INT32 w;
+    INT32 h;
+} SHENG_RECT;
+
+typedef struct {
+    SHENG_INPUT_EVENT_TYPE     type;
+    EFI_INPUT_KEY              key;
+    SHENG_KEY_ACTION           action;
     EFI_ABSOLUTE_POINTER_STATE touch;
+    INT32                      touch_x;
+    INT32                      touch_y;
+    BOOLEAN                    touch_mapped;
 } SHENG_INPUT_EVENT;
 
 /* [Input Context] */
@@ -43,10 +54,15 @@ typedef struct {
     UINT64                           last_touch_x;
     UINT64                           last_touch_y;
     UINT64                           last_touch_z;
+    UINT32                           screen_w;
+    UINT32                           screen_h;
 } SHENG_INPUT_CONTEXT;
 
 /* [API] */
 VOID sheng_input_init(SHENG_INPUT_CONTEXT *ctx, EFI_SYSTEM_TABLE *st);
+VOID sheng_input_set_screen(SHENG_INPUT_CONTEXT *ctx, UINT32 screen_w, UINT32 screen_h);
+BOOLEAN sheng_rect_contains(const SHENG_RECT *rect, INT32 px, INT32 py);
+INTN sheng_input_hit_test(const SHENG_RECT *rects, UINTN count, INT32 px, INT32 py);
 SHENG_KEY_ACTION sheng_input_decode_key(EFI_INPUT_KEY key);
 const CHAR16 *sheng_input_action_name(SHENG_KEY_ACTION action);
 BOOLEAN sheng_input_poll(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *out_event);

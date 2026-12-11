@@ -90,6 +90,7 @@
         sheng-boot-animation = final.callPackage ./packages/sheng-boot-animation.nix { };
         sheng-efi-probe = final.callPackage ./packages/sheng-efi-probe.nix { };
         sheng-android-a-efi = final.callPackage ./packages/sheng-android-a-efi.nix { };
+        sheng-boot-ui = final.callPackage ./packages/sheng-boot-ui.nix { };
         sheng-fb-painter = final.callPackage ./packages/sheng-fb-painter.nix { };
         sheng-libssc = final.callPackage ./hardware/xiaomi-sheng/sensors/libssc.nix { };
         sheng-stage2-firmware = final.callPackage ./packages/sheng-stage2-firmware.nix { };
@@ -225,6 +226,9 @@
       shengAndroidAEfiFor = buildSystem:
         let buildPkgs = import nixpkgs { system = buildSystem; };
         in buildPkgs.callPackage ./packages/sheng-android-a-efi.nix { };
+      shengBootUiFor = buildSystem:
+        let buildPkgs = import nixpkgs { system = buildSystem; };
+        in buildPkgs.callPackage ./packages/sheng-boot-ui.nix { };
       homeManagerModule = {
         environment.systemPackages = [
           home-manager.packages.${system}.default
@@ -356,10 +360,11 @@
           kernelParams = mobileEval.config.boot.kernelParams;
         };
         shengSystemdBootNoClear = pkgs.callPackage ./packages/sheng-systemd-boot-no-clear.nix { };
-        # Standalone M0 read-only UEFI probe and M1 Android A direct-boot shim.
+        # Standalone M0 read-only UEFI probe, M1 Android A shim, and M2 graphical Boot UI.
         # Deployed under /EFI/sheng/; never replaces /EFI/BOOT/BOOTAA64.EFI.
         shengEfiProbe = pkgs.sheng-efi-probe;
         shengAndroidAEfi = pkgs.sheng-android-a-efi;
+        shengBootUi = pkgs.sheng-boot-ui;
         mobileAndroidBootimg = mobileEval.outputs.android.android-bootimg;
         mobileFastbootImages = mobileEval.outputs.android.android-fastboot-images;
         mobileRootfsImage = mobileEval.outputs.generatedFilesystems.rootfs;
@@ -387,6 +392,7 @@
       packages.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengEfiProbe = shengEfiProbeFor "x86_64-linux";
       packages.x86_64-linux.shengAndroidAEfi = shengAndroidAEfiFor "x86_64-linux";
+      packages.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
 
       checks.x86_64-linux.rootfsImagePackaging = rootfsImagePackagingCheckFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
@@ -397,6 +403,7 @@
       checks.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
       checks.x86_64-linux.shengEfiProbe = shengEfiProbeFor "x86_64-linux";
       checks.x86_64-linux.shengAndroidAEfi = shengAndroidAEfiFor "x86_64-linux";
+      checks.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
 
       checks.${system} = {
         rootfsImagePackaging = rootfsImagePackagingCheckFor system;
@@ -410,6 +417,7 @@
         shengUbootUpstreamFastbootProbeBootimg = pkgs.sheng-uboot-upstream-fastboot-probe-bootimg;
         shengEfiProbe = pkgs.sheng-efi-probe;
         shengAndroidAEfi = pkgs.sheng-android-a-efi;
+        shengBootUi = pkgs.sheng-boot-ui;
 
         bootAnimation = pkgs.runCommand "sheng-boot-animation-check" {
           nativeBuildInputs = [

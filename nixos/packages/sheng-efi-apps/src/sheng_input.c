@@ -23,6 +23,8 @@ VOID sheng_input_init(SHENG_INPUT_CONTEXT *ctx, EFI_SYSTEM_TABLE *st)
     ctx->last_touch_x = 0;
     ctx->last_touch_y = 0;
     ctx->last_touch_z = 0;
+    ctx->screen_w = 0;
+    ctx->screen_h = 0;
 
     if (!ctx->bs || !ctx->bs->LocateHandleBuffer || !ctx->bs->HandleProtocol) {
         ctx->touch_probe_status = EFI_UNSUPPORTED;
@@ -51,6 +53,90 @@ VOID sheng_input_init(SHENG_INPUT_CONTEXT *ctx, EFI_SYSTEM_TABLE *st)
             ctx->bs->FreePool(handles);
         }
     }
+}
+
+/* [Screen Geometry & Touch Mapping] */
+VOID sheng_input_set_screen(SHENG_INPUT_CONTEXT *ctx, UINT32 screen_w, UINT32 screen_h)
+{
+    if (!ctx) {
+        return;
+    }
+    ctx->screen_w = screen_w;
+    ctx->screen_h = screen_h;
+}
+
+static INT32 map_axis(UINT64 value, UINT64 min_val, UINT64 max_val, UINT32 screen_dim)
+{
+    UINT64 span;
+    UINT64 clamped;
+
+    if (screen_dim == 0 || max_val <= min_val) {
+        return 0;
+    }
+    if (value <= min_val) {
+        return 0;
+    }
+    if (value >= max_val) {
+        return (INT32)(screen_dim - 1U);
+    }
+    span = max_val - min_val;
+    clamped = value - min_val;
+    return (INT32)((clamped * (UINT64)(screen_dim - 1U)) / span);
+}
+
+static VOID map_touch_coords(const SHENG_INPUT_CONTEXT *ctx,
+                             const EFI_ABSOLUTE_POINTER_STATE *state,
+                             SHENG_INPUT_EVENT *out_event)
+{
+    out_event->touch_x = 0;
+    out_event->touch_y = 0;
+    out_event->touch_mapped = FALSE;
+
+    if (!ctx || !ctx->touch || !ctx->touch->Mode || !state) {
+        return;
+    }
+    if (ctx->screen_w == 0 || ctx->screen_h == 0) {
+        return;
+    }
+    if (ctx->touch->Mode->AbsoluteMaxX <= ctx->touch->Mode->AbsoluteMinX ||
+        ctx->touch->Mode->AbsoluteMaxY <= ctx->touch->Mode->AbsoluteMinY) {
+        return;
+    }
+
+    out_event->touch_x = map_axis(
+        state->CurrentX,
+        ctx->touch->Mode->AbsoluteMinX,
+        ctx->touch->Mode->AbsoluteMaxX,
+        ctx->screen_w);
+    out_event->touch_y = map_axis(
+        state->CurrentY,
+        ctx->touch->Mode->AbsoluteMinY,
+        ctx->touch->Mode->AbsoluteMaxY,
+        ctx->screen_h);
+    out_event->touch_mapped = TRUE;
+}
+
+BOOLEAN sheng_rect_contains(const SHENG_RECT *rect, INT32 px, INT32 py)
+{
+    if (!rect || rect->w <= 0 || rect->h <= 0) {
+        return FALSE;
+    }
+    return (px >= rect->x && px < rect->x + rect->w &&
+            py >= rect->y && py < rect->y + rect->h) ? TRUE : FALSE;
+}
+
+INTN sheng_input_hit_test(const SHENG_RECT *rects, UINTN count, INT32 px, INT32 py)
+{
+    UINTN i;
+    if (!rects) {
+        return -1;
+    }
+    for (i = 0; i < count; i++) {
+        if (sheng_rect_contains(&rects[i], px, py)) {
+            return (INTN)i;
+        }
+    }
+    return -1;
 }
 
 /* [Key Decoding] */
@@ -100,6 +186,9 @@ BOOLEAN sheng_input_poll(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *out_event)
     out_event->key.ScanCode = 0;
     out_event->key.UnicodeChar = 0;
     out_event->action = SHENG_ACTION_NONE;
+    out_event->touch_x = 0;
+    out_event->touch_y = 0;
+    out_event->touch_mapped = FALSE;
 
     if (ctx->con_in && ctx->con_in->ReadKeyStroke) {
         status = ctx->con_in->ReadKeyStroke(ctx->con_in, &key);
@@ -122,11 +211,21 @@ BOOLEAN sheng_input_poll(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *out_event)
                 ctx->last_touch_x = state.CurrentX;
                 ctx->last_touch_y = state.CurrentY;
                 ctx->last_touch_z = state.CurrentZ;
+                map_touch_coords(ctx, &state, out_event);
                 out_event->type = SHENG_INPUT_TOUCH_DOWN;
                 return TRUE;
             }
             if (!touch_active && ctx->prev_touch_active) {
+                EFI_ABSOLUTE_POINTER_STATE release_state = state;
+                /* Preserve last active coordinates when firmware zeros X/Y on lift. */
+                if (release_state.CurrentX == 0 && release_state.CurrentY == 0 &&
+                    (ctx->last_touch_x != 0 || ctx->last_touch_y != 0)) {
+                    release_state.CurrentX = ctx->last_touch_x;
+                    release_state.CurrentY = ctx->last_touch_y;
+                }
                 ctx->prev_touch_active = FALSE;
+                out_event->touch = release_state;
+                map_touch_coords(ctx, &release_state, out_event);
                 out_event->type = SHENG_INPUT_TOUCH_UP;
                 return TRUE;
             }
@@ -137,6 +236,7 @@ BOOLEAN sheng_input_poll(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *out_event)
                 ctx->last_touch_x = state.CurrentX;
                 ctx->last_touch_y = state.CurrentY;
                 ctx->last_touch_z = state.CurrentZ;
+                map_touch_coords(ctx, &state, out_event);
                 out_event->type = SHENG_INPUT_TOUCH_MOVE;
                 return TRUE;
             }

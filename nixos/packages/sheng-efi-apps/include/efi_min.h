@@ -112,6 +112,58 @@ typedef enum {
     EfiResetPlatformSpecific = 3
 } EFI_RESET_TYPE;
 
+/* [Memory & Variable Attributes] */
+#define EfiLoaderData                   2U
+#define EfiBootServicesData             4U
+
+#define EFI_VARIABLE_NON_VOLATILE       0x00000001U
+#define EFI_VARIABLE_BOOTSERVICE_ACCESS 0x00000002U
+#define EFI_VARIABLE_RUNTIME_ACCESS     0x00000004U
+
+/* [EFI Time & File Info] */
+typedef struct {
+    UINT16 Year;
+    UINT8  Month;
+    UINT8  Day;
+    UINT8  Hour;
+    UINT8  Minute;
+    UINT8  Second;
+    UINT8  Pad1;
+    UINT32 Nanosecond;
+    INT16  TimeZone;
+    UINT8  Daylight;
+    UINT8  Pad2;
+} EFI_TIME;
+
+typedef struct {
+    UINT64   Size;
+    UINT64   FileSize;
+    UINT64   PhysicalSize;
+    EFI_TIME CreateTime;
+    EFI_TIME LastAccessTime;
+    EFI_TIME ModificationTime;
+    UINT64   Attribute;
+    CHAR16   FileName[1];
+} EFI_FILE_INFO;
+
+/* [Device Path Protocol] */
+#define EFI_DP_TYPE_MEDIA               0x04U
+#define EFI_DP_SUBTYPE_MEDIA_FILEPATH   0x04U
+#define EFI_DP_TYPE_END                 0x7FU
+#define EFI_DP_SUBTYPE_END_ENTIRE       0xFFU
+
+typedef struct {
+    UINT8 Type;
+    UINT8 SubType;
+    UINT8 Length[2];
+} EFI_DEVICE_PATH_PROTOCOL;
+
+/* [GOP Blt Operations] */
+#define EfiBltVideoFill        0U
+#define EfiBltVideoToBltBuffer 1U
+#define EfiBltBufferToVideo    2U
+#define EfiBltVideoToVideo     3U
+
 /* [RT Properties Table] */
 #define EFI_RT_SUPPORTED_GET_TIME                       0x0001U
 #define EFI_RT_SUPPORTED_SET_TIME                       0x0002U
@@ -544,10 +596,30 @@ static const EFI_GUID EFI_RESET_NOTIFICATION_PROTOCOL_GUID = {
     { 0x8EU, 0xC3U, 0xFDU, 0x60U, 0x22U, 0x6CU, 0x44U, 0xBEU }
 };
 
+static const EFI_GUID EFI_DEVICE_PATH_PROTOCOL_GUID = {
+    0x09576E91U, 0x6D3FU, 0x11D2U,
+    { 0x8EU, 0x39U, 0x00U, 0xA0U, 0xC9U, 0x69U, 0x72U, 0x3BU }
+};
+
+/* systemd-boot Boot Loader Interface GUID (LoaderEntryOneShot / LoaderInfo) */
+static const EFI_GUID EFI_LOADER_GUID = {
+    0x4A67B082U, 0x0A4CU, 0x41CFU,
+    { 0xB6U, 0xC7U, 0x44U, 0x0BU, 0x29U, 0xBBU, 0x8CU, 0x4FU }
+};
+
+/* Sheng U-Boot Phase 1 0010 one-shot target vendor GUID */
+static const EFI_GUID SHENG_VENDOR_GUID = {
+    0xF14997E2U, 0x2327U, 0x432FU,
+    { 0x9FU, 0x1CU, 0x11U, 0x53U, 0x99U, 0xFBU, 0xE7U, 0xA7U }
+};
+
 /* [ABI Layout Assertions] */
 _Static_assert(sizeof(UINTN) == 8, "AArch64 UEFI requires 64-bit UINTN");
 _Static_assert(sizeof(CHAR16) == 2, "UEFI CHAR16 must be 16-bit");
 _Static_assert(sizeof(EFI_GUID) == 16, "EFI_GUID must be 16 bytes");
+_Static_assert(sizeof(EFI_TIME) == 16, "EFI_TIME must be 16 bytes");
+_Static_assert(__builtin_offsetof(EFI_FILE_INFO, FileName) == 80, "EFI_FILE_INFO.FileName offset must be 80");
+_Static_assert(sizeof(EFI_DEVICE_PATH_PROTOCOL) == 4, "EFI_DEVICE_PATH_PROTOCOL header must be 4 bytes");
 _Static_assert(sizeof(EFI_TABLE_HEADER) == 24, "EFI_TABLE_HEADER must be 24 bytes");
 _Static_assert(sizeof(EFI_CONFIGURATION_TABLE) == 24, "EFI_CONFIGURATION_TABLE must be 24 bytes");
 _Static_assert(sizeof(EFI_SYSTEM_TABLE) == 120, "EFI_SYSTEM_TABLE must be 120 bytes");
