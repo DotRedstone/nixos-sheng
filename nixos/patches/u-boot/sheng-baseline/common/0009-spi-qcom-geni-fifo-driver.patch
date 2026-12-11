@@ -1,0 +1,711 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] spi: qcom: add FIFO-mode Qualcomm GENI SPI driver
+
+Port a minimal, self-contained FIFO-mode Qualcomm GENI SPI controller
+driver (qcom,geni-spi) modeled on Linux drivers/spi/spi-geni-qcom.c
+and U-Boot drivers/i2c/geni_i2c.c:
+- Enables the SE clock before touching any GENI MMIO register to avoid
+  bus hangs on platforms where ABL keeps the QUP wrapper gated off.
+- Reads SE_GENI_FW_REVISION_RO during probe to verify GENI_SE_SPI
+  protocol readiness (invoking qcom_geni_load_firmware() if needed).
+- Supports SPI modes 0..3, MSB/LSB-first, hardware CS0..3, FRAGMENTATION
+  for multi-transfer CS holding, and frequencies up to 19.2 MHz.
+- Implements DM_FLAG_OS_PREPARE removal so ExitBootServices leaves the
+  Serial Engine idle, with CS deasserted and interrupts masked/cleared.
+
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -463,6 +463,14 @@ config SPI_QUP
+ 	  mode supports up to 50MHz, up to four chip selects, programmable
+ 	  data path from 4 bits to 32 bits and numerous protocol variants.
+ 
++config SPI_QCOM_GENI
++	bool "Qualcomm GENI SPI controller driver"
++	depends on DM_SPI && ARCH_SNAPDRAGON
++	help
++	  Enable FIFO-mode support for the Qualcomm Generic Interface (GENI)
++	  QUPv3 SPI controller (compatible = "qcom,geni-spi"). Supports
++	  standard SPI transfers using hardware chip select lines.
++
+ config RENESAS_RPC_SPI
+ 	bool "Renesas RPC SPI driver"
+ 	depends on RCAR_64 || RZA1
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -68,6 +68,7 @@ obj-$(CONFIG_OMAP3_SPI) += omap3_spi.o
+ obj-$(CONFIG_PIC32_SPI) += pic32_spi.o
+ obj-$(CONFIG_PL022_SPI) += pl022_spi.o
+ obj-$(CONFIG_SPI_QUP) += spi-qup.o
++obj-$(CONFIG_SPI_QCOM_GENI) += spi-geni-qcom.o
+ obj-$(CONFIG_SPI_MXIC) += spi-mxic.o
+ obj-$(CONFIG_RENESAS_RPC_SPI) += renesas_rpc_spi.o
+ obj-$(CONFIG_ROCKCHIP_SFC) += rockchip_sfc.o
+--- /dev/null
++++ b/drivers/spi/spi-geni-qcom.c
+@@ -0,0 +1,666 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Qualcomm GENI QUPv3 FIFO-mode SPI controller driver
++ *
++ * Based on Linux drivers/spi/spi-geni-qcom.c and U-Boot drivers/i2c/geni_i2c.c
++ */
++
++#include <asm/io.h>
++#include <clk.h>
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <errno.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <log.h>
++#include <soc/qcom/geni-se.h>
++#include <soc/qcom/qup-fw-load.h>
++#include <spi.h>
++#include <time.h>
++
++/* [SPI SE Registers] */
++#define SE_SPI_CPHA			0x224
++#define CPHA				BIT(0)
++
++#define SE_SPI_LOOPBACK			0x22c
++#define LOOPBACK_ENABLE			0x1
++
++#define SE_SPI_CPOL			0x230
++#define CPOL				BIT(2)
++
++#define SE_SPI_DEMUX_OUTPUT_INV		0x24c
++#define SE_SPI_DEMUX_SEL		0x250
++
++#define SE_SPI_TRANS_CFG		0x25c
++#define CS_TOGGLE			BIT(1)
++
++#define SE_SPI_WORD_LEN			0x268
++#define WORD_LEN_MSK			GENMASK(9, 0)
++#define MIN_WORD_LEN			4
++
++#define SE_SPI_TX_TRANS_LEN		0x26c
++#define SE_SPI_RX_TRANS_LEN		0x270
++#define TRANS_LEN_MSK			GENMASK(23, 0)
++
++/* [SPI M_CMD Opcodes & Params] */
++#define SPI_TX_ONLY			1
++#define SPI_RX_ONLY			2
++#define SPI_CS_DEASSERT			9
++#define FRAGMENTATION			BIT(2)
++
++/* [FIFO Packing] */
++#define NUM_PACKING_VECTORS		4
++#define PACKING_START_SHIFT		5
++#define PACKING_DIR_SHIFT		4
++#define PACKING_LEN_SHIFT		1
++#define PACKING_STOP_BIT		BIT(0)
++#define PACKING_VECTOR_SHIFT		10
++
++#define GENI_SPI_DEFAULT_SCLK_HZ	19200000UL
++#define GENI_SPI_MAX_SPEED_HZ		19200000U
++#define GENI_SPI_MAX_CS			4U
++#define GENI_SPI_TIMEOUT_MS		500UL
++#define GENI_SPI_ABORT_TIMEOUT_MS	100UL
++#define GENI_SPI_M_ERR_MASK		(M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | \
++					 M_CMD_FAILURE_EN | M_RX_FIFO_RD_ERR_EN | \
++					 M_RX_FIFO_WR_ERR_EN | M_TX_FIFO_RD_ERR_EN | \
++					 M_TX_FIFO_WR_ERR_EN)
++
++struct geni_spi_priv {
++	fdt_addr_t wrapper;
++	phys_addr_t base;
++	struct clk se_clk;
++	ulong sclk_hz;
++	uint speed_hz;
++	uint mode;
++	u32 tx_fifo_depth;
++	u32 fifo_width_bits;
++	u32 tx_wm;
++	u32 fw_rev;
++	u32 oversampling;
++	u8 last_cs;
++	bool cs_asserted;
++	bool fifo_disabled;
++	bool clocks_enabled;
++};
++
++static void geni_spi_setup_m_cmd(struct geni_spi_priv *priv, u32 cmd, u32 params)
++{
++	u32 m_cmd = (cmd << M_OPCODE_SHFT) | (params & M_PARAMS_MSK);
++
++	writel(m_cmd, priv->base + SE_GENI_M_CMD0);
++}
++
++static void geni_spi_config_packing(struct geni_spi_priv *priv, int bpw,
++				    int pack_words, bool msb_to_lsb)
++{
++	u32 cfg0, cfg1, cfg[NUM_PACKING_VECTORS] = { 0 };
++	int len;
++	int temp_bpw = bpw;
++	int idx_start = msb_to_lsb ? bpw - 1 : 0;
++	int idx = idx_start;
++	int idx_delta = msb_to_lsb ? -BITS_PER_BYTE : BITS_PER_BYTE;
++	int ceil_bpw = ALIGN(bpw, BITS_PER_BYTE);
++	int iter = (ceil_bpw * pack_words) / BITS_PER_BYTE;
++	int i;
++
++	if (iter <= 0 || iter > NUM_PACKING_VECTORS)
++		return;
++
++	for (i = 0; i < iter; i++) {
++		len = min_t(int, temp_bpw, BITS_PER_BYTE) - 1;
++		cfg[i] = idx << PACKING_START_SHIFT;
++		cfg[i] |= (u32)msb_to_lsb << PACKING_DIR_SHIFT;
++		cfg[i] |= len << PACKING_LEN_SHIFT;
++
++		if (temp_bpw <= BITS_PER_BYTE) {
++			idx = ((i + 1) * BITS_PER_BYTE) + idx_start;
++			temp_bpw = bpw;
++		} else {
++			idx += idx_delta;
++			temp_bpw -= BITS_PER_BYTE;
++		}
++	}
++
++	cfg[iter - 1] |= PACKING_STOP_BIT;
++	cfg0 = cfg[0] | (cfg[1] << PACKING_VECTOR_SHIFT);
++	cfg1 = cfg[2] | (cfg[3] << PACKING_VECTOR_SHIFT);
++
++	writel(cfg0, priv->base + SE_GENI_TX_PACKING_CFG0);
++	writel(cfg1, priv->base + SE_GENI_TX_PACKING_CFG1);
++	writel(cfg0, priv->base + SE_GENI_RX_PACKING_CFG0);
++	writel(cfg1, priv->base + SE_GENI_RX_PACKING_CFG1);
++
++	if (pack_words || bpw == 32)
++		writel(bpw / 16, priv->base + SE_GENI_BYTE_GRAN);
++}
++
++static void geni_spi_setup_word_len(struct geni_spi_priv *priv, uint mode,
++				    unsigned int bits_per_word)
++{
++	bool msb_first = !(mode & SPI_LSB_FIRST);
++	unsigned int pack_words;
++	u32 word_len;
++
++	if (!(priv->fifo_width_bits % bits_per_word))
++		pack_words = priv->fifo_width_bits / bits_per_word;
++	else
++		pack_words = 1;
++
++	geni_spi_config_packing(priv, bits_per_word, pack_words, msb_first);
++	word_len = (bits_per_word - MIN_WORD_LEN) & WORD_LEN_MSK;
++	writel(word_len, priv->base + SE_SPI_WORD_LEN);
++}
++
++static void geni_spi_drain_rx_fifo(struct geni_spi_priv *priv)
++{
++	u32 wc;
++	unsigned int limit = priv->tx_fifo_depth ? priv->tx_fifo_depth * 2 : 64;
++
++	while (limit--) {
++		wc = readl(priv->base + SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK;
++		if (!wc)
++			break;
++		(void)readl(priv->base + SE_GENI_RX_FIFOn);
++	}
++}
++
++static void geni_spi_abort_cmd(struct geni_spi_priv *priv)
++{
++	ulong start;
++	u32 status;
++
++	writel(0, priv->base + SE_GENI_TX_WATERMARK_REG);
++
++	if (!(readl(priv->base + SE_GENI_STATUS) & M_GENI_CMD_ACTIVE))
++		goto cleanup;
++
++	writel(M_GENI_CMD_CANCEL, priv->base + SE_GENI_M_CMD_CTRL_REG);
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_ABORT_TIMEOUT_MS) {
++		status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++		if (status & M_CMD_CANCEL_EN) {
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++			goto cleanup;
++		}
++		udelay(10);
++	}
++
++	writel(M_GENI_CMD_ABORT, priv->base + SE_GENI_M_CMD_CTRL_REG);
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_ABORT_TIMEOUT_MS) {
++		status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++		if (status & M_CMD_ABORT_EN) {
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++			break;
++		}
++		udelay(10);
++	}
++
++cleanup:
++	geni_spi_drain_rx_fifo(priv);
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	priv->cs_asserted = false;
++}
++
++static int geni_spi_cs_deassert(struct geni_spi_priv *priv)
++{
++	ulong start;
++
++	if (!priv->cs_asserted)
++		return 0;
++
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	geni_spi_setup_m_cmd(priv, SPI_CS_DEASSERT, 0);
++
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_ABORT_TIMEOUT_MS) {
++		u32 status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++
++		if (status)
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++		if (status & M_CMD_DONE_EN) {
++			priv->cs_asserted = false;
++			return 0;
++		}
++		if (status & GENI_SPI_M_ERR_MASK)
++			break;
++		udelay(1);
++	}
++
++	geni_spi_abort_cmd(priv);
++	return -ETIMEDOUT;
++}
++
++static void geni_spi_se_init(struct geni_spi_priv *priv)
++{
++	u32 val;
++
++	geni_spi_abort_cmd(priv);
++
++	writel(0, priv->base + SE_GSI_EVENT_EN);
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_GENI_S_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_DMA_TX_IRQ_CLR);
++	writel(0xffffffff, priv->base + SE_DMA_RX_IRQ_CLR);
++
++	val = readl(priv->base + GENI_CGC_CTRL);
++	val |= DEFAULT_CGC_EN;
++	writel(val, priv->base + GENI_CGC_CTRL);
++
++	val = readl(priv->base + SE_DMA_GENERAL_CFG);
++	val |= AHB_SEC_SLV_CLK_CGC_ON | DMA_AHB_SLV_CFG_ON;
++	val |= DMA_TX_CLK_CGC_ON | DMA_RX_CLK_CGC_ON;
++	writel(val, priv->base + SE_DMA_GENERAL_CFG);
++
++	writel(DEFAULT_IO_OUTPUT_CTRL_MSK, priv->base + GENI_OUTPUT_CTRL);
++	writel(FORCE_DEFAULT, priv->base + GENI_FORCE_DEFAULT_REG);
++
++	val = readl(priv->base + SE_IRQ_EN);
++	val |= GENI_M_IRQ_EN | GENI_S_IRQ_EN | DMA_TX_IRQ_EN | DMA_RX_IRQ_EN;
++	writel(val, priv->base + SE_IRQ_EN);
++
++	val = readl(priv->base + SE_GENI_DMA_MODE_EN);
++	val &= ~GENI_DMA_MODE_EN;
++	writel(val, priv->base + SE_GENI_DMA_MODE_EN);
++
++	writel(priv->tx_fifo_depth - 3, priv->base + SE_GENI_RX_WATERMARK_REG);
++	writel(priv->tx_fifo_depth - 2, priv->base + SE_GENI_RX_RFR_WATERMARK_REG);
++
++	val = M_COMMON_GENI_M_IRQ_EN | M_CMD_DONE_EN |
++	      M_TX_FIFO_WATERMARK_EN | M_RX_FIFO_WATERMARK_EN |
++	      M_RX_FIFO_LAST_EN;
++	writel(val, priv->base + SE_GENI_M_IRQ_EN);
++	writel(S_COMMON_GENI_S_IRQ_EN, priv->base + SE_GENI_S_IRQ_EN);
++
++	writel(0, priv->base + SE_SPI_LOOPBACK);
++	writel(0, priv->base + SE_SPI_DEMUX_SEL);
++	writel(0, priv->base + SE_SPI_CPHA);
++	writel(0, priv->base + SE_SPI_CPOL);
++	writel(0, priv->base + SE_SPI_DEMUX_OUTPUT_INV);
++
++	val = readl(priv->base + SE_SPI_TRANS_CFG);
++	val &= ~CS_TOGGLE;
++	writel(val, priv->base + SE_SPI_TRANS_CFG);
++
++	geni_spi_setup_word_len(priv, 0, 8);
++}
++
++static int geni_spi_set_speed(struct udevice *bus, uint hz)
++{
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	ulong sclk = priv->sclk_hz ? priv->sclk_hz : GENI_SPI_DEFAULT_SCLK_HZ;
++	ulong denom;
++	u32 div;
++
++	if (!hz)
++		hz = 1000000;
++	if (hz > GENI_SPI_MAX_SPEED_HZ)
++		hz = GENI_SPI_MAX_SPEED_HZ;
++
++	denom = (ulong)priv->oversampling * hz;
++	div = DIV_ROUND_UP(sclk, denom);
++	if (!div)
++		div = 1;
++	if (div > (CLK_DIV_MSK >> CLK_DIV_SHFT))
++		div = CLK_DIV_MSK >> CLK_DIV_SHFT;
++
++	writel(0, priv->base + SE_GENI_CLK_SEL);
++	writel((div << CLK_DIV_SHFT) | SER_CLK_EN,
++	       priv->base + GENI_SER_M_CLK_CFG);
++	priv->speed_hz = (uint)(sclk / ((ulong)priv->oversampling * div));
++
++	return 0;
++}
++
++static int geni_spi_set_mode(struct udevice *bus, uint mode)
++{
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	uint changed = priv->mode ^ mode;
++
++	priv->mode = mode;
++
++	writel((mode & SPI_LOOP) ? LOOPBACK_ENABLE : 0,
++	       priv->base + SE_SPI_LOOPBACK);
++	writel((mode & SPI_CPHA) ? CPHA : 0, priv->base + SE_SPI_CPHA);
++	writel((mode & SPI_CPOL) ? CPOL : 0, priv->base + SE_SPI_CPOL);
++	writel((mode & SPI_CS_HIGH) ? BIT(priv->last_cs) : 0,
++	       priv->base + SE_SPI_DEMUX_OUTPUT_INV);
++
++	if (changed & SPI_LSB_FIRST)
++		geni_spi_setup_word_len(priv, mode, 8);
++
++	return 0;
++}
++
++static int geni_spi_claim_bus(struct udevice *dev)
++{
++	struct udevice *bus = dev_get_parent(dev);
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	int cs = spi_chip_select(dev);
++
++	if (cs < 0 || (uint)cs >= GENI_SPI_MAX_CS)
++		return -EINVAL;
++
++	priv->last_cs = (u8)cs;
++	writel(priv->last_cs, priv->base + SE_SPI_DEMUX_SEL);
++	writel((priv->mode & SPI_CS_HIGH) ? BIT(priv->last_cs) : 0,
++	       priv->base + SE_SPI_DEMUX_OUTPUT_INV);
++
++	return 0;
++}
++
++static int geni_spi_release_bus(struct udevice *dev)
++{
++	struct udevice *bus = dev_get_parent(dev);
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++
++	if (priv->cs_asserted)
++		return geni_spi_cs_deassert(priv);
++
++	return 0;
++}
++
++static int geni_spi_cs_info(struct udevice *bus, uint cs,
++			    struct spi_cs_info *info)
++{
++	if (cs >= GENI_SPI_MAX_CS)
++		return -EINVAL;
++
++	return 0;
++}
++
++static void geni_spi_tx_fill(struct geni_spi_priv *priv, const u8 *tx_buf,
++			     unsigned int total_len, unsigned int *tx_rem)
++{
++	unsigned int bytes_per_word = priv->fifo_width_bits / BITS_PER_BYTE;
++	unsigned int max_bytes;
++	unsigned int i = 0;
++	const u8 *cur;
++
++	max_bytes = (priv->tx_fifo_depth - priv->tx_wm) * bytes_per_word;
++	if (*tx_rem < max_bytes)
++		max_bytes = *tx_rem;
++
++	cur = tx_buf + (total_len - *tx_rem);
++	while (i < max_bytes) {
++		u32 fifo_word = 0;
++		unsigned int n = min(bytes_per_word, max_bytes - i);
++		unsigned int j;
++
++		for (j = 0; j < n; j++)
++			fifo_word |= (u32)cur[i++] << (j * 8);
++		writel(fifo_word, priv->base + SE_GENI_TX_FIFOn);
++	}
++
++	*tx_rem -= max_bytes;
++	if (!*tx_rem)
++		writel(0, priv->base + SE_GENI_TX_WATERMARK_REG);
++}
++
++static void geni_spi_rx_drain(struct geni_spi_priv *priv, u8 *rx_buf,
++			      unsigned int total_len, unsigned int *rx_rem)
++{
++	unsigned int bytes_per_word = priv->fifo_width_bits / BITS_PER_BYTE;
++	u32 rx_status = readl(priv->base + SE_GENI_RX_FIFO_STATUS);
++	unsigned int rx_bytes = (rx_status & RX_FIFO_WC_MSK) * bytes_per_word;
++	unsigned int i = 0;
++	u8 *cur;
++
++	if (!rx_bytes)
++		return;
++
++	if (rx_status & RX_LAST) {
++		unsigned int valid = (rx_status & RX_LAST_BYTE_VALID_MSK) >>
++				     RX_LAST_BYTE_VALID_SHFT;
++
++		if (valid && valid < bytes_per_word)
++			rx_bytes -= bytes_per_word - valid;
++	}
++
++	if (*rx_rem < rx_bytes)
++		rx_bytes = *rx_rem;
++
++	cur = rx_buf + (total_len - *rx_rem);
++	while (i < rx_bytes) {
++		u32 fifo_word = readl(priv->base + SE_GENI_RX_FIFOn);
++		unsigned int n = min(bytes_per_word, rx_bytes - i);
++		unsigned int j;
++
++		for (j = 0; j < n; j++)
++			cur[i++] = (u8)((fifo_word >> (j * 8)) & 0xff);
++	}
++
++	*rx_rem -= rx_bytes;
++}
++
++static int geni_spi_xfer(struct udevice *dev, unsigned int bitlen,
++			 const void *dout, void *din, unsigned long flags)
++{
++	struct udevice *bus = dev_get_parent(dev);
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	unsigned int len, tx_rem = 0, rx_rem = 0;
++	u32 m_cmd = 0, m_params = 0;
++	ulong start;
++	bool err = false;
++
++	if (!bitlen) {
++		if ((flags & SPI_XFER_END) && priv->cs_asserted)
++			return geni_spi_cs_deassert(priv);
++		return 0;
++	}
++
++	if ((bitlen % 8) != 0)
++		return -EINVAL;
++
++	len = bitlen / 8;
++	if (len > TRANS_LEN_MSK || (!dout && !din))
++		return -EINVAL;
++
++	if (dout) {
++		m_cmd |= SPI_TX_ONLY;
++		tx_rem = len;
++		writel(len, priv->base + SE_SPI_TX_TRANS_LEN);
++	}
++	if (din) {
++		m_cmd |= SPI_RX_ONLY;
++		rx_rem = len;
++		writel(len, priv->base + SE_SPI_RX_TRANS_LEN);
++	}
++
++	if (!(flags & SPI_XFER_END))
++		m_params = FRAGMENTATION;
++
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	geni_spi_setup_m_cmd(priv, m_cmd, m_params);
++
++	if (dout) {
++		geni_spi_tx_fill(priv, dout, len, &tx_rem);
++		if (tx_rem)
++			writel(priv->tx_wm, priv->base + SE_GENI_TX_WATERMARK_REG);
++	}
++
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_TIMEOUT_MS) {
++		u32 status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++
++		if (status & GENI_SPI_M_ERR_MASK) {
++			dev_err(bus, "SPI transfer IRQ error: %#010x\n", status);
++			err = true;
++		}
++
++		if (din && rx_rem &&
++		    ((status & (M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN)) ||
++		     (readl(priv->base + SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK)))
++			geni_spi_rx_drain(priv, din, len, &rx_rem);
++
++		if (dout && tx_rem && (status & M_TX_FIFO_WATERMARK_EN))
++			geni_spi_tx_fill(priv, dout, len, &tx_rem);
++
++		if (status)
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++
++		if (err) {
++			geni_spi_abort_cmd(priv);
++			return -EIO;
++		}
++
++		if (status & M_CMD_DONE_EN) {
++			if (din && rx_rem)
++				geni_spi_rx_drain(priv, din, len, &rx_rem);
++			writel(0, priv->base + SE_GENI_TX_WATERMARK_REG);
++			priv->cs_asserted = !(flags & SPI_XFER_END);
++			if (tx_rem || rx_rem) {
++				dev_err(bus, "Premature SPI done (tx_rem=%u rx_rem=%u)\n",
++					tx_rem, rx_rem);
++				return -EIO;
++			}
++			return 0;
++		}
++
++		udelay(1);
++	}
++
++	dev_err(bus, "SPI transfer timed out (len=%u tx_rem=%u rx_rem=%u)\n",
++		len, tx_rem, rx_rem);
++	geni_spi_abort_cmd(priv);
++	return -ETIMEDOUT;
++}
++
++static int geni_spi_probe(struct udevice *dev)
++{
++	ofnode parent_node = ofnode_get_parent(dev_ofnode(dev));
++	struct geni_spi_priv *priv = dev_get_priv(dev);
++	u32 proto, hw_ver, major, minor, depth_mask, hw_param0;
++	ulong rate;
++	int ret;
++
++	priv->wrapper = ofnode_get_addr(parent_node);
++	if (priv->wrapper == FDT_ADDR_T_NONE)
++		return -EINVAL;
++
++	priv->base = dev_read_addr(dev);
++	if (priv->base == FDT_ADDR_T_NONE)
++		return -EINVAL;
++
++	ret = clk_get_by_name(dev, "se", &priv->se_clk);
++	if (ret) {
++		dev_err(dev, "Failed to get se clock: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_enable(&priv->se_clk);
++	if (ret) {
++		dev_err(dev, "Failed to enable se clock: %d\n", ret);
++		return ret;
++	}
++	priv->clocks_enabled = true;
++
++	rate = clk_set_rate(&priv->se_clk, GENI_SPI_DEFAULT_SCLK_HZ);
++	if (IS_ERR_VALUE(rate) || !rate)
++		priv->sclk_hz = GENI_SPI_DEFAULT_SCLK_HZ;
++	else
++		priv->sclk_hz = rate;
++
++	udelay(10);
++
++	priv->fw_rev = readl(priv->base + GENI_FW_REVISION_RO);
++	proto = (priv->fw_rev & FW_REV_PROTOCOL_MSK) >> FW_REV_PROTOCOL_SHFT;
++
++	if (proto == GENI_SE_INVALID_PROTO &&
++	    IS_ENABLED(CONFIG_QCOM_GENI) && dev_get_priv(dev->parent)) {
++		qcom_geni_load_firmware(priv->base, dev);
++		priv->fw_rev = readl(priv->base + GENI_FW_REVISION_RO);
++		proto = (priv->fw_rev & FW_REV_PROTOCOL_MSK) >> FW_REV_PROTOCOL_SHFT;
++	}
++
++	if (proto != GENI_SE_SPI) {
++		dev_err(dev, "Invalid GENI protocol %u (FW_REV=%#010x)\n",
++			proto, priv->fw_rev);
++		return -ENXIO;
++	}
++
++	priv->fifo_disabled = !!(readl(priv->base + GENI_IF_DISABLE_RO) &
++				 FIFO_IF_DISABLE);
++	if (priv->fifo_disabled)
++		dev_warn(dev, "GENI_IF_DISABLE_RO reports FIFO_IF_DISABLE; continuing in FIFO mode\n");
++
++	hw_ver = readl(priv->wrapper + QUP_HW_VER_REG);
++	major = GENI_SE_VERSION_MAJOR(hw_ver);
++	minor = GENI_SE_VERSION_MINOR(hw_ver);
++	if ((major == 3 && minor >= 10) || major > 3)
++		depth_mask = TX_FIFO_DEPTH_MSK_256_BYTES;
++	else
++		depth_mask = TX_FIFO_DEPTH_MSK;
++
++	hw_param0 = readl(priv->base + SE_HW_PARAM_0);
++	priv->tx_fifo_depth = (hw_param0 & depth_mask) >> TX_FIFO_DEPTH_SHFT;
++	priv->fifo_width_bits = (hw_param0 & TX_FIFO_WIDTH_MSK) >> TX_FIFO_WIDTH_SHFT;
++	if (priv->tx_fifo_depth < 4 || priv->fifo_width_bits < BITS_PER_BYTE ||
++	    priv->fifo_width_bits > 32) {
++		dev_err(dev, "Invalid GENI FIFO geometry: depth=%u width=%u\n",
++			priv->tx_fifo_depth, priv->fifo_width_bits);
++		return -ENXIO;
++	}
++
++	priv->oversampling = (major == 1 && minor == 0) ? 2 : 1;
++	priv->tx_wm = 1;
++
++	geni_spi_se_init(priv);
++	geni_spi_set_speed(dev, 1000000);
++
++	return 0;
++}
++
++static int geni_spi_remove(struct udevice *dev)
++{
++	struct geni_spi_priv *priv = dev_get_priv(dev);
++
++	if (!priv->clocks_enabled)
++		return 0;
++
++	if (priv->cs_asserted)
++		geni_spi_cs_deassert(priv);
++
++	geni_spi_abort_cmd(priv);
++
++	writel(0, priv->base + SE_GENI_M_IRQ_EN);
++	writel(0, priv->base + SE_GENI_S_IRQ_EN);
++	writel(0, priv->base + SE_GSI_EVENT_EN);
++	writel(0, priv->base + SE_IRQ_EN);
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_GENI_S_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_DMA_TX_IRQ_CLR);
++	writel(0xffffffff, priv->base + SE_DMA_RX_IRQ_CLR);
++	writel(0, priv->base + GENI_SER_M_CLK_CFG);
++
++	priv->clocks_enabled = false;
++
++	return 0;
++}
++
++static const struct dm_spi_ops geni_spi_ops = {
++	.claim_bus	= geni_spi_claim_bus,
++	.release_bus	= geni_spi_release_bus,
++	.xfer		= geni_spi_xfer,
++	.set_speed	= geni_spi_set_speed,
++	.set_mode	= geni_spi_set_mode,
++	.cs_info	= geni_spi_cs_info,
++};
++
++static const struct udevice_id geni_spi_ids[] = {
++	{ .compatible = "qcom,geni-spi" },
++	{ }
++};
++
++U_BOOT_DRIVER(spi_geni_qcom) = {
++	.name		= "spi_geni_qcom",
++	.id		= UCLASS_SPI,
++	.of_match	= geni_spi_ids,
++	.ops		= &geni_spi_ops,
++	.priv_auto	= sizeof(struct geni_spi_priv),
++	.probe		= geni_spi_probe,
++	.remove		= geni_spi_remove,
++	.flags		= DM_FLAG_OS_PREPARE | DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};

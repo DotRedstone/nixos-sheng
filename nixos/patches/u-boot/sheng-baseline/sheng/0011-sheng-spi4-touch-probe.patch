@@ -1,0 +1,392 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] sheng: wire GENI SPI4 DTS and add NT36532E read-only probe command
+
+Enable QUPv3 wrapper1 (geniqup@ac0000) and spi4 (spi@a90000) with the
+hardware-verified qup1_se4 pinmux (gpio44..47) and touchscreen@0 child
+node in sm8550-xiaomi-sheng-u-boot.dtsi. Reserve SM8550 secure GPIO
+range <36 4> on tlmm, and keep TDDI panel reset gpio133 untouched.
+
+Add the diagnostic command `sheng_touch_probe [freq_hz] [--reset]` to:
+- Probe spi4 via DM SPI without disturbing ABL display handoff or
+  touching gpio133 / downloading firmware.
+- Print SE_GENI_FW_REVISION_RO, FIFO geometry, clock config, and gpio25
+  input level.
+- Read Novatek NT36532E chip_ver_trim_addr (0x1FB104) strictly read-only
+  by default (page select + SPI read), with an explicit `--reset` option
+  for SPI-only soft reset (0x1FB43E = 0x69) if needed.
+
+--- a/arch/arm/dts/sm8550-xiaomi-sheng-u-boot.dtsi
++++ b/arch/arm/dts/sm8550-xiaomi-sheng-u-boot.dtsi
+@@ -4,4 +4,8 @@
+ / {
++	aliases {
++		spi4 = &spi4;
++	};
++
+ 	chosen {
+ 		#address-cells = <2>;
+ 		#size-cells = <2>;
+@@ -17,3 +21,25 @@
+ 		};
+ 	};
+ };
++
++&tlmm {
++	gpio-reserved-ranges = <36 4>;
++};
++
++&qupv3_id_0 {
++	status = "okay";
++};
++
++&spi4 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&qup_spi4_data_clk>, <&qup_spi4_cs>;
++	status = "okay";
++
++	/* TDDI panel reset gpio133 is intentionally omitted to keep ABL display handoff intact. */
++	touchscreen@0 {
++		compatible = "novatek,NVT-ts-spi";
++		reg = <0>;
++		spi-max-frequency = <19200000>;
++		irq-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
++	};
++};
+--- a/cmd/Kconfig
++++ b/cmd/Kconfig
+@@ -1801,6 +1801,15 @@ config CMD_SPI
+ 	help
+ 	  SPI utility command.
+ 
++config CMD_SHENG_TOUCH_PROBE
++	bool "sheng_touch_probe - Read-only NT36532E SPI4 diagnostic probe"
++	depends on DM_SPI && SPI_QCOM_GENI && DM_GPIO
++	help
++	  Add the `sheng_touch_probe` command for Xiaomi Pad 6S Pro (sheng)
++	  to verify Qualcomm GENI SPI4 (spi@a90000), inspect SE_GENI_FW_REVISION_RO
++	  and gpio25 IRQ state, and read Novatek NT36532E chip_ver_trim_addr
++	  without touching panel reset gpio133 or downloading touch firmware.
++
+ config CMD_STRINGS
+ 	bool "strings - display strings in a file"
+ 	help
+--- a/cmd/Makefile
++++ b/cmd/Makefile
+@@ -176,6 +176,7 @@ obj-$(CONFIG_CMD_SEAMA) += seama.o
+ obj-$(CONFIG_CMD_SETEXPR) += setexpr.o
+ obj-$(CONFIG_CMD_SETEXPR_FMT) += printf.o
+ obj-$(CONFIG_CMD_SPI) += spi.o
++obj-$(CONFIG_CMD_SHENG_TOUCH_PROBE) += sheng_touch_probe.o
+ obj-$(CONFIG_CMD_STRINGS) += strings.o
+ obj-$(CONFIG_CMD_SM3SUM) += sm3sum.o
+ obj-$(CONFIG_CMD_SMBIOS) += smbios.o
+--- /dev/null
++++ b/cmd/sheng_touch_probe.c
+@@ -0,0 +1,307 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Read-only diagnostic probe for Qualcomm GENI SPI4 + Novatek NT36532E
++ * on Xiaomi Pad 6S Pro 12.4 (sheng).
++ *
++ * Safety boundary:
++ * - Never toggle TDDI reset gpio133 (preserves ABL flicker-free display handoff).
++ * - Never download touch firmware in this stage-1 probe.
++ */
++
++#include <asm-generic/gpio.h>
++#include <asm/io.h>
++#include <command.h>
++#include <dm.h>
++#include <errno.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <soc/qcom/geni-se.h>
++#include <spi.h>
++#include <vsprintf.h>
++
++#define SHENG_TOUCH_SPI_BUS		4
++#define SHENG_TOUCH_SPI_CS		0
++#define SHENG_TOUCH_DEFAULT_HZ		1000000U
++#define SHENG_TOUCH_MAX_HZ		19200000U
++
++#define NVT_SPI_WRITE_MASK(a)		((u8)((a) | 0x80U))
++#define NVT_SPI_READ_MASK(a)		((u8)((a) & 0x7fU))
++#define NVT_DUMMY_BYTES			1U
++#define NVT_ID_LEN			6U
++
++/* NT36532 / NT36532E register addresses from linux-sheng nt36xxx_mem_map.h */
++#define NVT_CHIP_VER_TRIM_ADDR		0x1fb104U
++#define NVT_ENB_CASC_ADDR		0x1fb12cU
++#define NVT_SWRST_SIF_ADDR		0x1fb43eU
++
++#define NVT_SWRST_BOOTLOADER_CMD	0x69U
++
++#define FW_REV_VERSION_MSK		GENMASK(7, 0)
++
++static const char *geni_proto_name(u32 proto)
++{
++	switch (proto) {
++	case GENI_SE_NONE:
++		return "NONE";
++	case GENI_SE_SPI:
++		return "SPI";
++	case GENI_SE_UART:
++		return "UART";
++	case GENI_SE_I2C:
++		return "I2C";
++	case GENI_SE_I3C:
++		return "I3C";
++	case GENI_SE_SPI_SLAVE:
++		return "SPI_SLAVE";
++	case GENI_SE_INVALID_PROTO:
++		return "INVALID";
++	default:
++		return "UNKNOWN";
++	}
++}
++
++static int nvt_spi_write(struct spi_slave *slave, const u8 *buf, size_t len)
++{
++	u8 tx[16];
++
++	if (!len || len > sizeof(tx))
++		return -EINVAL;
++
++	memcpy(tx, buf, len);
++	tx[0] = NVT_SPI_WRITE_MASK(tx[0]);
++
++	return spi_xfer(slave, (unsigned int)(len * 8), tx, NULL,
++			SPI_XFER_BEGIN | SPI_XFER_END);
++}
++
++static int nvt_spi_read(struct spi_slave *slave, u8 reg_off, u8 *out,
++			size_t data_len)
++{
++	u8 tx[16] = { 0 };
++	u8 rx[16] = { 0 };
++	size_t total = 1 + NVT_DUMMY_BYTES + data_len;
++	int ret;
++
++	if (!data_len || total > sizeof(tx))
++		return -EINVAL;
++
++	tx[0] = NVT_SPI_READ_MASK(reg_off);
++	ret = spi_xfer(slave, (unsigned int)(total * 8), tx, rx,
++		       SPI_XFER_BEGIN | SPI_XFER_END);
++	if (ret)
++		return ret;
++
++	memcpy(out, &rx[1 + NVT_DUMMY_BYTES], data_len);
++	return 0;
++}
++
++static int nvt_set_page(struct spi_slave *slave, u32 addr)
++{
++	u8 cmd[3];
++
++	cmd[0] = 0xff;
++	cmd[1] = (u8)((addr >> 15) & 0xff);
++	cmd[2] = (u8)((addr >> 7) & 0xff);
++
++	return nvt_spi_write(slave, cmd, sizeof(cmd));
++}
++
++static int nvt_write_addr(struct spi_slave *slave, u32 addr, u8 val)
++{
++	u8 cmd[2];
++	int ret;
++
++	ret = nvt_set_page(slave, addr);
++	if (ret)
++		return ret;
++
++	cmd[0] = (u8)(addr & 0x7f);
++	cmd[1] = val;
++
++	return nvt_spi_write(slave, cmd, sizeof(cmd));
++}
++
++static int nvt_read_chip_id(struct spi_slave *slave, bool do_spi_soft_reset,
++			    u8 id[NVT_ID_LEN])
++{
++	int ret;
++
++	if (do_spi_soft_reset) {
++		u8 zero_cmd[1 + NVT_ID_LEN] = { 0 };
++
++		/* SPI-only MCU bootloader reset (never touches gpio133). */
++		ret = nvt_write_addr(slave, NVT_SWRST_SIF_ADDR,
++				     NVT_SWRST_BOOTLOADER_CMD);
++		if (ret)
++			return ret;
++		mdelay(5);
++
++		ret = nvt_set_page(slave, NVT_CHIP_VER_TRIM_ADDR);
++		if (ret)
++			return ret;
++
++		zero_cmd[0] = (u8)(NVT_CHIP_VER_TRIM_ADDR & 0x7f);
++		ret = nvt_spi_write(slave, zero_cmd, sizeof(zero_cmd));
++		if (ret)
++			return ret;
++	} else {
++		ret = nvt_set_page(slave, NVT_CHIP_VER_TRIM_ADDR);
++		if (ret)
++			return ret;
++	}
++
++	return nvt_spi_read(slave, (u8)(NVT_CHIP_VER_TRIM_ADDR & 0x7f),
++			    id, NVT_ID_LEN);
++}
++
++static void sheng_touch_dump_irq_gpio(struct udevice *bus)
++{
++	struct gpio_desc desc = { 0 };
++	ofnode ts_node = dev_read_subnode(bus, "touchscreen@0");
++	const char *source = "dt(irq-gpios)";
++	int ret = -ENOENT;
++	int val;
++
++	if (ofnode_valid(ts_node))
++		ret = gpio_request_by_name_nodev(ts_node, "irq-gpios", 0,
++						 &desc, GPIOD_IS_IN);
++	if (ret) {
++		source = "soc25";
++		ret = dm_gpio_lookup_name("soc25", &desc);
++		if (!ret)
++			ret = dm_gpio_request(&desc, "sheng-touch-irq-probe");
++		if (!ret)
++			ret = dm_gpio_set_dir_flags(&desc, GPIOD_IS_IN);
++	}
++
++	if (ret) {
++		printf("touch irq gpio25: unavailable (err=%d)\n", ret);
++		return;
++	}
++
++	val = dm_gpio_get_value(&desc);
++	printf("touch irq gpio25 (%s): %d\n", source, val);
++	dm_gpio_free(NULL, &desc);
++}
++
++static void sheng_touch_dump_geni_regs(struct udevice *bus)
++{
++	phys_addr_t base = dev_read_addr(bus);
++	ofnode parent = ofnode_get_parent(dev_ofnode(bus));
++	fdt_addr_t wrapper = ofnode_get_addr(parent);
++	u32 fw_rev, proto, fw_ver, if_dis, hw_param0, dfs_cfg, clk_sel, m_clk, status;
++	u32 hw_ver = 0;
++
++	if (base == FDT_ADDR_T_NONE)
++		return;
++
++	if (wrapper != FDT_ADDR_T_NONE)
++		hw_ver = readl(wrapper + QUP_HW_VER_REG);
++
++	fw_rev = readl(base + GENI_FW_REVISION_RO);
++	proto = (fw_rev & FW_REV_PROTOCOL_MSK) >> FW_REV_PROTOCOL_SHFT;
++	fw_ver = fw_rev & FW_REV_VERSION_MSK;
++	if_dis = readl(base + GENI_IF_DISABLE_RO);
++	hw_param0 = readl(base + SE_HW_PARAM_0);
++	dfs_cfg = readl(base + GENI_DFS_IF_CFG);
++	clk_sel = readl(base + SE_GENI_CLK_SEL);
++	m_clk = readl(base + GENI_SER_M_CLK_CFG);
++	status = readl(base + SE_GENI_STATUS);
++
++	printf("spi4: %s @ %#llx (qup_hw_ver=%#010x)\n",
++	       bus->name, (unsigned long long)base, hw_ver);
++	printf("SE_GENI_FW_REVISION_RO=%#010x (proto=%u [%s], fw_ver=%#04x)\n",
++	       fw_rev, proto, geni_proto_name(proto), fw_ver);
++	printf("GENI_IF_DISABLE_RO=%#010x SE_HW_PARAM_0=%#010x SE_GENI_STATUS=%#010x\n",
++	       if_dis, hw_param0, status);
++	printf("GENI_DFS_IF_CFG=%#010x SE_GENI_CLK_SEL=%#010x GENI_SER_M_CLK_CFG=%#010x\n",
++	       dfs_cfg, clk_sel, m_clk);
++}
++
++static int do_sheng_touch_probe(struct cmd_tbl *cmdtp, int flag,
++				int argc, char *const argv[])
++{
++	uint speed = SHENG_TOUCH_DEFAULT_HZ;
++	bool do_spi_soft_reset = false;
++	struct udevice *bus = NULL;
++	struct spi_slave *slave = NULL;
++	u8 id[NVT_ID_LEN] = { 0 };
++	u8 enb_casc = 0;
++	bool is_nt36532, is_nt36532e;
++	int i, ret;
++
++	for (i = 1; i < argc; i++) {
++		if (!strcmp(argv[i], "--reset")) {
++			do_spi_soft_reset = true;
++		} else {
++			ulong parsed = simple_strtoul(argv[i], NULL, 0);
++
++			if (!parsed || parsed > SHENG_TOUCH_MAX_HZ) {
++				printf("Invalid SPI frequency: %s (1..%u Hz)\n",
++				       argv[i], SHENG_TOUCH_MAX_HZ);
++				return CMD_RET_USAGE;
++			}
++			speed = (uint)parsed;
++		}
++	}
++
++	ret = _spi_get_bus_and_cs(SHENG_TOUCH_SPI_BUS, SHENG_TOUCH_SPI_CS,
++				  speed, SPI_MODE_0, "spi_generic_drv",
++				  "nvt-ts-probe", &bus, &slave);
++	if (ret) {
++		printf("Failed to get SPI bus %u:%u (err=%d)\n",
++		       SHENG_TOUCH_SPI_BUS, SHENG_TOUCH_SPI_CS, ret);
++		return CMD_RET_FAILURE;
++	}
++
++	slave->max_hz = speed;
++	slave->mode = SPI_MODE_0;
++	ret = spi_claim_bus(slave);
++	if (ret) {
++		printf("Failed to claim SPI bus %u:%u (err=%d)\n",
++		       SHENG_TOUCH_SPI_BUS, SHENG_TOUCH_SPI_CS, ret);
++		return CMD_RET_FAILURE;
++	}
++
++	sheng_touch_dump_geni_regs(bus);
++	sheng_touch_dump_irq_gpio(bus);
++
++	ret = nvt_read_chip_id(slave, do_spi_soft_reset, id);
++	if (ret) {
++		printf("NT36532E chip_ver_trim read failed (err=%d)\n", ret);
++		spi_release_bus(slave);
++		return CMD_RET_FAILURE;
++	}
++
++	printf("NT36532E chip_ver_trim@%#06x (%s, %u Hz): %02x %02x %02x %02x %02x %02x\n",
++	       NVT_CHIP_VER_TRIM_ADDR,
++	       do_spi_soft_reset ? "spi-soft-reset" : "read-only",
++	       speed, id[0], id[1], id[2], id[3], id[4], id[5]);
++
++	is_nt36532 = (id[3] == 0x32 && id[4] == 0x65 && id[5] == 0x03);
++	is_nt36532e = is_nt36532 && (id[0] == 0x0e);
++
++	if (is_nt36532) {
++		printf("Match: %s\n",
++		       is_nt36532e ? "Novatek NT36532E" : "Novatek NT36532");
++		if (!nvt_set_page(slave, NVT_ENB_CASC_ADDR) &&
++		    !nvt_spi_read(slave, (u8)(NVT_ENB_CASC_ADDR & 0x7f),
++				  &enb_casc, 1))
++			printf("ENB_CASC@%#06x=%#04x (%s)\n",
++			       NVT_ENB_CASC_ADDR, enb_casc,
++			       (enb_casc & 0x01) ? "Single" : "Cascade");
++	} else {
++		printf("Chip ID did not match NT36532/NT36532E (expected xx xx xx 32 65 03)%s\n",
++		       do_spi_soft_reset ? "" : "; retry with --reset for SPI-only soft reset");
++	}
++
++	spi_release_bus(slave);
++	return is_nt36532 ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
++}
++
++U_BOOT_CMD(sheng_touch_probe, 3, 0, do_sheng_touch_probe,
++	   "Probe GENI SPI4 and read Novatek NT36532E chip ID (no gpio133 toggle)",
++	   "[freq_hz] [--reset]\n"
++	   "  freq_hz : SPI clock in Hz (default 1000000, max 19200000)\n"
++	   "  --reset : issue SPI-only bootloader reset (0x1FB43E=0x69) before ID read"
++);

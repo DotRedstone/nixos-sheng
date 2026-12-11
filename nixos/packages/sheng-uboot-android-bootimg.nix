@@ -41,11 +41,14 @@ let
       ../patches/u-boot/sheng-baseline/common/0005-pmic-gpio-input-state.patch
       ../patches/u-boot/sheng-baseline/common/0006-simplefb-optional-properties.patch
       ../patches/u-boot/sheng-baseline/common/0007-button-kbd-navigation-repeat.patch
+      ../patches/u-boot/sheng-baseline/common/0008-geni-se-enable-ahb-clocks-before-probe.patch
+      ../patches/u-boot/sheng-baseline/common/0009-spi-qcom-geni-fifo-driver.patch
       ../patches/u-boot/sheng-baseline/sm8550/0001-pm8550b-repeater.patch
       ../patches/u-boot/sheng-baseline/sm8550/0002-snps-repeater-lifecycle.patch
       ../patches/u-boot/sheng-baseline/sm8550/0003-sm8550-unipro-clock.patch
       ../patches/u-boot/sheng-baseline/sm8550/0004-usb-cfg-noc-clock.patch
       ../patches/u-boot/sheng-baseline/sm8550/0005-unipro-divider.patch
+      ../patches/u-boot/sheng-baseline/sm8550/0006-sm8550-qup1-se4-clock-pinctrl.patch
       ../patches/u-boot/sheng-baseline/sheng/0001-sheng-boot-dts.patch
       ../patches/u-boot/sheng-baseline/sheng/0002-usb2-pipe-clock.patch
       ../patches/u-boot/sheng-baseline/sheng/0003-sheng-abl-framebuffer.patch
@@ -53,6 +56,7 @@ let
       ../patches/u-boot/sheng-baseline/sheng/0005-charger-hide-efi-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0009-efi-esp-linux-boot-only.patch
       ../patches/u-boot/sheng-baseline/sheng/0010-efi-oneshot-target.patch
+      ../patches/u-boot/sheng-baseline/sheng/0011-sheng-spi4-touch-probe.patch
     ] ++ lib.optionals androidDirectProbe [
       ../patches/u-boot/sheng-baseline/sheng/0006-charger-bypass-direct-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0007-abl-boot-reason-embedded-dt.patch
@@ -147,6 +151,12 @@ let
       CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH=y
       CONFIG_CMD_PMIC=y
       CONFIG_NO_FB_CLEAR=y
+      # [Touch Stage 1: GENI SPI4 & NT36532E Read-Only Probe]
+      CONFIG_SPI=y
+      CONFIG_DM_SPI=y
+      CONFIG_SPI_QCOM_GENI=y
+      CONFIG_CMD_SPI=y
+      CONFIG_CMD_SHENG_TOUCH_PROBE=y
       # 继承的 ABL 帧缓冲会在关机充电启动时短暂显示 U-Boot 标志。
       # CONFIG_VIDEO_LOGO is not set
       # This firmware only reads its EFI payload; Android slot writes stay with ABL.
@@ -190,6 +200,10 @@ let
       grep -Fq 'void efi_platform_consume_oneshot_target(void);' include/efi_loader.h
       grep -Fq 'efi_platform_consume_oneshot_target' lib/efi_loader/efi_helper.c
       grep -Fq 'ShengOneShotTarget' arch/arm/mach-snapdragon/board.c
+      grep -Fq 'GCC_QUPV3_WRAP1_S4_CLK' drivers/clk/qcom/clock-sm8550.c
+      grep -Fq '"qup1_se4"' drivers/pinctrl/qcom/pinctrl-sm8550.c
+      test -s drivers/spi/spi-geni-qcom.c
+      test -s cmd/sheng_touch_probe.c
     '';
   });
   firmwareImage = if androidDirectProbe then "${firmware}/u-boot.bin" else "${firmware}/u-boot-nodtb.bin";
@@ -312,6 +326,16 @@ else
   grep -Fx 'CONFIG_FS_FAT=y' ${firmware}/.config
   grep -Fx 'CONFIG_FAT_WRITE=y' ${firmware}/.config
   grep -Fx 'CONFIG_FAT_RENAME=y' ${firmware}/.config
+  grep -Fx 'CONFIG_SPI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_DM_SPI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_SPI_QCOM_GENI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_SPI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_SHENG_TOUCH_PROBE=y' ${firmware}/.config
+  strings ${firmwareImage} | grep -Fq 'sheng_touch_probe'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000 status)" = 'okay'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000/spi@a90000 status)" = 'okay'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000/spi@a90000/touchscreen@0 compatible)" = 'novatek,NVT-ts-spi'
+  test "$(fdtget -t s ${firmwareDtb} /aliases spi4)" = '/soc@0/geniqup@ac0000/spi@a90000'
   test "$(fdtget -t s ${firmwareDtb} / model)" = 'Xiaomi Pad 6S Pro 12.4'
   fdtget -t s ${firmwareDtb} / compatible | grep -Fqx 'xiaomi,sheng qcom,sm8550'
 
