@@ -356,6 +356,12 @@
         # testing, not a rootfs or a release artifact.
         shengUbootStorageRecoveryBootimg =
           mobileUbootRecoveryEval.outputs.recovery.mobile.outputs.android.android-bootimg;
+        shengInstallerBootimg = self.packages.${system}.shengUbootStorageRecoveryBootimg;
+        shengInstallerFit = pkgs.callPackage ./packages/sheng-installer-fit.nix {
+          inherit (mobileUbootRecoveryEval.outputs.recovery.boot) kernelParams;
+          kernel = mobileUbootRecoveryEval.outputs.recovery.system.build.kernel;
+          initrd = mobileUbootRecoveryEval.outputs.recovery.mobile.outputs.initrd;
+        };
         # Compatibility alias for older workflow names. This is the Mobile NixOS
         # generated rootfs, not a separate hand-built filesystem.
         fullRootfsImage = mobileEval.outputs.generatedFilesystems.rootfs;
@@ -375,6 +381,14 @@
       packages.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
 
       checks.x86_64-linux.rootfsImagePackaging = rootfsImagePackagingCheckFor "x86_64-linux";
+      checks.x86_64-linux.shengStorageInstallerHost =
+        let hostPkgs = import nixpkgs { system = "x86_64-linux"; };
+        in hostPkgs.runCommand "sheng-storage-installer-check" {
+          nativeBuildInputs = with hostPkgs; [ python3 e2fsprogs dosfstools mtools ];
+        } ''
+          python3 ${../scripts}/test-sheng-installer.py
+          touch "$out"
+        '';
       checks.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiShengDtsPreflight = ubootShengDtsPreflightFor "x86_64-linux";
       checks.x86_64-linux.shengUbootAndroidBootimg = ubootAndroidBootimgFor "x86_64-linux";
@@ -384,6 +398,12 @@
 
       checks.${system} = {
         rootfsImagePackaging = rootfsImagePackagingCheckFor system;
+        shengStorageInstallerHost = pkgs.runCommand "sheng-storage-installer-check" {
+          nativeBuildInputs = with pkgs; [ python3 e2fsprogs dosfstools mtools ];
+        } ''
+          python3 ${../scripts}/test-sheng-installer.py
+          touch "$out"
+        '';
         shengUbootEfiPreflight = pkgs.sheng-uboot-efi-preflight;
         shengUbootEfiShengDtsPreflight = pkgs.sheng-uboot-efi-sheng-dts-preflight;
         shengUbootAndroidBootimg = pkgs.sheng-uboot-android-bootimg;
