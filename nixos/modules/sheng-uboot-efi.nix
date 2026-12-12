@@ -31,14 +31,19 @@ let
       Usage:
         sheng-efi status
         sheng-efi install /path/to/sheng-uboot-efi-esp/esp
+        sheng-efi install-optional /path/to/sheng-optional-efi-tree
+        sheng-efi remove-optional sheng-<name>.conf
         sheng-efi rollback
         sheng-efi sync-generations
 
       install accepts only a validated shengUbootEfiEsp/esp tree. It first
       writes and verifies the new versioned payload, then switches the
-      systemd-boot default. sync-generations mirrors available NixOS system
-      profiles into EFI menu entries without replacing the kernel payload.
-      Neither command touches Android partitions.
+      systemd-boot default. install-optional / remove-optional manage optional
+      /EFI/sheng/*.efi tools and /loader/entries/sheng-*.conf BLS entries
+      without modifying BOOTAA64.EFI or the default loader.conf target.
+      sync-generations mirrors available NixOS system profiles into EFI menu
+      entries without replacing the kernel payload. Neither command touches
+      Android partitions.
       USAGE
         exit 2
       }
@@ -102,6 +107,10 @@ let
         fi
         echo "Entries:"
         find "$esp/loader/entries" -maxdepth 1 -type f -name 'nixos-sheng-*.conf' -printf '  %f\n' | sort
+        if find "$esp/loader/entries" -maxdepth 1 -type f -name 'sheng-*.conf' -print -quit | grep -q .; then
+          echo "Optional entries:"
+          find "$esp/loader/entries" -maxdepth 1 -type f -name 'sheng-*.conf' -printf '  %f\n' | sort
+        fi
         echo "Default:"
         awk '$1 == "default" { print "  " $2 }' "$esp/loader/loader.conf"
         if [ -f "$state/previous-loader.conf" ]; then
@@ -339,6 +348,123 @@ let
         echo "Restored the previous EFI boot manager and default entry."
       }
 
+      install_optional() {
+        local supplied=$1 source rel efi_count=0 entry_efi entry_arch
+        local -a files efi_files conf_files
+
+        source="$(readlink -f -- "$supplied")"
+        if [ "$source" = "$esp" ] || [ ! -d "$source" ]; then
+          echo "Optional EFI source must be a separate directory." >&2
+          exit 2
+        fi
+        if [ -L "$source" ] || find "$source" -type l -print -quit | grep -q .; then
+          echo "Optional EFI package must not contain symbolic links." >&2
+          exit 1
+        fi
+        test -f "$source/manifest.sha256" || {
+          echo "Optional EFI package is missing manifest.sha256." >&2
+          exit 1
+        }
+        verify_manifest "$source"
+
+        mapfile -t files < <(cd "$source" && find . -type f ! -path './manifest.sha256' -printf '%P\n' | sort)
+        if [ "''${#files[@]}" -eq 0 ]; then
+          echo "Optional EFI package contains no installable files." >&2
+          exit 1
+        fi
+
+        efi_files=()
+        conf_files=()
+        for rel in "''${files[@]}"; do
+          if [[ "$rel" =~ ^EFI/sheng/[A-Za-z0-9._-]+\.efi$ ]]; then
+            if [ "$(head -c 2 "$source/$rel")" != "MZ" ]; then
+              echo "Invalid PE/EFI binary: $rel" >&2
+              exit 1
+            fi
+            efi_files+=("$rel")
+            efi_count=$((efi_count + 1))
+          elif [[ "$rel" =~ ^loader/entries/sheng-[A-Za-z0-9._-]+\.conf$ ]]; then
+            if grep -Eq '^[[:space:]]*(linux|initrd|devicetree|default)[[:space:]]' "$source/$rel"; then
+              echo "Optional EFI entry contains disallowed directive: $rel" >&2
+              exit 1
+            fi
+            entry_arch="$(awk '$1 == "architecture" { print $2; exit }' "$source/$rel")"
+            entry_efi="$(awk '$1 == "efi" { print $2; exit }' "$source/$rel")"
+            if [ "$entry_arch" != "aa64" ] || [[ ! "$entry_efi" =~ ^/EFI/sheng/[A-Za-z0-9._-]+\.efi$ ]]; then
+              echo "Optional EFI entry must target aa64 /EFI/sheng/*.efi: $rel" >&2
+              exit 1
+            fi
+            test -s "$source$entry_efi" || {
+              echo "Optional EFI entry references missing binary $entry_efi: $rel" >&2
+              exit 1
+            }
+            conf_files+=("$rel")
+          else
+            echo "Optional EFI package contains disallowed path: $rel" >&2
+            exit 1
+          fi
+        done
+
+        if [ "$efi_count" -eq 0 ]; then
+          echo "Optional EFI package must contain at least one /EFI/sheng/*.efi binary." >&2
+          exit 1
+        fi
+
+        check_esp
+        install -d -m 0700 "$state"
+        exec 9>"$state/install.lock"
+        flock -x 9
+
+        install -d -m 0755 "$esp/EFI/sheng" "$esp/loader/entries"
+        for rel in "''${efi_files[@]}"; do
+          install -m 0644 "$source/$rel" "$esp/$rel.new"
+          mv "$esp/$rel.new" "$esp/$rel"
+        done
+        sync
+        if [ "''${#conf_files[@]}" -gt 0 ]; then
+          for rel in "''${conf_files[@]}"; do
+            install -m 0644 "$source/$rel" "$esp/$rel.new"
+            mv "$esp/$rel.new" "$esp/$rel"
+          done
+        fi
+        rebuild_manifest
+        echo "Installed optional Sheng EFI package (''${#efi_files[@]} EFI, ''${#conf_files[@]} BLS entries)."
+        echo "Default loader.conf entry and /EFI/BOOT/BOOTAA64.EFI were not modified."
+      }
+
+      remove_optional() {
+        local entry_name=$1 default_entry efi_path
+        if [[ ! "$entry_name" =~ ^sheng-[A-Za-z0-9._-]+\.conf$ ]]; then
+          echo "Optional entry name must match sheng-*.conf: $entry_name" >&2
+          exit 2
+        fi
+
+        check_esp
+        install -d -m 0700 "$state"
+        exec 9>"$state/install.lock"
+        flock -x 9
+
+        default_entry="$(awk '$1 == "default" { print $2; exit }' "$esp/loader/loader.conf")"
+        if [ "$default_entry" = "$entry_name" ]; then
+          echo "Refusing to remove active default loader entry: $entry_name" >&2
+          exit 1
+        fi
+        test -f "$esp/loader/entries/$entry_name" || {
+          echo "Optional entry not found: $entry_name" >&2
+          exit 1
+        }
+
+        efi_path="$(awk '$1 == "efi" { print $2; exit }' "$esp/loader/entries/$entry_name")"
+        rm -f "$esp/loader/entries/$entry_name"
+        if [[ "$efi_path" =~ ^/EFI/sheng/[A-Za-z0-9._-]+\.efi$ ]] && [ -f "$esp$efi_path" ]; then
+          if ! grep -Fqx "efi $efi_path" "$esp"/loader/entries/*.conf 2>/dev/null; then
+            rm -f "$esp$efi_path"
+          fi
+        fi
+        rebuild_manifest
+        echo "Removed optional Sheng EFI entry: $entry_name"
+      }
+
       mark_successful() {
         check_esp
         install -d -m 0700 "$state"
@@ -358,6 +484,14 @@ let
         install)
           [ "$#" -eq 2 ] || usage
           install_payload "$2"
+          ;;
+        install-optional)
+          [ "$#" -eq 2 ] || usage
+          install_optional "$2"
+          ;;
+        remove-optional)
+          [ "$#" -eq 2 ] || usage
+          remove_optional "$2"
           ;;
         rollback)
           [ "$#" -eq 1 ] || usage
