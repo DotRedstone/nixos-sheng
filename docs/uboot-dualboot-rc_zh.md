@@ -18,7 +18,8 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 
 单独构建 `nix build ./nixos#packages.x86_64-linux.shengBootUi -o out/sheng-boot-ui`，
 产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏上 NixOS 与 Android 的整块色面均可点按。
-手指按下时色面立即变色，在同一色面抬起即启动；在另一面、接缝或空白处抬起会取消。
+按下时，触点周围出现沿色面轮廓裁切的短暂扩散反馈。在同一色面抬起即启动，
+在另一面、接缝或空白处抬起会取消。
 有效按压或实体键会暂停 NixOS 名称下的倒计时。触摸空白处时，原倒计时继续。
 音量键移动独立焦点，电源键确认。
 
