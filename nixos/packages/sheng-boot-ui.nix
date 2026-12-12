@@ -46,7 +46,7 @@ mkShengEfiApp {
       -Wl,--wrap=sheng_input_wait_ex,--wrap=sheng_ui_build_cards,--wrap=sheng_bls_load_from_esp \
       -o "$work/input-check"
     "$work/input-check"
-    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_bls_limit.c" "$srcdir/src/sheng_bls.c" -o "$work/bls-check"
+    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_bls_catalog.c" "$srcdir/src/sheng_bls.c" -o "$work/bls-check"
     "$work/bls-check"
 
     # Assert zero FP/NEON instructions in generated AArch64 disassembly.

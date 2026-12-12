@@ -10,6 +10,8 @@ extern void __real_sheng_ui_build_cards(SHENG_UI_STATE *, const SHENG_BLS_CATALO
 
 static SHENG_UI_STATE *menu;
 static UINT32 fixture_count = 9;
+static BOOLEAN partial_catalog;
+static unsigned loader_clears;
 static unsigned full_frames, blits, resets, ticks;
 static char last_target[96];
 static EFI_LOADED_IMAGE_PROTOCOL image;
@@ -25,7 +27,7 @@ void __wrap_sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *ca
 static void sample_catalog(SHENG_BLS_CATALOG *cat, UINT32 count)
 {
     sheng_bls_catalog_init(cat);
-    cat->nixos_count = count;
+    cat->nixos_count = cat->nixos_total = count;
     cat->default_nixos_idx = count > 6 ? 6 : count ? 0 : -1;
     for (UINT32 i = 0; i < count; i++) {
         SHENG_BLS_ENTRY *e = &cat->nixos_entries[i];
@@ -41,6 +43,11 @@ EFI_STATUS __wrap_sheng_bls_load_from_esp(EFI_BOOT_SERVICES *bs, EFI_HANDLE devi
 {
     (void)bs; (void)device;
     sample_catalog(cat, fixture_count);
+    if (partial_catalog) {
+        cat->nixos_total = 113;
+        cat->nixos_entries[cat->default_nixos_idx].is_default = FALSE;
+        cat->default_nixos_idx = -1;
+    }
     return EFI_SUCCESS;
 }
 
@@ -151,7 +158,10 @@ static EFI_STATUS start(EFI_HANDLE h, UINTN *size, CHAR16 **data)
 static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN n, const void *data)
 {
     (void)guid; (void)attr;
-    if (!n) return EFI_SUCCESS;
+    if (!n) {
+        if (name[0] == 'L') loader_clears++;
+        return EFI_SUCCESS;
+    }
     if (name[0] == 'L') {
         const CHAR16 *value = data;
         UINTN i = 0;
@@ -176,7 +186,7 @@ static void reset(EFI_RESET_TYPE type, EFI_STATUS status, UINTN n, void *data)
 }
 
 typedef enum { INITIAL, TICK, DOWN, UP, CONFIRM, BACK, PRESS, DRAG, LIFT,
-               PRESSED, FOCUS, PAGE, ENTRY, DEFAULT_SENT, ENTRY_SENT, NO_HANDOFF, END } TEST_EVENT;
+               PRESSED, FOCUS, PAGE, ENTRY, DELEGATED, DEFAULT_SENT, ENTRY_SENT, NO_HANDOFF, END } TEST_EVENT;
 typedef struct {
     TEST_EVENT event;
     SHENG_UI_VIEW view;
@@ -261,6 +271,7 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
         case PRESSED: assert(menu->pressed_card == s.index); continue;
         case ENTRY: assert(menu->gen_entry == (UINT32)s.index); continue;
         case NO_HANDOFF: assert(!last_target[0] && full_frames == 1); continue;
+        case DELEGATED: assert(loader_clears >= (unsigned)s.index && !last_target[0]); continue;
         case DEFAULT_SENT: assert(!strcmp(last_target,"generation-6.conf")); continue;
         case ENTRY_SENT: assert(!strcmp(last_target,"generation-7.conf")); continue;
         case DOWN: case UP: case CONFIRM: case BACK:
@@ -295,7 +306,7 @@ static void exercise(const STEP *steps, const char *target, unsigned expected_re
     EFI_RUNTIME_SERVICES rt = {.ResetSystem=reset, .SetVariable=set_var};
     EFI_SYSTEM_TABLE st = {.BootServices=&bs, .RuntimeServices=&rt};
     image.DeviceHandle = &image;
-    full_frames = blits = resets = ticks = step = 0;
+    full_frames = blits = resets = ticks = step = loader_clears = 0;
     last_target[0] = '\0';
     script = steps;
     assert(efi_main(&image, &st) == EFI_SUCCESS);
@@ -432,6 +443,14 @@ int main(void)
     exercise(timeout_flow, "menu", 0);
     const UINT32 counts[] = {1,5,6,9,48};
     for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++) pagination(counts[i]);
+    partial_catalog = TRUE;
+    const STEP fallback[] = {
+        {TICK,MAIN,3}, {TICK,MAIN,2}, {TICK,MAIN,1}, {DELEGATED,MAIN,2},
+        {PRESS,MAIN,3}, {LIFT,MAIN,3},
+        {PRESS,TOOLS,BY_ACTION+SHENG_CARD_FULL_CATALOG}, {LIFT,TOOLS,BY_ACTION+SHENG_CARD_FULL_CATALOG},
+        {DELEGATED,TOOLS,4}, {BACK,TOOLS,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
+    };
+    exercise(fallback, "android-a", 0);
     puts("Passed boot menu input, handoff selection, paging and hit geometry checks");
     return 0;
 }

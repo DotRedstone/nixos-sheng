@@ -154,7 +154,8 @@ static void populate_long_catalog(SHENG_BLS_CATALOG *cat)
     }
     strcpy(cat->nixos_entries[1].title,
            "NixOS recovery generation with an alternate display configuration and the previous kernel");
-    cat->nixos_count = SHENG_BLS_MAX_ENTRIES;
+    strcpy(cat->default_entry, "nixos-generation-48.conf");
+    cat->nixos_total = cat->nixos_count = SHENG_BLS_MAX_ENTRIES;
     sheng_bls_finalize(cat);
 }
 

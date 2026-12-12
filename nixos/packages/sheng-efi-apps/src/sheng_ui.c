@@ -119,7 +119,9 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
         } else {
             if (!ui->nested_mode) add(ui, SHENG_CARD_UBOOT_MENU, -1, box(ui, x, 145, width, 100));
             add(ui, SHENG_CARD_REBOOT, -1, box(ui, x, 263, width, 100));
-            if (cat->catalog_limited) add(ui, SHENG_CARD_FULL_CATALOG, -1, box(ui, x, 381, width, 100));
+            if (cat->nixos_total > cat->nixos_count || cat->other_total || EFI_ERROR(cat->scan_status)) {
+                add(ui, SHENG_CARD_FULL_CATALOG, -1, box(ui, x, 381, width, 100));
+            }
         }
         add(ui, SHENG_CARD_BACK_TO_MAIN, -1, box(ui, 1000-x-(ui->narrow ? 275 : 148), 40,
                                                  ui->narrow ? 275 : 148, 74));
