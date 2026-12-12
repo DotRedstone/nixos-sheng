@@ -240,6 +240,9 @@ Open the Actions tab and run these workflows on the `sheng` branch:
 
 For test builds, keep `Skip GitHub release` enabled so the workflow only
 uploads artifacts.
+For Linux 7.3 candidate builds, use the same commit for boot and both rootfs
+variants. See the [Mobile NixOS candidate guide](docs/mobile-nixos-7.3-rc_zh.md)
+for workflow inputs, optional EFI pairing, and rollback.
 
 Formal release rootfs images are published as split ZIP archives for Windows
 users. Download every volume for the chosen variant, such as

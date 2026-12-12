@@ -205,6 +205,8 @@ Home Manager profile，用户配置必须由下游模块提供。
 - `Check Public Flake`：验证公开构造器与仓库锁文件。
 
 对于测试构建，请保持开启 `Skip GitHub release`，这样工作流就只会上传产物而不会发布 Release。
+Linux 7.3 的 boot 和两种 rootfs 从同一提交构建。工作流参数、可选 EFI 配对和
+回退步骤见 [Mobile NixOS 候选版指南](docs/mobile-nixos-7.3-rc_zh.md)。
 
 正式 Release 的 rootfs 镜像会以分卷 ZIP 发布，方便 Windows 用户使用 Bandizip、
 7-Zip、WinRAR 等图形解压工具。请下载所选版本的全部分卷，例如
