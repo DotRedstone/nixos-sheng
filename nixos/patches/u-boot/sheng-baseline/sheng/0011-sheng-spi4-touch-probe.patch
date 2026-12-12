@@ -1,16 +1,18 @@
 From: DotRedstone <noreply@github.com>
-Subject: [PATCH] sheng: wire GENI SPI4 DTS and add NT36532E read-only probe command
+Subject: [PATCH] sheng: wire GENI SPI4 + gpi_dma1 DTS and add NT36532E probe command
 
-Enable QUPv3 wrapper1 (geniqup@ac0000) and spi4 (spi@a90000) with the
-hardware-verified qup1_se4 pinmux (gpio44..47) and touchscreen@0 child
-node in sm8550-xiaomi-sheng-u-boot.dtsi. Reserve SM8550 secure GPIO
-range <36 4> on tlmm, and keep TDDI panel reset gpio133 untouched.
+Enable QUPv3 wrapper1 (geniqup@ac0000), gpi_dma1 (dma-controller@a00000),
+and spi4 (spi@a90000) with the hardware-verified qup1_se4 pinmux
+(gpio44..47) and touchscreen@0 child node in
+sm8550-xiaomi-sheng-u-boot.dtsi. Reserve SM8550 secure GPIO range <36 4>
+on tlmm, and keep TDDI panel reset gpio133 untouched.
 
 Add the diagnostic command `sheng_touch_probe` to:
 - Probe spi4 via DM SPI without disturbing ABL display handoff or
   touching gpio133 / downloading firmware.
-- Print SE_GENI_FW_REVISION_RO, FIFO geometry, clock config, and gpio25
-  input level.
+- Print GCC WRAP1/SE4 clock registers, GENI SE4 control/IRQ/DMA
+  registers, GPII DMA channel/event context registers, and gpio25 input
+  level.
 - Read Novatek NT36532E chip_ver_trim_addr (0x1FB104) strictly read-only
   by default (page select + SPI read), with an explicit `--reset` option
   for SPI-only soft reset (0x1FB43E = 0x69) if needed.
@@ -29,13 +31,17 @@ Add the diagnostic command `sheng_touch_probe` to:
  	chosen {
  		#address-cells = <2>;
  		#size-cells = <2>;
-@@ -17,3 +21,25 @@
+@@ -17,3 +21,29 @@
  		};
  	};
  };
 +
 +&tlmm {
 +	gpio-reserved-ranges = <36 4>;
++};
++
++&gpi_dma1 {
++	status = "okay";
 +};
 +
 +&qupv3_id_0 {
@@ -85,7 +91,7 @@ Add the diagnostic command `sheng_touch_probe` to:
  obj-$(CONFIG_CMD_SMBIOS) += smbios.o
 --- /dev/null
 +++ b/cmd/sheng_touch_probe.c
-@@ -0,0 +1,552 @@
+@@ -0,0 +1,671 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Read-only diagnostic probe for Qualcomm GENI SPI4 + Novatek NT36532E
@@ -104,6 +110,7 @@ Add the diagnostic command `sheng_touch_probe` to:
 +#include <env.h>
 +#include <errno.h>
 +#include <fs.h>
++#include <linux/bitops.h>
 +#include <linux/delay.h>
 +#include <linux/kernel.h>
 +#include <malloc.h>
@@ -135,6 +142,28 @@ Add the diagnostic command `sheng_touch_probe` to:
 +#define NVT_SWRST_BOOTLOADER_CMD	0x69U
 +
 +#define FW_REV_VERSION_MSK		GENMASK(7, 0)
++#define SE_GENI_CLK_CTRL_RO		0x60
++
++/* SM8550 GCC WRAP1 / SE4 clock offsets (linux drivers/clk/qcom/gcc-sm8550.c) */
++#define SM8550_GCC_VOTE_REG1		0x52008
++#define SM8550_GCC_WRAP1_S4_CBCR	0x184e4
++#define SM8550_GCC_WRAP1_S4_CMD_RCGR	0x184f0
++#define SM8550_GCC_WRAP1_S4_CMD_DFSR	0x18504
++#define SM8550_GCC_WRAP1_S4_PERF_DFSR0	0x1850c
++#define SM8550_GCC_WRAP1_M_AHB_CBCR	0x2327c
++#define SM8550_GCC_WRAP1_S_AHB_CBCR	0x23280
++#define SM8550_GCC_WRAP1_CORE_CBCR	0x23284
++#define SM8550_GCC_WRAP1_CORE_2X_CBCR	0x23294
++
++/* SM8550 GPI DMA diagnostic offsets (from ee_base = regs - 0x10000) */
++#define GPII_CH_CNTXT0_OFFS(n, k)	(0x20000 + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_CH_SCRATCH0_OFFS(n, k)	(0x20060 + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_EV_CNTXT0_OFFS(n)		(0x21000 + (0x4000 * (n)))
++#define GPII_EV_RP_LSB_OFFS(n)		(0x21010 + (0x4000 * (n)))
++#define GPII_TYPE_IRQ_OFFS(n)		(0x23080 + (0x4000 * (n)))
++#define GPII_GLOB_STTS_OFFS(n)		(0x23100 + (0x4000 * (n)))
++#define GPII_GEN_STTS_OFFS(n)		(0x23118 + (0x4000 * (n)))
++#define GPII_ERROR_LOG_OFFS(n)		(0x23200 + (0x4000 * (n)))
 +
 +struct probe_log {
 +	char buf[SHENG_TOUCH_LOG_CAP];
@@ -327,6 +356,83 @@ Add the diagnostic command `sheng_touch_probe` to:
 +	dm_gpio_free(NULL, &desc);
 +}
 +
++static void sheng_touch_dump_gcc_clks(struct probe_log *log)
++{
++	ofnode gcc_node = ofnode_by_compatible(ofnode_null(), "qcom,sm8550-gcc");
++	fdt_addr_t gcc_base;
++
++	if (!ofnode_valid(gcc_node))
++		return;
++
++	gcc_base = ofnode_get_addr(gcc_node);
++	if (gcc_base == FDT_ADDR_T_NONE)
++		return;
++
++	probe_printf(log, "GCC VOTE1=%#010x S4_CBCR=%#010x S4_CMD_RCGR=%#010x\n",
++		     readl(gcc_base + SM8550_GCC_VOTE_REG1),
++		     readl(gcc_base + SM8550_GCC_WRAP1_S4_CBCR),
++		     readl(gcc_base + SM8550_GCC_WRAP1_S4_CMD_RCGR));
++	probe_printf(log, "GCC S4_CMD_DFSR=%#010x S4_PERF_DFSR0=%#010x\n",
++		     readl(gcc_base + SM8550_GCC_WRAP1_S4_CMD_DFSR),
++		     readl(gcc_base + SM8550_GCC_WRAP1_S4_PERF_DFSR0));
++	probe_printf(log, "GCC M_AHB=%#010x S_AHB=%#010x CORE=%#010x CORE_2X=%#010x\n",
++		     readl(gcc_base + SM8550_GCC_WRAP1_M_AHB_CBCR),
++		     readl(gcc_base + SM8550_GCC_WRAP1_S_AHB_CBCR),
++		     readl(gcc_base + SM8550_GCC_WRAP1_CORE_CBCR),
++		     readl(gcc_base + SM8550_GCC_WRAP1_CORE_2X_CBCR));
++}
++
++static void sheng_touch_dump_gpi_regs(struct probe_log *log,
++				      struct udevice *bus, const char *prefix)
++{
++	struct ofnode_phandle_args args;
++	fdt_addr_t regs;
++	phys_addr_t ee_base;
++	u32 mask = 0, gpii_id;
++	ulong ee_offset = 0;
++
++	if (ofnode_parse_phandle_with_args(dev_ofnode(bus), "dmas",
++					   "#dma-cells", 0, 0, &args))
++		return;
++
++	if (!ofnode_is_enabled(args.node))
++		return;
++
++	regs = ofnode_get_addr(args.node);
++	if (regs == FDT_ADDR_T_NONE)
++		return;
++
++	if (ofnode_device_is_compatible(args.node, "qcom,sm8550-gpi-dma") ||
++	    ofnode_device_is_compatible(args.node, "qcom,sm6350-gpi-dma"))
++		ee_offset = 0x10000;
++	if (regs < ee_offset)
++		return;
++
++	mask = ofnode_read_u32_default(args.node, "dma-channel-mask", 0);
++	if (!mask)
++		return;
++
++	gpii_id = ffs(mask) - 1;
++	ee_base = regs - ee_offset;
++
++	probe_printf(log, "%sGPII%u CH0_CNTXT0=%#010x CH1_CNTXT0=%#010x EV0_CNTXT0=%#010x\n",
++		     prefix, gpii_id,
++		     readl(ee_base + GPII_CH_CNTXT0_OFFS(gpii_id, 0)),
++		     readl(ee_base + GPII_CH_CNTXT0_OFFS(gpii_id, 1)),
++		     readl(ee_base + GPII_EV_CNTXT0_OFFS(gpii_id)));
++	probe_printf(log, "%sGPII%u CH0_SCR0=%#010x CH1_SCR0=%#010x EV0_RP=%#010x\n",
++		     prefix, gpii_id,
++		     readl(ee_base + GPII_CH_SCRATCH0_OFFS(gpii_id, 0)),
++		     readl(ee_base + GPII_CH_SCRATCH0_OFFS(gpii_id, 1)),
++		     readl(ee_base + GPII_EV_RP_LSB_OFFS(gpii_id)));
++	probe_printf(log, "%sGPII%u TYPE_IRQ=%#010x ERR_LOG=%#010x GLOB=%#010x GEN=%#010x\n",
++		     prefix, gpii_id,
++		     readl(ee_base + GPII_TYPE_IRQ_OFFS(gpii_id)),
++		     readl(ee_base + GPII_ERROR_LOG_OFFS(gpii_id)),
++		     readl(ee_base + GPII_GLOB_STTS_OFFS(gpii_id)),
++		     readl(ee_base + GPII_GEN_STTS_OFFS(gpii_id)));
++}
++
 +static void sheng_touch_dump_geni_regs(struct probe_log *log,
 +				       struct udevice *bus, bool full)
 +{
@@ -359,14 +465,28 @@ Add the diagnostic command `sheng_touch_probe` to:
 +	hw_param0 = readl(base + SE_HW_PARAM_0);
 +	dfs_cfg = readl(base + GENI_DFS_IF_CFG);
 +
-+	probe_printf(log, "spi4: %s @ %#llx (qup_hw_ver=%#010x)\n",
-+		     bus->name, (unsigned long long)base, hw_ver);
++	probe_printf(log, "spi4: %s @ %#llx (qup_hw_ver=%#010x, mode=%s)\n",
++		     bus->name, (unsigned long long)base, hw_ver,
++		     (if_dis & FIFO_IF_DISABLE) ? "GPI_DMA" : "FIFO");
 +	probe_printf(log, "SE_GENI_FW_REVISION_RO=%#010x (proto=%u [%s], fw_ver=%#04x)\n",
 +		     fw_rev, proto, geni_proto_name(proto), fw_ver);
-+	probe_printf(log, "GENI_IF_DISABLE_RO=%#010x SE_HW_PARAM_0=%#010x SE_GENI_STATUS=%#010x\n",
-+		     if_dis, hw_param0, status);
++	probe_printf(log, "GENI_IF_DISABLE_RO=%#010x SE_GENI_CLK_CTRL_RO=%#010x SE_HW_PARAM_0=%#010x\n",
++		     if_dis, readl(base + SE_GENI_CLK_CTRL_RO), hw_param0);
 +	probe_printf(log, "GENI_DFS_IF_CFG=%#010x SE_GENI_CLK_SEL=%#010x GENI_SER_M_CLK_CFG=%#010x\n",
 +		     dfs_cfg, clk_sel, m_clk);
++	probe_printf(log, "GENI_OUTPUT_CTRL=%#010x GENI_CGC_CTRL=%#010x SE_GENI_DMA_MODE_EN=%#010x\n",
++		     readl(base + GENI_OUTPUT_CTRL),
++		     readl(base + GENI_CGC_CTRL),
++		     readl(base + SE_GENI_DMA_MODE_EN));
++	probe_printf(log, "SE_IRQ_EN=%#010x SE_GSI_EVENT_EN=%#010x SE_GENI_M_IRQ_EN=%#010x SE_GENI_STATUS=%#010x\n",
++		     readl(base + SE_IRQ_EN),
++		     readl(base + SE_GSI_EVENT_EN),
++		     readl(base + SE_GENI_M_IRQ_EN),
++		     status);
++
++	sheng_touch_dump_gcc_clks(log);
++	if (if_dis & FIFO_IF_DISABLE)
++		sheng_touch_dump_gpi_regs(log, bus, "");
 +}
 +
 +static int sheng_touch_run_pass(struct probe_log *log, const char *tag,
@@ -424,10 +544,15 @@ Add the diagnostic command `sheng_touch_probe` to:
 +		phys_addr_t base = dev_read_addr(bus);
 +
 +		probe_printf(log, "NT36532E chip_ver_trim read failed (err=%d)\n", ret);
-+		if (base != FDT_ADDR_T_NONE)
++		if (base != FDT_ADDR_T_NONE) {
++			u32 if_dis = readl(base + GENI_IF_DISABLE_RO);
++
 +			probe_printf(log, "post-fail SE_GENI_STATUS=%#010x SE_GENI_M_IRQ_STATUS=%#010x\n",
 +				     readl(base + SE_GENI_STATUS),
 +				     readl(base + SE_GENI_M_IRQ_STATUS));
++			if (if_dis & FIFO_IF_DISABLE)
++				sheng_touch_dump_gpi_regs(log, bus, "post-fail ");
++		}
 +		spi_release_bus(slave);
 +		return ret;
 +	}
