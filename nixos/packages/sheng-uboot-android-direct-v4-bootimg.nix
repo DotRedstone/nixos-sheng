@@ -26,7 +26,7 @@ runCommand (if bootUiPreview then "sheng-u-boot-ui-preview-boot_b.img" else "she
   # Reuse the direct-probe derivation's full .config, DTB, and string assertions.
   test -s ${directProbe}
   test -s ${firmware}/u-boot.bin
-  strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=run ${if bootUiPreview then "sheng_boot_entry" else "menucmd"}; run boot_linux; reset'
+  strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=${if bootUiPreview then "run sheng_boot_entry; run boot_linux" else "run menucmd; run boot_linux; reset"}'
   ${if bootUiPreview then ''
     strings ${firmware}/u-boot.bin | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
   '' else ""}# 沿用独立 sheng-u-boot e569053 已通过 B 槽冷启动的封装参数。

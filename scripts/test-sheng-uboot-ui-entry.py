@@ -13,7 +13,8 @@ from tempfile import TemporaryDirectory
 ENV_KEYS = (
     "preboot", "sheng_consume_next", "sheng_clear_next", "sheng_dispatch_next",
     "sheng_boot_entry", "sheng_boot_ui", "efi_handle_oneshot", "boot_linux",
-    "boot_linux_fallback", "sheng_load_legacy", "menucmd", "bootcmd", "bootmenu_1", "button_cmd_0",
+    "boot_linux_fallback", "sheng_load_legacy", "sheng_loader_quiet", "sheng_recovery_entries",
+    "menucmd", "bootcmd", "button_cmd_0",
     "sheng_stage_android_next",
 )
 UI_REQUEST = b"sheng_next=boot-ui\n"
@@ -71,9 +72,10 @@ def execute(sandbox, directory, image, second, compiled, *, charger=False, rescu
     if not real_preview:
         env["sheng_boot_ui"] = env["sheng_boot_ui"].replace("bootefi ${kernel_addr_r}", "run test_preview")
     env["boot_linux_fallback"] = env["boot_linux_fallback"].replace("bootefi ${kernel_addr_r}", "run test_legacy")
+    env["sheng_recovery_entries"] = env["sheng_recovery_entries"].replace("bootefi ${kernel_addr_r}",
+                                                                          "echo ROUTE_RECOVERY_ENTRIES")
     env["boot_linux"] = env["boot_linux"].replace("vidconsole,serial,usbacm", "serial")
     env["boot_linux"] = env["boot_linux"].replace("bootefi bootmgr", "run test_bootmgr")
-    env["bootcmd"] = env["bootcmd"].replace("; reset", "; echo ROUTE_RESET")
     env["sheng_stage_android_next"] = env["sheng_stage_android_next"].replace("reset;", "echo ROUTE_ANDROID_RESET; exit;")
     env["sheng_dispatch_next"] = env["sheng_dispatch_next"].replace("sheng_touch_probe --", "echo ROUTE_TOUCH --")
     if clear is not None:
@@ -117,7 +119,9 @@ def execute(sandbox, directory, image, second, compiled, *, charger=False, rescu
     )
     assert result.returncode == 0 and "TEST_END" in result.stdout, result.stdout
     assert "Unknown command" not in result.stdout, result.stdout
-    return re.findall(r"(?m)^ROUTE_([A-Z_]+)\b", result.stdout), result.stdout
+    # EFI 初始化会探测终端尺寸，去掉串口控制序列再读取路径标记。
+    clean = re.sub(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|[78])", "", result.stdout)
+    return re.findall(r"(?m)^ROUTE_([A-Z_]+)\b", clean), clean
 
 
 def main():
@@ -127,12 +131,16 @@ def main():
     args = parser.parse_args()
     hello = args.sandbox.parent / "lib/efi_loader/helloworld.efi"
     env = image_environment(args.image)
+    quiet_value = env["sheng_loader_quiet"].split(" =H", 1)[1]
+    assert bytes.fromhex(quiet_value).decode("utf-16-le") == "menu-disabled\0"
+    force_value = env["sheng_recovery_entries"].split(" =H", 1)[1].split(";", 1)[0]
+    assert bytes.fromhex(force_value).decode("utf-16-le") == "menu-force\0"
     with TemporaryDirectory(prefix="sheng-boot-ui-test-") as temp:
         directory = Path(temp)
         disk = directory / "boot.img"
         alternate = directory / "other.img"
         fat_image(alternate, "linux-boot", UI_REQUEST, b"preview on another disk")
-        normal = ["MENU", "BOOTMGR", "LEGACY", "RESET"]
+        normal = ["BOOTMGR", "LEGACY"]
         preview = ["PREVIEW", *normal]
 
         def case(name, request, expected, remaining=None, app=b"preview fixture", log_contains=None, **kwargs):
@@ -146,7 +154,7 @@ def main():
             print(f"PASS {name}")
 
         case("regular boot launches UI before the text menu", None, preview)
-        case("empty request still launches UI by default", b"", ["PREVIEW", "MENU", "BOOTMGR", "RESET"],
+        case("empty request still launches UI by default", b"", ["PREVIEW", "BOOTMGR"],
              bootmgr_ok=True)
         case("charger leaves request pending and ignores EFI return target", UI_REQUEST, ["LEGACY"],
              remaining=UI_REQUEST, charger=True, legacy_target="android-a")
@@ -166,13 +174,13 @@ def main():
              remaining=UI_REQUEST, clear="true")
         case("rescue key runs the legacy menu before default UI", None, ["MENU", "MENU"], rescue=True)
         case("rescue key overrides an explicit UI request", UI_REQUEST, ["MENU", "MENU"], rescue=True)
+        case("maintenance menu can open standard entries explicitly", None, ["RECOVERY_ENTRIES"],
+             commands=["run sheng_recovery_entries"])
         case("charger without a request skips default UI", None, ["LEGACY"], charger=True)
         case("LINUX goes directly to legacy EFI with no fallback recursion", UI_REQUEST,
-             ["PREVIEW", "LEGACY", "MENU", "BOOTMGR", "RESET"],
+             ["PREVIEW", "LEGACY", "BOOTMGR"],
              preview_target="linux-fallback", legacy_target="linux-fallback", bootmgr_ok=True)
-        case("MENU enters the original menu only once", UI_REQUEST, preview, preview_target="menu",
-             commands=["run bootcmd", "printenv bootmenu_1"],
-             log_contains="bootmenu_1=Boot Android A directly (experimental)=run sheng_stage_android_next; pause")
+        case("obsolete MENU request continues to quiet fallback", UI_REQUEST, preview, preview_target="menu")
         case("Android EFI return stages one reset", UI_REQUEST,
              ["PREVIEW", "ANDROID_RESET", *normal], remaining=b"sheng_next=android-a\n\0",
              preview_target="android-a")

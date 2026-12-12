@@ -295,7 +295,7 @@ else
     ! strings ${firmwareImage} | grep -Fq 'androidboot.boot_devices=soc/1d84000.ufshc'
   ''}
   ${lib.optionalString (!autoFastboot) ''
-    strings ${firmwareImage} | grep -Fq 'boot_linux=setenv sheng_oneshot_target;'
+    strings ${firmwareImage} | grep -Fq 'boot_linux=${if bootUiPreview then "run android_console_quiet; run sheng_loader_quiet;" else "setenv sheng_oneshot_target;"}'
     strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=${if bootUiPreview then "if run sheng_load_legacy; then" else "for bootdev in 0 1 2 3 4 5 6 7; do"}'
     strings ${firmwareImage} | grep -Fq 'efi_handle_oneshot=if test "''${sheng_charger_boot}" = 1; then setenv sheng_oneshot_target; exit; fi;'
     strings ${firmwareImage} | grep -Fq 'if bootefi bootmgr; then run efi_handle_oneshot;'
