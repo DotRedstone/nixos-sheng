@@ -1,6 +1,6 @@
 # ---
 # Module: Sheng Graphical Live Build
-# Description: Builds and verifies the standalone GNOME Live ext4 image on native AArch64 CI.
+# Description: Builds and verifies a Sheng GNOME Live image on native AArch64 CI.
 # Scope: CI
 # ---
 
@@ -11,6 +11,14 @@ env:
 
 on:
   workflow_dispatch:
+    inputs:
+      media:
+        description: Live image to build
+        type: choice
+        default: internal
+        options:
+          - internal
+          - usb
   pull_request:
     paths:
       - .github/workflows/sheng-graphical-live.yml
@@ -24,8 +32,11 @@ on:
       - nixos/scripts/**
       - scripts/sheng-rootfs-image.sh
       - scripts/test-sheng-rootfs-image.sh
+      - scripts/build-arm64-live-media.py
+      - scripts/test-arm64-live-media.sh
       - nixos/profiles/gnome-minimal.nix
       - nixos/profiles/sheng-live.nix
+      - nixos/profiles/sheng-usb-live.nix
   push:
     branches:
       - sheng
@@ -42,8 +53,11 @@ on:
       - nixos/scripts/**
       - scripts/sheng-rootfs-image.sh
       - scripts/test-sheng-rootfs-image.sh
+      - scripts/build-arm64-live-media.py
+      - scripts/test-arm64-live-media.sh
       - nixos/profiles/gnome-minimal.nix
       - nixos/profiles/sheng-live.nix
+      - nixos/profiles/sheng-usb-live.nix
 
 permissions:
   contents: read
@@ -52,6 +66,8 @@ jobs:
   build:
     name: Build and verify GNOME Live image
     runs-on: ubuntu-24.04-arm
+    env:
+      LIVE_MEDIA: ${{ inputs.media || 'internal' }}
 
     steps:
       - name: Checkout
@@ -70,25 +86,60 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y e2fsprogs zstd device-tree-compiler
+          if [[ "$LIVE_MEDIA" == usb ]]; then
+            sudo apt-get install -y gdisk mtools
+          fi
 
       - name: Verify Live configuration check
         run: |
           set -euo pipefail
+          check=shengLiveConfig
+          if [[ "$LIVE_MEDIA" == usb ]]; then
+            check=shengUsbLiveConfig
+          fi
           nix --extra-experimental-features "nix-command flakes" \
-            build ./nixos#checks.aarch64-linux.shengLiveConfig \
+            build "./nixos#checks.aarch64-linux.$check" \
             --no-link
 
       - name: Build GNOME Live image
+        if: env.LIVE_MEDIA == 'internal'
         run: |
           set -euo pipefail
           nix --extra-experimental-features "nix-command flakes" \
             build ./nixos#packages.aarch64-linux.shengLiveImage \
             --out-link out/sheng-live
 
+      - name: Build and verify USB disk image
+        if: env.LIVE_MEDIA == 'usb'
+        run: |
+          set -euo pipefail
+          nix build ./nixos#packages.aarch64-linux.shengUsbLiveImage --out-link out/sheng-usb-live
+          nix build ./nixos#packages.aarch64-linux.shengUsbLiveBundle --out-link out/sheng-usb-live-bundle
+          root_uuid=$(cat out/sheng-usb-live-bundle/root-partuuid.txt)
+          (
+            cd out/sheng-usb-live
+            sha256sum --check --strict sha256sums.txt
+            test "$(cat source-revision.txt)" = "$GITHUB_SHA"
+            sgdisk --verify arm64-live.img | grep -F 'No problems found.'
+            sgdisk --info=2 arm64-live.img | grep -Fix "Partition unique GUID: ${root_uuid^^}"
+            entry=$(mtype -i 'arm64-live.img@@1048576' ::/loader/entries/arm64-live.conf)
+            tr ' ' '\n' <<< "$entry" | grep -Fx "root=PARTUUID=$root_uuid"
+          )
+
       - name: Verify raw Live ext4 image and EFI payload
         run: |
           set -euo pipefail
           img="out/sheng-live/sheng-live.img"
+          label=linux-live
+          fs_uuid=8fe20c31-5c24-4cef-a8eb-fbdcd6c98ffa
+          root_arg=root=PARTLABEL=linux-live
+          if [[ "$LIVE_MEDIA" == usb ]]; then
+            # 打包器已校验整盘镜像的根分区与 bundle 中的 ext4 逐字节一致。
+            img=$(realpath out/sheng-usb-live-bundle/rootfs.img)
+            label=linux-live-usb
+            fs_uuid=$(nix eval --raw ./nixos#nixosConfigurations.sheng-live-usb.config.mobile.generatedFilesystems.rootfs.ext4.partitionID)
+            root_arg="root=PARTUUID=$(cat out/sheng-usb-live-bundle/root-partuuid.txt)"
+          fi
           test -s "$img"
 
           size="$(stat -Lc '%s' "$img")"
@@ -97,14 +148,19 @@ jobs:
 
           sudo e2fsck -fn "$img"
           info="$(sudo dumpe2fs -h "$img")"
-          printf '%s\n' "$info" | grep -Eq '^Filesystem volume name:[[:space:]]+linux-live$'
-          printf '%s\n' "$info" | grep -Eq '^Filesystem UUID:[[:space:]]+8fe20c31-5c24-4cef-a8eb-fbdcd6c98ffa$'
+          printf '%s\n' "$info" | grep -Eq "^Filesystem volume name:[[:space:]]+$label$"
+          printf '%s\n' "$info" | grep -Eq "^Filesystem UUID:[[:space:]]+$fs_uuid$"
           printf '%s\n' "$info" | grep -Eq '^Filesystem features:.*metadata_csum'
 
           sudo mkdir -p /mnt/sheng-live
           trap 'sudo umount /mnt/sheng-live 2>/dev/null || true' EXIT
           sudo mount -o loop,ro,noload "$img" /mnt/sheng-live
           sudo bash scripts/sheng-rootfs-image.sh ownership /mnt/sheng-live
+
+          preview=$(nix eval --raw ./nixos#packages.aarch64-linux.shengInstallPreview.outPath)
+          test -x "/mnt/sheng-live$preview/bin/sheng-install-preview"
+          test -x "/mnt/sheng-live$preview/bin/sheng-storage-snapshot"
+          test -s "/mnt/sheng-live$preview/share/applications/io.github.DotRedstone.ShengInstallPreview.desktop"
 
           test -s /mnt/sheng-live/boot/sheng-live/linux.efi
           test -s /mnt/sheng-live/boot/sheng-live/initrd
@@ -122,7 +178,7 @@ jobs:
           PY
 
           fdtget /mnt/sheng-live/boot/sheng-live/sheng.dtb /chosen bootargs \
-            | grep -Fq 'root=PARTLABEL=linux-live'
+            | tr ' ' '\n' | grep -Fx "$root_arg"
 
           test -s /mnt/sheng-live/nix-path-registration
           test -L /mnt/sheng-live/nix/var/nix/profiles/system
@@ -147,6 +203,7 @@ jobs:
           trap - EXIT
 
       - name: Compress Live image and generate checksum
+        if: env.LIVE_MEDIA == 'internal'
         run: |
           set -euo pipefail
           zstd -T0 -6 -o out/sheng-live.img.zst out/sheng-live/sheng-live.img
@@ -157,6 +214,7 @@ jobs:
           )
 
       - name: Upload GNOME Live artifact
+        if: env.LIVE_MEDIA == 'internal'
         uses: actions/upload-artifact@v7
         with:
           name: sheng-graphical-live
@@ -164,4 +222,16 @@ jobs:
             out/sheng-live.img.zst
             out/sheng-live.img.zst.sha256
             out/sheng-live.source-revision
+          retention-days: 14
+
+      - name: Upload USB Live artifact
+        if: env.LIVE_MEDIA == 'usb'
+        uses: actions/upload-artifact@v7
+        with:
+          name: sheng-usb-live
+          path: |
+            out/sheng-usb-live/arm64-live.img
+            out/sheng-usb-live/sha256sums.txt
+            out/sheng-usb-live/source-revision.txt
+          if-no-files-found: error
           retention-days: 14
