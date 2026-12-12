@@ -149,6 +149,31 @@
         inherit system;
         overlays = [ shengOverlay ];
       };
+      arm64LiveMediaFor = buildSystem:
+        let buildPkgs = import nixpkgs { system = buildSystem; };
+        in buildPkgs.callPackage ./packages/arm64-live-media.nix { };
+      arm64LiveMediaCheckFor = buildSystem:
+        let buildPkgs = import nixpkgs { system = buildSystem; };
+        in buildPkgs.runCommand "arm64-live-media-check" {
+          nativeBuildInputs = [ (arm64LiveMediaFor buildSystem) ] ++ (with buildPkgs; [
+            cpio dtc e2fsprogs gptfdisk gzip mtools python3 util-linux
+          ]);
+        } ''
+          bash ${../scripts/test-arm64-live-media.sh}
+          touch "$out"
+        '';
+      # Keep images built from different source trees distinct. The namespace
+      # also separates the GPT identity from the filesystem UUID.
+      sourceId = builtins.unsafeDiscardStringContext self.outPath;
+      sourceRevision = self.rev or (self.dirtyRev or ("source-" + builtins.hashString "sha256" sourceId));
+      usbLiveUuid = purpose:
+        let hex = builtins.hashString "sha256" "sheng-usb-live-v1:${purpose}:${sourceId}";
+            part = offset: length: builtins.substring offset length hex;
+        in "${part 0 8}-${part 8 4}-8${part 13 3}-8${part 17 3}-${part 20 12}";
+      usbLiveIdentity = {
+        partition = usbLiveUuid "gpt-root";
+        filesystem = usbLiveUuid "ext4";
+      };
       rootfsImagePackagingCheckFor = buildSystem:
         let buildPkgs = import nixpkgs { system = buildSystem; };
         in buildPkgs.runCommand "sheng-rootfs-image-packaging-check" {
@@ -229,16 +254,24 @@
         includeHomeManager ? false,
         stage2Only ? false,
         liveImage ? false,
+        usbLive ? false,
       }:
-        let vars = import ./vars.nix; in
+        let
+          vars = import ./vars.nix;
+          rootPartition = if usbLive then "linux-live-usb" else if liveImage then "linux-live" else "linux";
+          rootSpecifier = if usbLive then "PARTUUID=${usbLiveIdentity.partition}" else "PARTLABEL=${rootPartition}";
+          rootDevice =
+            if usbLive then "/dev/disk/by-partuuid/${usbLiveIdentity.partition}"
+            else "/dev/disk/by-partlabel/${rootPartition}";
+        in
         import "${mobile-nixos}/lib/eval-with-configuration.nix" {
         inherit pkgs;
         device = ./hardware/xiaomi-sheng;
         configuration = [
           {
             _module.args = {
-              inherit vars stage2Only liveImage;
-              rootPartition = if liveImage then "linux-live" else "linux";
+              inherit vars stage2Only liveImage rootPartition rootSpecifier rootDevice;
+              usbLiveIdentity = if usbLive then usbLiveIdentity else null;
               mobileNixosSource = mobile-nixos;
             };
           }
@@ -287,6 +320,35 @@
         liveImage = true;
         extraModules = [ ./profiles/sheng-live.nix ];
       };
+      mobileUsbLiveEval = mobileEvalFor {
+        desktop = "gnome";
+        liveImage = true;
+        usbLive = true;
+        extraModules = [ ./profiles/sheng-live.nix ./profiles/sheng-usb-live.nix ];
+      };
+      usbLiveConfigMatches = let
+        cfg = mobileUsbLiveEval.config;
+        device = "/dev/disk/by-partuuid/${usbLiveIdentity.partition}";
+      in
+        builtins.filter (param: pkgs.lib.hasPrefix "root=" param) cfg.boot.kernelParams ==
+          [ "root=PARTUUID=${usbLiveIdentity.partition}" ]
+        && cfg.fileSystems."/".device == device
+        && cfg.mobile.boot.stage-1.bootConfig.bootFileSystems."/".device == device
+        && cfg.mobile.generatedFilesystems.rootfs.label == "linux-live-usb"
+        && cfg.mobile.generatedFilesystems.rootfs.ext4.partitionID == usbLiveIdentity.filesystem
+        && !cfg.mobile.boot.stage-1.usb.enable;
+      shengUsbLive = assert usbLiveConfigMatches; pkgs.callPackage ./packages/sheng-usb-live.nix {
+        inherit sourceRevision;
+        packer = arm64LiveMediaFor system;
+        rootPartUUID = usbLiveIdentity.partition;
+        rootfs = mobileUsbLiveEval.outputs.generatedFilesystems.rootfs;
+        inherit (mobileUsbLiveEval.config.system.build) shengLiveEfi;
+      };
+      usbLiveConfigCheckFor = buildSystem:
+        let buildPkgs = import nixpkgs { system = buildSystem; };
+        in assert usbLiveConfigMatches; buildPkgs.runCommand "sheng-usb-live-config-check" { } ''
+          touch "$out"
+        '';
     in
     {
       # Reuse the exact Mobile NixOS evaluations used by the flashable images.
@@ -313,6 +375,7 @@
         sheng-stage2 = mobileStage2Eval;
         sheng-minimal = mobileEval;
         sheng-live = mobileLiveEval;
+        sheng-live-usb = mobileUsbLiveEval;
       };
 
       homeConfigurations = let vars = import ./vars.nix; in {
@@ -361,6 +424,9 @@
         mobileRootfsImage = mobileEval.outputs.generatedFilesystems.rootfs;
         mobileRootfsImageGnome = mobileGnomeEval.outputs.generatedFilesystems.rootfs;
         shengLiveImage = mobileLiveEval.outputs.generatedFilesystems.rootfs;
+        arm64LiveMedia = arm64LiveMediaFor system;
+        shengUsbLiveBundle = shengUsbLive.bundle;
+        shengUsbLiveImage = shengUsbLive.image;
         # RAM-only storage recovery. It is an Android boot image for boot_b
         # testing, not a rootfs or a release artifact.
         shengUbootStorageRecoveryBootimg =
@@ -375,6 +441,7 @@
       };
 
       packages.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
+      packages.x86_64-linux.arm64LiveMedia = arm64LiveMediaFor "x86_64-linux";
       packages.x86_64-linux.shengUbootEfiShengDtsPreflight = ubootShengDtsPreflightFor "x86_64-linux";
       packages.x86_64-linux.shengUbootAndroidBootimg = ubootAndroidBootimgFor "x86_64-linux";
       packages.x86_64-linux.shengUbootAndroidDirectProbeBootimg = ubootAndroidDirectProbeFor "x86_64-linux";
@@ -384,6 +451,8 @@
       packages.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
 
       checks.x86_64-linux.rootfsImagePackaging = rootfsImagePackagingCheckFor "x86_64-linux";
+      checks.x86_64-linux.arm64LiveMedia = arm64LiveMediaCheckFor "x86_64-linux";
+      checks.x86_64-linux.shengUsbLiveConfig = usbLiveConfigCheckFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiShengDtsPreflight = ubootShengDtsPreflightFor "x86_64-linux";
       checks.x86_64-linux.shengUbootAndroidBootimg = ubootAndroidBootimgFor "x86_64-linux";
@@ -393,6 +462,8 @@
 
       checks.${system} = {
         rootfsImagePackaging = rootfsImagePackagingCheckFor system;
+        arm64LiveMedia = arm64LiveMediaCheckFor system;
+        shengUsbLiveConfig = usbLiveConfigCheckFor system;
         shengLiveConfig = let
           rootMatches = evaluation: partition:
             let cfg = evaluation.config; in

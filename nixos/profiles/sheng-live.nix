@@ -1,10 +1,10 @@
 # ---
 # Module: Sheng Graphical Live Profile
-# Description: Provides a local desktop and Nix tools for booting from linux-live
+# Description: Provides a local desktop and Nix tools for Sheng Live
 # Scope: System
 # ---
 
-{ config, lib, pkgs, ... }:
+{ config, lib, pkgs, rootSpecifier, ... }:
 
 {
   networking.hostName = "sheng-live";
@@ -36,6 +36,7 @@
   mobile.boot.stage-1.bootConfig.sheng_generation_menu.enable = lib.mkForce false;
 
   system.build.shengLiveEfi = pkgs.callPackage ../packages/sheng-live-efi.nix {
+    inherit rootSpecifier;
     inherit (config.boot) kernelParams;
     kernel = config.system.build.kernel;
     initrd = config.mobile.outputs.initrd;

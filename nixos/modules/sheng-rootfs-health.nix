@@ -4,11 +4,9 @@
 # Scope: System
 # ---
 
-{ pkgs, rootPartition ? "linux", ... }:
+{ pkgs, rootDevice ? "/dev/disk/by-partlabel/linux", ... }:
 
 let
-  rootDevice = "/dev/disk/by-partlabel/${rootPartition}";
-
   tuneRootfs = pkgs.writeShellScript "sheng-tune-rootfs" ''
     set -eu
 

@@ -4,11 +4,12 @@
 # Scope: System
 # ---
 
-{ config, lib, pkgs, liveImage, rootPartition, stage2Only ? false, ... }:
+{ config, lib, pkgs, liveImage, rootDevice, rootPartition, usbLiveIdentity, stage2Only ? false, ... }:
 
 let
   rootFilesystemUUID =
-    if liveImage then "8fe20c31-5c24-4cef-a8eb-fbdcd6c98ffa"
+    if usbLiveIdentity != null then usbLiveIdentity.filesystem
+    else if liveImage then "8fe20c31-5c24-4cef-a8eb-fbdcd6c98ffa"
     else "ee8d3593-59b1-480e-a3b6-4fefb17ee7d8";
   headlessStage1Source = pkgs.writeText "sheng-headless-stage1.rb" (
     (builtins.readFile ../patches/stage-1-headless-no-gui.rb)
@@ -160,7 +161,7 @@ in
   };
 
   fileSystems."/" = lib.mkForce {
-    device = "/dev/disk/by-partlabel/${rootPartition}";
+    device = rootDevice;
     fsType = "ext4";
     neededForBoot = true;
     autoResize = true;

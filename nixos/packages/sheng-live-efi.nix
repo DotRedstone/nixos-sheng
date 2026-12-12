@@ -4,7 +4,7 @@
 # Scope: System
 # ---
 
-{ buildPackages, initrd, kernel, kernelParams, lib, runCommand }:
+{ buildPackages, initrd, kernel, kernelParams, lib, rootSpecifier, runCommand }:
 
 runCommand "sheng-live-efi" {
   nativeBuildInputs = with buildPackages; [ dtc gzip python3 ];
@@ -24,7 +24,8 @@ runCommand "sheng-live-efi" {
   offset = struct.unpack_from("<I", data, 0x3C)[0]
   assert data[offset:offset + 6] == b"PE\x00\x00\x64\xaa", "linux.efi is not an AArch64 PE/COFF image"
   PY
-  fdtget "$out/sheng.dtb" /chosen bootargs | grep -Fq 'root=PARTLABEL=linux-live'
+  test "$(fdtget "$out/sheng.dtb" /chosen bootargs | tr ' ' '\n' | grep '^root=')" = \
+    ${lib.escapeShellArg "root=${rootSpecifier}"}
   test "$(stat -c %s "$out/linux.efi")" -le $((128 * 1024 * 1024))
   test "$(stat -c %s "$out/initrd")" -le $((128 * 1024 * 1024))
   test "$(stat -c %s "$out/sheng.dtb")" -le $((2 * 1024 * 1024))

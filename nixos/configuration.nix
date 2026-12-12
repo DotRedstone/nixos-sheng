@@ -4,7 +4,7 @@
 # Scope: System
 # ---
 
-{ config, pkgs, lib, rootPartition, ... }:
+{ config, pkgs, lib, rootSpecifier, ... }:
 
 {
   imports = [
@@ -380,7 +380,7 @@
 
   boot.kernelParams = [
     "console=ttyMSM0,115200n8"
-    "root=PARTLABEL=${rootPartition}"
+    "root=${rootSpecifier}"
     "rootwait"
     "logo.nologo"
     "loglevel=4"
