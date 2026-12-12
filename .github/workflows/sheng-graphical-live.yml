@@ -41,6 +41,7 @@ on:
     branches:
       - sheng
       - feat/sheng-graphical-live-clean
+      - ci/sheng-live-candidate
     paths:
       - .github/workflows/sheng-graphical-live.yml
       - nixos/flake.nix
@@ -64,10 +65,14 @@ permissions:
 
 jobs:
   build:
-    name: Build and verify GNOME Live image
+    name: Build and verify GNOME Live image (${{ matrix.media }})
     runs-on: ubuntu-24.04-arm
+    strategy:
+      fail-fast: false
+      matrix:
+        media: ${{ fromJSON(github.event_name == 'push' && github.ref == 'refs/heads/ci/sheng-live-candidate' && '["internal","usb"]' || inputs.media == 'usb' && '["usb"]' || '["internal"]') }}
     env:
-      LIVE_MEDIA: ${{ inputs.media || 'internal' }}
+      LIVE_MEDIA: ${{ matrix.media }}
 
     steps:
       - name: Checkout
