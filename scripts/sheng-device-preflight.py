@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import secrets
 import shlex
 import subprocess
 import sys
@@ -26,12 +27,13 @@ class ProbeError(Exception):
     pass
 
 
-def run(argv, label, *, stdin=None, timeout=15):
+def run(argv, label, *, timeout=15, binary=False):
     env = {**os.environ, "LC_ALL": "C"}
     env.pop("ANDROID_SERIAL", None)
     try:
-        return subprocess.run(argv, input=stdin, capture_output=True, text=True,
-                              encoding="utf-8", errors="replace", timeout=timeout, env=env)
+        return subprocess.run(argv, stdin=subprocess.DEVNULL, capture_output=True, text=not binary,
+                              encoding=None if binary else "utf-8", errors=None if binary else "replace",
+                              timeout=timeout, env=env)
     except FileNotFoundError:
         raise ProbeError(f"{label}: tool unavailable") from None
     except subprocess.TimeoutExpired:
@@ -153,11 +155,47 @@ def adb_ready(selector):
     return target
 
 
+def adb_exec_out(target, argv, label, timeout):
+    # 旧版 adbd 不传回远端退出码。逐次标记首尾，远端子 shell 的
+    # 退出码在外层收尾，即使命令失败或主动退出也可区分于传输中断。
+    marker = f"SHENG_PREFLIGHT_{secrets.token_hex(16)}"
+    start = f"{marker}_BEGIN"
+    end = f"{marker}_END"
+    command = (f"printf '%s\\n' {start}; ( {shlex.join(argv)} ); rc=$?; "
+               f"printf '\\n%s=%s\\n' {end} \"$rc\"")
+    result = run([*target, "exec-out", command], f"{label} via ADB exec-out", timeout=timeout, binary=True)
+    if result.returncode or result.stderr:
+        raise ProbeError(f"{label}: ADB exec-out transport failed")
+    prefix = f"{start}\n".encode()
+    body, separator, status = result.stdout.removeprefix(prefix).partition(f"\n{end}=".encode())
+    match = re.fullmatch(rb"(0|[1-9][0-9]{0,2})\n", status)
+    if (not result.stdout.startswith(prefix) or not separator or marker.encode() in body
+            or not match or int(match[1]) > 255):
+        raise ProbeError(f"{label}: ADB exec-out response incomplete or malformed")
+    try:
+        output = body.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ProbeError(f"{label}: ADB exec-out output is not UTF-8") from None
+    return subprocess.CompletedProcess(argv, int(match[1]), output, "")
+
+
 def shell_reader(target):
-    def shell(*argv, label, stdin=None, timeout=15):
-        if target:
-            argv = [*target, "shell", "-T", shlex.join(argv)]
-        return run(argv, label, stdin=stdin, timeout=timeout)
+    if not target:
+        def local(*argv, label, timeout=15):
+            return run(argv, label, timeout=timeout)
+        return local
+
+    probe = run([*target, "shell", "-T", "printf %s SHENG_SHELL_OK"], "ADB shell capability")
+    diagnostics = (probe.stderr + "\n" + probe.stdout).lower().splitlines()
+    if probe.returncode and "error: device only supports allocating a pty" in diagnostics:
+        def legacy(*argv, label, timeout=15):
+            return adb_exec_out(target, argv, label, timeout)
+        return legacy
+    if probe.returncode or probe.stderr or probe.stdout != "SHENG_SHELL_OK":
+        raise ProbeError("ADB: could not verify shell -T transport")
+
+    def shell(*argv, label, timeout=15):
+        return run([*target, "shell", "-T", shlex.join(argv)], label, timeout=timeout)
     return shell
 
 
@@ -343,20 +381,32 @@ def esp_status(shell, evidence):
 
 
 def collect_linux(args, evidence):
+    try:
+        identity_probe = (SCRIPTS / "sheng-boot-identity.sh").read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        raise ProbeError("Linux boot identity: cannot read the local helper script") from None
+    if not identity_probe.strip():
+        raise ProbeError("Linux boot identity: local helper script is empty")
     shell = shell_reader(adb_ready(args.adb_serial) if args.adb_serial else None)
-    result = shell("sh", "-s", "--", "--boot-identity", label="Linux hardware baseline",
-                   stdin=(SCRIPTS / "collect-hardware-baseline.sh").read_text())
-    lines = result.stdout.splitlines()
-    if result.returncode or "device=sheng" not in lines:
+    result = shell("sh", "-c", identity_probe, label="Linux boot identity")
+    if result.returncode == 3:
         raise ProbeError("Linux: Sheng device tree identity unavailable")
-    evidence["device"] = "sheng"
-    for key, pattern in (("kernel_release", r"[0-9][A-Za-z0-9.+_-]{0,63}"),
-                         ("slot", r"[ab]"), ("efi_runtime", r"yes|no"),
-                         ("requested_generation", r"[0-9]+")):
-        values = {match[1] for line in lines if (match := re.fullmatch(rf"{key}=({pattern})", line))}
-        evidence[key] = values.pop() if len(values) == 1 else None
-    if not evidence["kernel_release"] or not evidence["efi_runtime"]:
-        evidence["issues"].append("Linux: kernel release or EFI runtime unavailable")
+    if result.returncode:
+        raise ProbeError(f"Linux boot identity: helper failed (status {result.returncode})")
+    if result.stderr or (result.stdout and not result.stdout.endswith("\n")):
+        raise ProbeError("Linux boot identity: unexpected helper output")
+    fields = {"device": "sheng", "kernel_release": r"[0-9][A-Za-z0-9.+_-]{0,63}",
+              "slot": r"[ab]", "efi_runtime": r"yes|no", "requested_generation": r"[0-9]+"}
+    values = {key: [] for key in fields}
+    for line in result.stdout.splitlines():
+        key, separator, value = line.partition("=")
+        if not separator or key not in fields or not re.fullmatch(fields[key], value):
+            raise ProbeError("Linux boot identity: unexpected helper output")
+        values[key].append(value)
+    if any(len(values[key]) != 1 for key in ("device", "kernel_release", "efi_runtime")):
+        raise ProbeError("Linux boot identity: missing or repeated required fields")
+    for key, entries in values.items():
+        evidence[key] = entries[0] if len(set(entries)) == 1 else None
     steps = [(linux_root, (shell, args.expected_usb_partuuid, evidence))]
     if args.boot_b is not None:
         steps.append((boot_b_readback, (shell, args.boot_b, evidence)))

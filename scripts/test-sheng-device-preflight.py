@@ -5,6 +5,7 @@
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,7 +30,7 @@ def sha(data):
 
 
 FAKE = '''
-import json, os, shlex, sys
+import json, os, shlex, subprocess, sys
 
 name = os.path.basename(sys.argv[0])
 args = sys.argv[1:]
@@ -37,9 +38,24 @@ assert args[:2] == ["-s", "FAKE_PRIVATE_SERIAL"]
 assert "ANDROID_SERIAL" not in os.environ
 with open(os.environ["FAKE_CALLS"], "a") as log:
     print(json.dumps([name, *args[2:]]), file=log)
-if name == "adb" and args[2:4] == ["shell", "-T"]:
+if args[2:4] == ["shell", "-T"] and os.getenv("FAKE_LEGACY"):
+    print("error: device only supports allocating a pty", file=sys.stderr)
+    sys.exit(1)
+legacy = args[2] == "exec-out"
+if legacy:
+    assert len(args) == 4
+    prefix, opening, rest = args[3].partition("; ( ")
+    payload, closing, footer = rest.rpartition(" ); rc=$?; ")
+    assert opening and closing
+    command = shlex.split(payload)
+elif args[2:4] == ["shell", "-T"]:
     command = shlex.split(args[4])
     assert len(args) == 5
+else:
+    command = args[2:]
+source = ""
+if legacy or args[2:4] == ["shell", "-T"]:
+    assert sys.stdin.read() == ""
     if command[:2] == ["bash", "-c"]:
         assert command[3:] == ["boot-b-prefix", "21"]
         source = command[2]
@@ -48,18 +64,44 @@ if name == "adb" and args[2:4] == ["shell", "-T"]:
         assert 'blockdev --getsize64 "$dev"' in source
         assert 'head -c "$1" -- "$dev" | sha256sum' in source
         command = ["boot-b-prefix"]
-    elif command == ["sh", "-s", "--", "--boot-identity"]:
-        source = sys.stdin.read()
-        assert source.index("--boot-identity") < source.index("mktemp")
+    elif command[:2] == ["sh", "-c"]:
+        assert len(command) == 3 and "xiaomi,sheng" in command[2]
+        assert "mktemp" not in command[2] and "collect_cpuidle" not in command[2]
+        command = ["boot-identity"]
     elif command[0] == "awk":
         assert command[-1].startswith("/boot/loader/entries/nixos-sheng-")
         command = ["generation-option" if "mobile-nixos" in command[1] else "entry-fields"]
-else:
-    command = args[2:]
 with open(os.environ["FAKE_RESPONSES"]) as source:
     responses = json.load(source)
 key = " ".join([name, *command])
 stdout, stderr, status = responses[key]
+if legacy:
+    pipe_failure = os.getenv("FAKE_PIPE_FAILURE") and command == ["boot-b-prefix"]
+    if pipe_failure:
+        source = shlex.split(payload)[2]
+        source = source.replace('test -b "$dev"', 'true')
+        source = source.replace('blockdev --getsize64 "$dev"', 'printf %s 21')
+        source = source.replace('head -c "$1" -- "$dev"', "(printf 'synthetic boot image\\\\n'; exit 7)")
+        operation = shlex.join(["bash", "-c", source, "boot-b-prefix", "21"])
+    else:
+        operation = "printf %s " + shlex.quote(stdout + stderr) + "; exit " + str(status)
+    wrapped = f"{prefix}; ( {operation} ); rc=$?; {footer}"
+    output = subprocess.check_output(["sh", "-c", wrapped])
+    if pipe_failure:
+        assert stdout.encode() in output and output.endswith(b"=7\\n")
+    # exec-out 客户端本身成功，模拟丢字节或混入额外数据。
+    if command == ["boot-identity"]:
+        fault = os.getenv("FAKE_FRAME_FAULT")
+        if fault == "truncated":
+            output = output[:-1]
+        elif fault == "extra-output":
+            output += b"unexpected\\n"
+        elif fault == "duplicate-frame":
+            output += output
+        elif fault == "invalid-status":
+            output = output[:-2] + b"256\\n"
+    sys.stdout.buffer.write(output)
+    sys.exit(0)
 sys.stdout.write(stdout)
 sys.stderr.write(stderr)
 sys.exit(status)
@@ -82,13 +124,14 @@ class PreflightTests(unittest.TestCase):
         self.env = {**os.environ, "PATH": str(self.directory) + os.pathsep + os.environ["PATH"],
                     "ANDROID_SERIAL": "another-device", "FAKE_CALLS": str(self.calls),
                     "FAKE_RESPONSES": str(self.response_file)}
+        self.response("adb printf %s SHENG_SHELL_OK", "SHENG_SHELL_OK")
 
     def response(self, command, stdout="", stderr="", status=0):
         self.responses[command] = (stdout, stderr, status)
 
-    def sample(self, *args, status=0):
+    def sample(self, *args, status=0, script=SCRIPT):
         self.response_file.write_text(json.dumps(self.responses))
-        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *map(str, args)],
+        result = subprocess.run([sys.executable, "-B", str(script), *map(str, args)],
                                 text=True, capture_output=True, env=self.env)
         self.assertEqual(result.returncode, status, (result.stdout, result.stderr))
         for value in (SECRET, "FAKE_PRIVATE_ACCOUNT", "private-cmdline", PARTUUID):
@@ -104,9 +147,8 @@ class PreflightTests(unittest.TestCase):
     def linux_fixture(self):
         entry = "nixos-sheng-generation-42.conf"
         self.response("adb get-state", "device\n")
-        self.response("adb sh -s -- --boot-identity", "device=sheng\nefi_runtime=yes\n"
-                      "kernel_release=7.3.0\nslot=b\nrequested_generation=42\n"
-                      "cmdline=private-cmdline FAKE_PRIVATE_ACCOUNT\n")
+        self.response("adb boot-identity", "device=sheng\nefi_runtime=yes\n"
+                      "kernel_release=7.3.0\nslot=b\nrequested_generation=42\n")
         self.response("adb findmnt -knro MAJ:MIN,FSTYPE --mountpoint /", "8:1 ext4\n")
         self.response("adb lsblk -dnro PARTUUID /dev/block/8:1", PARTUUID + "\n")
         self.response("adb lsblk -snro TRAN /dev/block/8:1", "\nusb\n")
@@ -248,14 +290,18 @@ class PreflightTests(unittest.TestCase):
                     "/proc/cmdline": b"serialno=FAKE_PRIVATE_SERIAL androidboot.slot_suffix=_b "
                     b"mobile-nixos.generation=/nix/var/nix/profiles/system-17-link\n",
                     "/proc/bootconfig": b'androidboot.slot_suffix = "_a"\n'}
-        script = SCRIPT.with_name("collect-hardware-baseline.sh").read_text()
+        script = SCRIPT.with_name("sheng-boot-identity.sh").read_text()
         for index, (path, contents) in enumerate(fixtures.items()):
             fixture = self.directory / f"proc-{index}"
             fixture.write_bytes(contents)
             script = script.replace(path, quote(str(fixture)))
         script = script.replace("/sys/firmware/efi", quote(str(self.directory)))
-        result = subprocess.run(["sh", "-s", "--", "--boot-identity"], input=script,
-                                text=True, capture_output=True, env=self.env)
+        helper = self.directory / "sheng-boot-identity.sh"
+        helper.write_text(script)
+        baseline = self.directory / "collect-hardware-baseline.sh"
+        shutil.copyfile(SCRIPT.with_name(baseline.name), baseline)
+        result = subprocess.run(["sh", str(baseline), "--boot-identity"], text=True,
+                                capture_output=True, env=self.env)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("device=sheng\n", result.stdout)
         self.assertIn("efi_runtime=yes\n", result.stdout)
@@ -263,6 +309,84 @@ class PreflightTests(unittest.TestCase):
         self.assertIn("slot=b\n", result.stdout)
         self.assertIn("slot=a\n", result.stdout)
         self.assertNotIn(SECRET, result.stdout)
+
+    def test_legacy_adb_uses_framed_exec_out_for_linux_and_android(self):
+        self.env["FAKE_LEGACY"] = "1"
+        image = self.linux_fixture()
+        linux = self.sample("linux", "--adb-serial", SECRET, "--boot-b", image, "--esp")
+        self.assertEqual(linux["boot_b_prefix"]["readback_sha256"], sha(IMAGE))
+        self.assertFalse(linux["root"]["matches_linux_partlabel"])
+        self.assertTrue(linux["esp"]["kernel_matches"]["booted"])
+        self.android_fixture()
+        android = self.sample("android", "--adb-serial", SECRET, "--path", "native-a")
+        self.assertEqual(android["boot_completed"], "1")
+        calls = [json.loads(line) for line in self.calls.read_text().splitlines()]
+        self.assertEqual([call for call in calls if call[1] == "shell"],
+                         [["adb", "shell", "-T", "printf %s SHENG_SHELL_OK"]] * 2)
+        self.assertEqual(sum(call[1] == "exec-out" for call in calls), len(calls) - 4)
+
+    def test_legacy_readback_checks_pipe_failure_with_matching_digest(self):
+        self.env.update(FAKE_LEGACY="1", FAKE_PIPE_FAILURE="1")
+        image = self.linux_fixture()
+        evidence = self.sample("linux", "--adb-serial", SECRET, "--boot-b", image, status=1)
+        self.assertIn("boot_b prefix: read failed", evidence["issues"][0])
+        self.assertNotIn("boot_b_prefix", evidence)
+
+    def test_legacy_rejects_truncated_or_malformed_frame(self):
+        self.env["FAKE_LEGACY"] = "1"
+        self.linux_fixture()
+        for fault in ("truncated", "extra-output", "duplicate-frame", "invalid-status"):
+            with self.subTest(fault=fault):
+                self.env["FAKE_FRAME_FAULT"] = fault
+                evidence = self.sample("linux", "--adb-serial", SECRET, status=1)
+                self.assertIn("exec-out response incomplete or malformed", evidence["issues"][0])
+                self.assertNotIn("device", evidence)
+
+    def test_transport_error_is_not_reported_as_missing_device_tree(self):
+        self.linux_fixture()
+        self.response("adb printf %s SHENG_SHELL_OK", stderr=f"error: {SECRET} closed", status=1)
+        evidence = self.sample("linux", "--adb-serial", SECRET, status=1)
+        self.assertEqual(evidence["issues"], ["ADB: could not verify shell -T transport"])
+        self.assertNotIn("exec-out", self.calls.read_text())
+
+    def test_identity_missing_helper_and_failed_or_invalid_output(self):
+        standalone = self.directory / SCRIPT.name
+        shutil.copyfile(SCRIPT, standalone)
+        evidence = self.sample("linux", "--adb-serial", SECRET, status=1, script=standalone)
+        self.assertIn("cannot read the local helper", evidence["issues"][0])
+        self.assertFalse(self.calls.exists())
+        self.linux_fixture()
+        for transport in ("modern", "legacy"):
+            if transport == "legacy":
+                self.env["FAKE_LEGACY"] = "1"
+            for stdout, stderr, status, message in (
+                ("", "", 3, "Sheng device tree identity unavailable"),
+                ("device=sheng\n", "", 127, "helper failed (status 127)"),
+                ("device=sheng\n", "", 0, "missing or repeated required fields"),
+                ("device=sheng\nefi_runtime=no\nkernel_release=7.3.0", "", 0,
+                 "unexpected helper output"),
+                ("device=sheng\nefi_runtime=no\nkernel_release=7.3.0\n", "private-cmdline", 0,
+                 "unexpected helper output"),
+            ):
+                with self.subTest(transport=transport, status=status, message=message):
+                    self.response("adb boot-identity", stdout, stderr, status)
+                    result = self.sample("linux", "--adb-serial", SECRET, status=1)
+                    self.assertIn(message, result["issues"][0])
+
+    def test_non_adb_linux_uses_shared_helper_locally(self):
+        standalone = self.directory / SCRIPT.name
+        shutil.copyfile(SCRIPT, standalone)
+        (self.directory / "sheng-boot-identity.sh").write_text(
+            "printf '%s\\n' device=sheng efi_runtime=no kernel_release=7.3.0\n")
+        commands = {"findmnt": "printf '%s\\n' '0:1 tmpfs'", "lsblk": "exit 1", "test": "exit 1"}
+        for name, command in commands.items():
+            executable = self.directory / name
+            executable.write_text(f"#!/bin/sh\n{command}\n")
+            executable.chmod(0o755)
+        evidence = self.sample("linux", "--local", script=standalone)
+        self.assertEqual(evidence["device"], "sheng")
+        self.assertEqual(evidence["root"]["filesystem"], "tmpfs")
+        self.assertFalse(self.calls.exists())
 
 
 if __name__ == "__main__":
