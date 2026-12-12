@@ -631,6 +631,9 @@ _Static_assert(sizeof(EFI_SYSTEM_TABLE) == 120, "EFI_SYSTEM_TABLE must be 120 by
 _Static_assert(sizeof(EFI_LOADED_IMAGE_PROTOCOL) == 96, "EFI_LOADED_IMAGE_PROTOCOL must be 96 bytes");
 _Static_assert(sizeof(EFI_GRAPHICS_OUTPUT_MODE_INFORMATION) == 36, "GOP mode info must be 36 bytes");
 _Static_assert(sizeof(EFI_GRAPHICS_OUTPUT_PROTOCOL_MODE) == 40, "GOP mode must be 40 bytes");
+_Static_assert(sizeof(EFI_ABSOLUTE_POINTER_MODE) == 56, "EFI_ABSOLUTE_POINTER_MODE must be 56 bytes");
+_Static_assert(sizeof(EFI_ABSOLUTE_POINTER_STATE) == 32, "EFI_ABSOLUTE_POINTER_STATE must be 32 bytes");
+_Static_assert(__builtin_offsetof(EFI_ABSOLUTE_POINTER_STATE, ActiveButtons) == 24, "ActiveButtons offset must be 24");
 _Static_assert(__builtin_offsetof(EFI_BOOT_SERVICES, SetWatchdogTimer) == 256, "SetWatchdogTimer offset mismatch");
 _Static_assert(__builtin_offsetof(EFI_BOOT_SERVICES, LocateHandleBuffer) == 312, "LocateHandleBuffer offset mismatch");
 _Static_assert(__builtin_offsetof(EFI_BOOT_SERVICES, LocateProtocol) == 320, "LocateProtocol offset mismatch");

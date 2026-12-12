@@ -835,21 +835,19 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
             continue;
         }
 
-        /* Any key or touch immediately pauses the auto-boot countdown. */
-        if (ui.countdown_active) {
-            ui.countdown_active = FALSE;
-            if (ui.view == SHENG_VIEW_MAIN) {
-                sheng_ui_draw_pill(&gfx, &ui);
-            }
-        }
-
-        /* Clear previous error/status banner on next user interaction. */
-        if (ui.status_msg[0] != '\0') {
-            set_status_msg(&ui, "", FALSE);
-            sheng_ui_draw_footer(&gfx, &ui);
-        }
-
         if (ev.type == SHENG_INPUT_KEY) {
+            /* Any physical key press immediately pauses the auto-boot countdown. */
+            if (ui.countdown_active) {
+                ui.countdown_active = FALSE;
+                if (ui.view == SHENG_VIEW_MAIN) {
+                    sheng_ui_draw_pill(&gfx, &ui);
+                }
+            }
+            if (ui.status_msg[0] != '\0') {
+                set_status_msg(&ui, "", FALSE);
+                sheng_ui_draw_footer(&gfx, &ui);
+            }
+
             if (ev.action == SHENG_ACTION_UP && ui.card_count > 1U) {
                 UINT32 prev = ui.selected;
                 ui.selected = (ui.selected + ui.card_count - 1U) % ui.card_count;
@@ -876,15 +874,28 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
         } else if (ev.type == SHENG_INPUT_TOUCH_DOWN && ev.touch_mapped) {
             INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
             touch_down_card = hit;
-            if (hit >= 0 && (UINT32)hit != ui.selected) {
-                UINT32 prev = ui.selected;
-                ui.selected = (UINT32)hit;
-                sheng_ui_draw_card(&gfx, &ui, prev);
-                sheng_ui_draw_card(&gfx, &ui, ui.selected);
+            /* Touch pauses countdown only when hitting a valid interactive card/button. */
+            if (hit >= 0) {
+                if (ui.countdown_active) {
+                    ui.countdown_active = FALSE;
+                    if (ui.view == SHENG_VIEW_MAIN) {
+                        sheng_ui_draw_pill(&gfx, &ui);
+                    }
+                }
+                if (ui.status_msg[0] != '\0') {
+                    set_status_msg(&ui, "", FALSE);
+                    sheng_ui_draw_footer(&gfx, &ui);
+                }
+                if ((UINT32)hit != ui.selected) {
+                    UINT32 prev = ui.selected;
+                    ui.selected = (UINT32)hit;
+                    sheng_ui_draw_card(&gfx, &ui, prev);
+                    sheng_ui_draw_card(&gfx, &ui, ui.selected);
+                }
             }
         } else if (ev.type == SHENG_INPUT_TOUCH_MOVE && ev.touch_mapped) {
             INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
-            if (hit >= 0 && (UINT32)hit != ui.selected) {
+            if (touch_down_card >= 0 && hit >= 0 && (UINT32)hit != ui.selected) {
                 UINT32 prev = ui.selected;
                 ui.selected = (UINT32)hit;
                 sheng_ui_draw_card(&gfx, &ui, prev);
@@ -893,6 +904,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
         } else if (ev.type == SHENG_INPUT_TOUCH_UP && ev.touch_mapped) {
             INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
             if (hit >= 0 && touch_down_card >= 0 && hit == touch_down_card) {
+                if (ui.countdown_active) {
+                    ui.countdown_active = FALSE;
+                    if (ui.view == SHENG_VIEW_MAIN) {
+                        sheng_ui_draw_pill(&gfx, &ui);
+                    }
+                }
+                if (ui.status_msg[0] != '\0') {
+                    set_status_msg(&ui, "", FALSE);
+                    sheng_ui_draw_footer(&gfx, &ui);
+                }
                 if ((UINT32)hit != ui.selected) {
                     UINT32 prev = ui.selected;
                     ui.selected = (UINT32)hit;
