@@ -83,13 +83,16 @@ def execute(sandbox, directory, image, second, compiled, *, charger=False, rescu
         "fatsize host ${android_esp_dev}:${android_esp_part} /SHENG/NEXT.ENV && "
         "itest ${filesize} -eq 0 && test -z \"${sheng_next}\""
     )
+    ready_for_ui = ("if fatsize host ${android_esp_dev}:${android_esp_part} /SHENG/NEXT.ENV; then "
+                    'itest ${filesize} -eq 0; else true; fi && test -z "${sheng_next}"')
     env.update(
         android_console_visible="true",
+        android_console_quiet="true",
         boot_android_a=f"{consumed} && echo ROUTE_ANDROID",
         sheng_charger_boot="1" if charger else "0",
         scriptaddr="0x4000000",
         kernel_addr_r="0x5000000",
-        test_preview=f"{consumed} && echo ROUTE_PREVIEW; setenv sheng_oneshot_target {preview_target}",
+        test_preview=f"{ready_for_ui} && echo ROUTE_PREVIEW; setenv sheng_oneshot_target {preview_target}",
         test_legacy=f"echo ROUTE_LEGACY; setenv sheng_oneshot_target {legacy_target}",
         test_bootmgr="echo ROUTE_BOOTMGR; " + ("true" if bootmgr_ok else "false"),
     )
@@ -142,16 +145,17 @@ def main():
                 assert log_contains in log, (name, log)
             print(f"PASS {name}")
 
-        case("regular boot with no request", None, normal)
-        case("regular UEFI Boot Manager success", b"", ["MENU", "BOOTMGR", "RESET"], bootmgr_ok=True)
+        case("regular boot launches UI before the text menu", None, preview)
+        case("empty request still launches UI by default", b"", ["PREVIEW", "MENU", "BOOTMGR", "RESET"],
+             bootmgr_ok=True)
         case("charger leaves request pending and ignores EFI return target", UI_REQUEST, ["LEGACY"],
              remaining=UI_REQUEST, charger=True, legacy_target="android-a")
-        case("missing preview stays on selected ESP", UI_REQUEST, normal, app=None)
+        case("missing preview stays on selected ESP", None, normal, app=None)
         case("empty preview file", UI_REQUEST, normal, app=b"")
         case("preview returns successfully without an action", UI_REQUEST, preview)
         case("loader rejects invalid EFI image and resumes normal boot", UI_REQUEST, normal,
              real_preview=True, log_contains="No UEFI binary known")
-        case("real EFI application returns to normal boot", UI_REQUEST, normal,
+        case("real EFI application launches by default and can return", None, normal,
              app=hello.read_bytes(), real_preview=True, log_contains="Hello, world!")
         case("request imports only sheng_next", UI_REQUEST + b"bootcmd=echo ROUTE_INJECTED\n", preview)
         case("unknown request", b"sheng_next=unknown\nbootcmd=echo ROUTE_INJECTED\n", normal)
@@ -160,7 +164,9 @@ def main():
         case("failed FAT truncation", UI_REQUEST, normal, remaining=UI_REQUEST, clear="false")
         case("truncation reported successful but size is unchanged", UI_REQUEST, normal,
              remaining=UI_REQUEST, clear="true")
-        case("rescue key runs the legacy menu before preview", UI_REQUEST, ["MENU", "MENU"], rescue=True)
+        case("rescue key runs the legacy menu before default UI", None, ["MENU", "MENU"], rescue=True)
+        case("rescue key overrides an explicit UI request", UI_REQUEST, ["MENU", "MENU"], rescue=True)
+        case("charger without a request skips default UI", None, ["LEGACY"], charger=True)
         case("LINUX goes directly to legacy EFI with no fallback recursion", UI_REQUEST,
              ["PREVIEW", "LEGACY", "MENU", "BOOTMGR", "RESET"],
              preview_target="linux-fallback", legacy_target="linux-fallback", bootmgr_ok=True)
@@ -173,7 +179,7 @@ def main():
         android_request = run("mtype", "-i", f"{disk}@@{OFFSET}", NEXT)
         case("staged Android request runs once before EFI", android_request, ["ANDROID", *normal])
         routes, log = execute(args.sandbox.resolve(), directory, disk, alternate, env)
-        assert routes == normal, log
+        assert routes == preview, log
         print("PASS next normal boot does not repeat Android")
         for request in (b"sheng_next=touch-probe\n", b"sheng_next=touch-fw\n"):
             case(request.decode().strip(), request, ["TOUCH", "BOOTMGR", "LEGACY", *normal])
