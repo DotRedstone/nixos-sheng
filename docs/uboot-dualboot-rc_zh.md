@@ -17,18 +17,28 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 ### 可选 EFI 图形菜单
 
 单独构建 `nix build ./nixos#packages.x86_64-linux.shengBootUi -o out/sheng-boot-ui`，
-产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏显示本次启动的系统，倒计时位于启动按钮内。
-触摸 Switch to Android 或 Switch to NixOS 会切换系统并暂停自动启动；
-在启动按钮上抬起时才执行交接。音量键移动焦点，电源键确认。
-拖到另一控件后抬起会取消本次操作。
+产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏上 NixOS 与 Android 的整块色面均可点按。
+手指按下时色面立即变色，在同一色面抬起即启动；在另一面、接缝或空白处抬起会取消。
+有效按压或实体键会暂停 NixOS 名称下的倒计时。触摸空白处时，原倒计时继续。
+音量键移动独立焦点，电源键确认。
 
-Generations 页将所选条目的版本与 BLS 文件名放在启动按钮旁。选择另一条目后，
-通过 Start this entry 启动该世代。Default 标记指向菜单解析出的默认项。
-在 Boot tools 中可返回 U-Boot 菜单或重启；嵌套启动时只提供重启和返回。
+Generations 页可点选条目，再点 Start 启动；Default 标明已配置的默认项。
+自定义标题按可用宽度折行，标题相同的条目显示各自的 BLS 文件名。多页时显示当前页码及
+可用方向的翻页按钮，首尾不循环。往返翻页和离开该子页再返回会保留页内选择。
+Tools 提供重启，顶层 EFI 启动时还可返回 U-Boot。图形菜单最多缓存 48 个 NixOS 条目；
+列表满后仍检查其余配置文件名，遇到 loader.conf 指定的精确默认 NixOS 文件时读取并替换
+最后一个缓存位置，再排序。遇到容量限制后，Tools 提供 systemd-boot 入口，从同一 ESP
+打开标准菜单以浏览完整目录。部分目录无法确认精确默认项时，主屏 NixOS 和超时交接均
+由 systemd-boot 自行解析默认项。
+
+主屏两个快捷位通过系统 ID 引用启动动作。将来接入第三个已验证的系统时，使用可分页的
+“全部系统”目录，由系统 ID 关联其 BLS 或 EFI 适配器；世代与内核版本只属于对应系统。
+Android A 的专用交接以及 USB、Live 等外部介质入口各自保留其启动契约。
 
 包构建会运行主机预览及模拟输入检查。预览器
-`nixos/packages/sheng-efi-apps/tools/preview_boot_ui.c` 与 EFI 共用绘制代码，
-可在三个输出文件名后指定宽、高及 `--long-catalog`，检查窄屏和分页。
+`nixos/packages/sheng-efi-apps/tools/preview_boot_ui.c` 与 EFI 共用绘制代码。
+三个输出文件名依次对应主屏、Android 按键焦点和世代页。可继续指定宽、高、
+`--long-catalog`（或 `--sample`），Android 按下态的输出文件名和从 1 开始的世代页码。
 实机验收应从已有菜单显式打开该 EFI 应用，检查触点映射、实体键和系统交接；
 回退时从原入口打开 systemd-boot，或恢复 ESP 上此前的 `EFI/sheng/sheng-boot-ui.efi`。
 
