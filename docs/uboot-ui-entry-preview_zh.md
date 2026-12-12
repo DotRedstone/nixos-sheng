@@ -1,6 +1,6 @@
 # U-Boot 一级图形入口
 
-`shengUbootUiPreviewBootimg` 是独立的 `boot_b` 实验镜像。正常启动时，U-Boot 从已选定的 `linux-boot` ESP 启动同分区的 `/EFI/sheng/sheng-boot-ui.efi`，作为第一层菜单。关机充电直接进入标准 EFI 引导，音量减键可打开文本恢复菜单。若图形应用无法加载或返回，U-Boot 回到文本菜单与标准 EFI 路径。图形应用由图形界面分支单独提供。
+`shengUbootUiPreviewBootimg` 是独立的 `boot_b` 实验镜像。正常启动时，U-Boot 从已选定的 `linux-boot` ESP 直接启动同分区的 `/EFI/sheng/sheng-boot-ui.efi`。普通 EFI 交接与关机充电隐藏系统加载器菜单，固件诊断走串口。音量减键进入维护菜单，其中的 **System boot entries (recovery)** 可显式显示标准 EFI 条目。图形应用由图形界面分支单独提供。
 
 ## 构建与离线检查
 
@@ -69,14 +69,14 @@ SH
 
 | 场景 | 预期 |
 | --- | --- |
-| 无请求 | 从选定 ESP 加载图形菜单。文本回退沿用 `bootefi bootmgr` 对 `BootNext` 和 `BootOrder` 的处理。图形菜单启动本身不消费 `BootNext`。 |
+| 无请求 | 从选定 ESP 加载图形菜单。自动回退沿用 `bootefi bootmgr`，并隐藏系统加载器菜单。图形菜单启动本身不消费 `BootNext`。 |
 | 有请求且按住 Volume Down | 进入原救援菜单。按键处理可以覆盖 `bootcmd`，已消费的预览请求不会进入图形界面。ABL 的 fastboot 入口仍由 ABL 管理。 |
 | 有请求的关机插线充电 | 原充电绕过直接走 `BOOTAA64.EFI`，跳过图形预览与触控初始化。请求保留到下一次正常启动。 |
-| EFI 文件缺失、为空、加载失败或无动作返回 | 当前请求已消费，进入原文本菜单与默认路径。可用唯一的临时备份名移开 EFI 文件来测试缺失，再恢复原路径和哈希。 |
+| EFI 文件缺失、为空、加载失败或无动作返回 | 当前请求已消费，继续静默启动配置的 EFI 系统。可用唯一的临时备份名移开 EFI 文件来测试缺失，再恢复原路径和哈希。 |
 | 格式无效或超过 256 字节 | 不执行请求。若成功截断，回到 NixOS 后文件大小为 `0`。 |
 | 截断或确认失败 | U-Boot 输出 `Failed to clear /SHENG/NEXT.ENV` 并进入原路径。修复 ESP 写入问题前手动核查并取消该请求，文件仍可能保留原内容。 |
 | EFI 返回 `linux-fallback` | 直接尝试 `BOOTAA64.EFI`。该引导器若返回同一目标，结束此次交接，继续原文本菜单流程。 |
-| EFI 返回 `menu` | 进入原文本菜单一次。此时选择 Android A 经一次落盘重启交接，避免在 EFI 初始化后的同次启动使用 Android 内存窗口。 |
+| 旧 EFI 返回 `menu` | 继续正常的静默回退。实体音量减键保留维护入口。 |
 | EFI 返回 `android-a` | 写入 `sheng_next=android-a` 并重启一次。下一轮先消费请求，然后用既有 Android A 接口启动。后续正常开机应恢复默认路径。 |
 
 设备验收还需检查冷启动、关机充电恢复、屏幕与触控点按、实际 EFI 交接、Android A 完整启动和实体键恢复。预览无法退出时，先经 ABL 恢复已知可启动且已校验 SHA-256 的 `boot_b`。回到 NixOS 后，核实挂载点和请求内容再移除实验 EFI 文件及尚未消费的预览请求。需要诊断 ESP 错误时，卸载后先运行只读 `fsck.vfat -n`。
