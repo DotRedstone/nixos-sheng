@@ -1,11 +1,4 @@
-/*
- * Host off-screen PPM preview renderer for sheng-boot-ui (Obsidian Glass).
- * Compiles with the exact same sheng_gfx.c, sheng_bls.c, sheng_ui.c, and
- * build-time generated sheng_ui_assets.h to produce 3 native 3048x2032 previews:
- *   1. Main view (NixOS Hero selected, countdown active)
- *   2. Main view (Android Hero selected, countdown paused)
- *   3. Generations subpage (Back pill + GEN tags + ACTIVE indicator)
- */
+/* 与 EFI 共用字体、几何和局部绘制路径的主机预览。 */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -163,6 +156,10 @@ int main(int argc, char **argv)
     gfx.screen_w = W;
     gfx.screen_h = H;
     gfx.surface.pixels = (SHENG_COLOR *)malloc((size_t)scratch_px * sizeof(SHENG_COLOR));
+    if (!gfx.surface.pixels) {
+        free(hfb.fb);
+        return 1;
+    }
     gfx.surface.capacity_pixels = scratch_px;
     gfx.surface.width = 0;
     gfx.surface.height = 0;
@@ -185,12 +182,28 @@ int main(int argc, char **argv)
     /* 2. Main view: Android Hero selected (partial dirty-rect update test!). */
     ui.countdown_active = FALSE;
     ui.selected = 1;
+    ui.keyboard_focus = TRUE;
     sheng_ui_draw_pill(&gfx, &ui);
     sheng_ui_draw_card(&gfx, &ui, 0);
     sheng_ui_draw_card(&gfx, &ui, 1);
     rc |= write_ppm(android_ppm, &hfb);
 
-    /* 3. Generations subpage: Generation 41 selected, Generation 42 marked ACTIVE. */
+    /* 与全量合成逐像素比较，覆盖旧焦点擦除及倒计时进度条清除。 */
+    size_t frame_bytes = (size_t)W * H * sizeof(*hfb.fb);
+    SHENG_COLOR *partial = malloc(frame_bytes);
+    if (!partial) {
+        rc = 1;
+    } else {
+        memcpy(partial, hfb.fb, frame_bytes);
+        sheng_ui_draw_full(&gfx, &ui);
+        if (memcmp(partial, hfb.fb, frame_bytes) != 0) {
+            fputs("Partial redraw differs from full composition\n", stderr);
+            rc = 1;
+        }
+        free(partial);
+    }
+
+    /* 3. Generations subpage: Generation 41 selected, Generation 42 marked as the default. */
     ui.view = SHENG_VIEW_GENERATIONS;
     ui.gen_page = 0;
     ui.selected = 1;

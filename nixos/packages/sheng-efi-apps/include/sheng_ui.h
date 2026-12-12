@@ -1,7 +1,4 @@
-/*
- * Obsidian Glass high-DPI dual-OS Hero layout, Utility Dock, Generations subpage,
- * touch hit-testing, and partial dirty-region GOP Blt renderer.
- */
+/* 引导菜单布局、输入状态与局部重绘接口。 */
 #ifndef SHENG_UI_H
 #define SHENG_UI_H
 
@@ -64,6 +61,7 @@ typedef struct {
     BOOLEAN       compact_mode;
 
     /* Shared panel geometry */
+    UINT32 screen_h;
     UINT32 panel_x;
     UINT32 panel_w;
     UINT32 header_y;
@@ -85,16 +83,16 @@ typedef struct {
     UINT32 dock_y;
     UINT32 dock_h;
     UINT32 dock_gap;
-    UINT32 dock_radius;
     UINT32 dock_icon_size;
 
-    /* Generations subpage: Back pill + glass list rows + optional pager */
+    /* Generations subpage: Back pill + list rows + optional pager */
     UINT32 gen_header_y;
     UINT32 gen_list_y;
     UINT32 gen_row_h;
     UINT32 gen_row_gap;
     UINT32 gen_row_radius;
     UINT32 gen_pager_y;
+    UINT32 gen_footer_y;
     UINT32 gen_pager_w;
     UINT32 gen_pager_h;
     UINT32 back_pill_w;
@@ -104,7 +102,6 @@ typedef struct {
     UINT32 footer_y;
     UINT32 footer_h;
     UINT32 border_sel_w;
-    UINT32 border_norm_w;
 
     /* View & interactive state */
     SHENG_UI_VIEW view;
@@ -113,6 +110,8 @@ typedef struct {
     UINT32        gen_total_count;
     UINT32        card_count;
     UINT32        selected;
+    BOOLEAN       keyboard_focus;
+    BOOLEAN       pressed;
     SHENG_UI_CARD cards[SHENG_UI_MAX_CARDS];
     SHENG_RECT    card_rects[SHENG_UI_MAX_CARDS];
 

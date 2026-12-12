@@ -1,8 +1,4 @@
-/*
- * Obsidian Glass Boot UI layout builder and local dirty-region GOP Blt renderer.
- * Dual-OS side-by-side Hero cards (NixOS & Android) + floating Utility Dock +
- * cohesive Generations subpage with baked anti-aliased Inter & 4x vector icons.
- */
+/* 主菜单与世代列表共用布局几何、触摸热区和局部合成缓冲。 */
 #include "sheng_ui.h"
 
 /* [Small Freestanding String Formatting Helpers] */
@@ -77,60 +73,50 @@ VOID sheng_ui_compute_layout(SHENG_UI_STATE *ui, UINT32 screen_w, UINT32 screen_
     UINT32 dock_gap_top;
     UINT32 footer_gap;
     UINT32 main_total_h;
-    UINT32 gen_total_h;
 
     if (!ui) {
         return;
     }
 
+    ui->screen_h = screen_h;
     if (screen_h >= 1800U && screen_w >= 2200U) {
-        /* Flagship native 3048x2032 landscape tablet profile */
         ui->compact_mode = FALSE;
-        ui->font_display = SHENG_FONT_DISPLAY;  /* 58px Inter Display SemiBold */
-        ui->font_title   = SHENG_FONT_TITLE;    /* 38px Inter SemiBold */
-        ui->font_body    = SHENG_FONT_BODY;     /* 26px Inter Medium */
-        ui->font_caption = SHENG_FONT_CAPTION;  /* 21px Inter Medium */
-
-        ui->panel_w = (screen_w >= 2200U) ? 1920U : (screen_w - 160U);
-        ui->header_h = 124U;
-        header_gap = 72U;
-
-        ui->hero_gap = 48U;
-        ui->hero_w = (ui->panel_w - ui->hero_gap) / 2U; /* 936px */
-        ui->hero_h = 700U;
-        ui->hero_radius = 40U;
-        ui->logo_size = SHENG_LOGO_SIZE; /* 168px native 1:1 */
-
-        dock_gap_top = 56U;
-        ui->dock_h = 108U;
+        ui->font_display = SHENG_FONT_DISPLAY;
+        ui->font_title = SHENG_FONT_TITLE;
+        ui->font_body = SHENG_FONT_BODY;
+        ui->font_caption = SHENG_FONT_LABEL;
+        ui->panel_w = screen_w > 2624U ? 2448U : screen_w - 176U;
+        ui->header_h = 200U;
+        header_gap = 68U;
+        ui->hero_gap = 36U;
+        ui->hero_w = (ui->panel_w - ui->hero_gap) / 2U;
+        ui->hero_h = 600U;
+        ui->hero_radius = 68U;
+        ui->logo_size = 168U;
+        dock_gap_top = 32U;
+        ui->dock_h = 144U;
         ui->dock_gap = 28U;
-        ui->dock_radius = 30U;
-        ui->dock_icon_size = SHENG_DOCK_ICON_SIZE; /* 34px native 1:1 */
-
-        ui->pill_w = 344U;
-        ui->pill_h = 84U;
-        ui->pill_radius = 26U;
-
-        ui->back_pill_w = 188U;
-        ui->back_pill_h = 78U;
-        ui->gen_row_h = 136U;
-        ui->gen_row_gap = 20U;
-        ui->gen_row_radius = 28U;
-        ui->gen_pager_w = 420U;
-        ui->gen_pager_h = 84U;
-
-        footer_gap = 64U;
-        ui->footer_h = 68U;
-        ui->border_sel_w = 3U;
-        ui->border_norm_w = 2U;
+        ui->dock_icon_size = SHENG_DOCK_ICON_SIZE;
+        ui->pill_w = 472U;
+        ui->pill_h = 112U;
+        ui->back_pill_w = 226U;
+        ui->back_pill_h = 120U;
+        ui->gen_row_h = 172U;
+        ui->gen_row_gap = 12U;
+        ui->gen_row_radius = 32U;
+        ui->gen_pager_w = 480U;
+        ui->gen_pager_h = 108U;
+        footer_gap = 70U;
+        ui->footer_h = 96U;
+        ui->border_sel_w = 6U;
     } else {
         /* Compact <1800px display profile */
         UINT32 margin_x = (screen_w > 960U) ? 80U : 32U;
         ui->compact_mode = TRUE;
-        ui->font_display = SHENG_FONT_TITLE;    /* 38px */
-        ui->font_title   = SHENG_FONT_BODY;     /* 26px */
-        ui->font_body    = SHENG_FONT_CAPTION;  /* 21px */
-        ui->font_caption = SHENG_FONT_MICRO;    /* 16px */
+        ui->font_display = SHENG_FONT_BODY;
+        ui->font_title = SHENG_FONT_COMPACT_TITLE;
+        ui->font_body = SHENG_FONT_CAPTION;
+        ui->font_caption = SHENG_FONT_MICRO;
 
         ui->panel_w = (screen_w > 2U * margin_x) ? (screen_w - 2U * margin_x) : screen_w;
         if (ui->panel_w > 1180U) {
@@ -148,12 +134,10 @@ VOID sheng_ui_compute_layout(SHENG_UI_STATE *ui, UINT32 screen_w, UINT32 screen_
         dock_gap_top = 32U;
         ui->dock_h = 72U;
         ui->dock_gap = 18U;
-        ui->dock_radius = 20U;
         ui->dock_icon_size = 24U;
 
         ui->pill_w = 248U;
         ui->pill_h = 58U;
-        ui->pill_radius = 18U;
 
         ui->back_pill_w = 136U;
         ui->back_pill_h = 54U;
@@ -166,9 +150,18 @@ VOID sheng_ui_compute_layout(SHENG_UI_STATE *ui, UINT32 screen_w, UINT32 screen_
         footer_gap = 32U;
         ui->footer_h = 48U;
         ui->border_sel_w = 2U;
-        ui->border_norm_w = 1U;
+        if (screen_h < 768U) {
+            header_gap = 20U;
+            footer_gap = 20U;
+            dock_gap_top = 16U;
+            ui->hero_h = 256U;
+            ui->header_h = 66U;
+            ui->gen_row_h = 64U;
+            ui->gen_row_gap = 6U;
+        }
     }
 
+    ui->pill_radius = ui->pill_h / 2U;
     ui->panel_x = (screen_w > ui->panel_w) ? ((screen_w - ui->panel_w) / 2U) : 0U;
 
     /* Center main Dual-OS Hero + Utility Dock composition vertically. */
@@ -179,24 +172,7 @@ VOID sheng_ui_compute_layout(SHENG_UI_STATE *ui, UINT32 screen_w, UINT32 screen_
     ui->footer_y = ui->dock_y + ui->dock_h + footer_gap;
 
     ui->pill_x = ui->panel_x + ui->panel_w - ui->pill_w;
-    ui->pill_y = ui->header_y + (ui->header_h > ui->pill_h ? (ui->header_h - ui->pill_h) / 2U : 0U);
-
-    /* Center Generations Subpage vertically within the exact same panel column. */
-    {
-        UINT32 gen_hdr_gap = ui->compact_mode ? 28U : 52U;
-        UINT32 gen_bot_gap = ui->compact_mode ? 20U : 36U;
-        gen_total_h = ui->header_h + gen_hdr_gap +
-                      SHENG_UI_GEN_PER_PAGE * ui->gen_row_h +
-                      (SHENG_UI_GEN_PER_PAGE - 1U) * ui->gen_row_gap +
-                      gen_bot_gap + ui->gen_pager_h +
-                      gen_bot_gap + ui->footer_h;
-        ui->gen_header_y = (screen_h > gen_total_h) ? ((screen_h - gen_total_h) / 2U) : 20U;
-        ui->gen_list_y = ui->gen_header_y + ui->header_h + gen_hdr_gap;
-        ui->gen_pager_y = ui->gen_list_y +
-                          SHENG_UI_GEN_PER_PAGE * ui->gen_row_h +
-                          (SHENG_UI_GEN_PER_PAGE - 1U) * ui->gen_row_gap +
-                          gen_bot_gap;
-    }
+    ui->pill_y = ui->header_y + (ui->header_h - ui->pill_h) / 2U;
 }
 
 UINT32 sheng_ui_required_scratch_pixels(const SHENG_UI_STATE *ui)
@@ -251,8 +227,6 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
         SHENG_UI_CARD *c;
         UINT32 dock_count = ui->nested_mode ? 2U : 3U;
         UINT32 dock_item_w;
-        UINT32 dock_total_w;
-        UINT32 dock_start_x;
         UINT32 dock_idx = 0;
 
         /* Card 0: Left Hero — NixOS */
@@ -272,9 +246,9 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
                 ui_strcpy(c->subtitle, sizeof(c->subtitle), def->title);
             }
         } else {
-            ui_strcpy(c->subtitle, sizeof(c->subtitle), "Default systemd-boot Entry");
+            ui_strcpy(c->subtitle, sizeof(c->subtitle), "Default systemd-boot entry");
         }
-        ui_strcpy(c->badge, sizeof(c->badge), "DEFAULT");
+        ui_strcpy(c->badge, sizeof(c->badge), "Default");
         ui->card_rects[n].x = (INT32)ui->panel_x;
         ui->card_rects[n].y = (INT32)ui->hero_y;
         ui->card_rects[n].w = (INT32)ui->hero_w;
@@ -290,28 +264,18 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
         c->is_active_gen = FALSE;
         ui_strcpy(c->title, sizeof(c->title), "Android");
         if (ui->nested_mode) {
-            ui_strcpy(c->subtitle, sizeof(c->subtitle), "Slot A \xC2\xB7 Next Reboot");
+            ui_strcpy(c->subtitle, sizeof(c->subtitle), "On next reboot");
         } else {
-            ui_strcpy(c->subtitle, sizeof(c->subtitle), "Slot A \xC2\xB7 Direct Boot");
+            ui_strcpy(c->subtitle, sizeof(c->subtitle), "Direct boot");
         }
-        ui_strcpy(c->badge, sizeof(c->badge), "SLOT A");
+        ui_strcpy(c->badge, sizeof(c->badge), "Slot A");
         ui->card_rects[n].x = (INT32)(ui->panel_x + ui->hero_w + ui->hero_gap);
         ui->card_rects[n].y = (INT32)ui->hero_y;
         ui->card_rects[n].w = (INT32)ui->hero_w;
         ui->card_rects[n].h = (INT32)ui->hero_h;
         n++;
 
-        /* Floating Utility Dock: 3 pills (normal) or 2 pills (nested), centered symmetrically. */
-        if (ui->compact_mode) {
-            dock_item_w = (dock_count == 3U) ? 310U : 340U;
-        } else {
-            dock_item_w = (dock_count == 3U) ? 496U : 536U;
-        }
-        if (dock_count * dock_item_w + (dock_count - 1U) * ui->dock_gap > ui->panel_w) {
-            dock_item_w = (ui->panel_w - (dock_count - 1U) * ui->dock_gap) / dock_count;
-        }
-        dock_total_w = dock_count * dock_item_w + (dock_count - 1U) * ui->dock_gap;
-        dock_start_x = ui->panel_x + (ui->panel_w - dock_total_w) / 2U;
+        dock_item_w = (ui->panel_w - (dock_count - 1U) * ui->dock_gap) / dock_count;
 
         /* Dock 0: Generations (N) */
         c = &ui->cards[n];
@@ -328,7 +292,7 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
         }
         c->subtitle[0] = '\0';
         c->badge[0] = '\0';
-        ui->card_rects[n].x = (INT32)(dock_start_x + dock_idx * (dock_item_w + ui->dock_gap));
+        ui->card_rects[n].x = (INT32)(ui->panel_x + dock_idx * (dock_item_w + ui->dock_gap));
         ui->card_rects[n].y = (INT32)ui->dock_y;
         ui->card_rects[n].w = (INT32)dock_item_w;
         ui->card_rects[n].h = (INT32)ui->dock_h;
@@ -343,10 +307,10 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
             c->icon_id = SHENG_DOCK_ICON_UBOOT;
             c->entry_idx = -1;
             c->is_active_gen = FALSE;
-            ui_strcpy(c->title, sizeof(c->title), "U-Boot Menu");
+            ui_strcpy(c->title, sizeof(c->title), "U-Boot menu");
             c->subtitle[0] = '\0';
             c->badge[0] = '\0';
-            ui->card_rects[n].x = (INT32)(dock_start_x + dock_idx * (dock_item_w + ui->dock_gap));
+            ui->card_rects[n].x = (INT32)(ui->panel_x + dock_idx * (dock_item_w + ui->dock_gap));
             ui->card_rects[n].y = (INT32)ui->dock_y;
             ui->card_rects[n].w = (INT32)dock_item_w;
             ui->card_rects[n].h = (INT32)ui->dock_h;
@@ -364,7 +328,7 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
         ui_strcpy(c->title, sizeof(c->title), "Reboot");
         c->subtitle[0] = '\0';
         c->badge[0] = '\0';
-        ui->card_rects[n].x = (INT32)(dock_start_x + dock_idx * (dock_item_w + ui->dock_gap));
+        ui->card_rects[n].x = (INT32)(ui->panel_x + dock_idx * (dock_item_w + ui->dock_gap));
         ui->card_rects[n].y = (INT32)ui->dock_y;
         ui->card_rects[n].w = (INT32)dock_item_w;
         ui->card_rects[n].h = (INT32)ui->dock_h;
@@ -379,6 +343,17 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
             ui->gen_page = 0;
         }
         start = ui->gen_page * SHENG_UI_GEN_PER_PAGE;
+
+        /* 跨页翻动时固定翻页按钮位置，最后一页允许留空。 */
+        UINT32 rows = total < SHENG_UI_GEN_PER_PAGE ? total : SHENG_UI_GEN_PER_PAGE;
+        UINT32 gap = ui->compact_mode ? 20U : 48U;
+        UINT32 list_h = rows * ui->gen_row_h + (rows ? rows - 1U : 0U) * ui->gen_row_gap;
+        UINT32 pager_h = ui->gen_total_pages > 1U ? gap + ui->gen_pager_h : 0U;
+        UINT32 page_h = ui->header_h + gap + list_h + pager_h + gap + ui->footer_h;
+        ui->gen_header_y = ui->screen_h > page_h ? (ui->screen_h - page_h) / 2U : 0U;
+        ui->gen_list_y = ui->gen_header_y + ui->header_h + gap;
+        ui->gen_pager_y = ui->gen_list_y + list_h + gap;
+        ui->gen_footer_y = ui->gen_pager_y + pager_h;
 
         for (i = 0; i < SHENG_UI_GEN_PER_PAGE && (start + i) < total; i++) {
             const SHENG_BLS_ENTRY *e = &cat->nixos_entries[start + i];
@@ -397,12 +372,6 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
             } else {
                 ui_strcpy(c->subtitle, sizeof(c->subtitle), e->filename);
             }
-            if (e->has_gen_num) {
-                ui_strcpy(c->badge, sizeof(c->badge), "GEN ");
-                ui_strcat_u32(c->badge, sizeof(c->badge), (UINT32)e->gen_num);
-            } else {
-                ui_strcpy(c->badge, sizeof(c->badge), "BASE");
-            }
             ui->card_rects[n].x = (INT32)ui->panel_x;
             ui->card_rects[n].y = (INT32)(ui->gen_list_y + i * (ui->gen_row_h + ui->gen_row_gap));
             ui->card_rects[n].w = (INT32)ui->panel_w;
@@ -418,7 +387,7 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
             c->icon_id = SHENG_DOCK_ICON_NONE;
             c->entry_idx = -1;
             c->is_active_gen = FALSE;
-            ui_strcpy(c->title, sizeof(c->title), "Next Page (");
+            ui_strcpy(c->title, sizeof(c->title), "Next page (");
             ui_strcat_u32(c->title, sizeof(c->title), next_page + 1U);
             ui_strcat(c->title, sizeof(c->title), " / ");
             ui_strcat_u32(c->title, sizeof(c->title), ui->gen_total_pages);
@@ -432,7 +401,7 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
             n++;
         }
 
-        /* Explicit top-left Back capsule (interactive via both touch & 3 buttons). */
+        /* Explicit Back capsule (interactive via both touch & 3 buttons). */
         c = &ui->cards[n];
         c->action = SHENG_CARD_BACK_TO_MAIN;
         c->style = SHENG_CARD_STYLE_BACK_PILL;
@@ -442,7 +411,7 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
         ui_strcpy(c->title, sizeof(c->title), "Back");
         c->subtitle[0] = '\0';
         c->badge[0] = '\0';
-        ui->card_rects[n].x = (INT32)ui->panel_x;
+        ui->card_rects[n].x = (INT32)(ui->panel_x + ui->panel_w - ui->back_pill_w);
         ui->card_rects[n].y = (INT32)(ui->gen_header_y + (ui->header_h - ui->back_pill_h) / 2U);
         ui->card_rects[n].w = (INT32)ui->back_pill_w;
         ui->card_rects[n].h = (INT32)ui->back_pill_h;
@@ -455,740 +424,290 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
     }
 }
 
-/* [Top Countdown / Count Pill] */
-static VOID paint_pill_into_surface(
-    SHENG_SURFACE *s,
-    const SHENG_UI_STATE *ui,
-    INT32 ox,
-    INT32 oy)
+/* 文字在指定区域按大写字高居中，最长以实际像素宽度截断。 */
+static VOID label(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h,
+                  const char *text, SHENG_FONT_ID font, SHENG_COLOR color)
 {
-    char label[48];
-    SHENG_COLOR border_col;
-    SHENG_COLOR dot_col;
-    SHENG_COLOR text_col;
-    INT32 dot_r = ui->compact_mode ? 4 : 6;
-    INT32 dot_cx;
-    INT32 dot_cy;
-    INT32 bar_inset = ui->compact_mode ? 18 : 26;
-    INT32 bar_h = ui->compact_mode ? 4 : 5;
-    INT32 bar_w = (INT32)ui->pill_w - 2 * bar_inset;
-    INT32 bar_y = oy + (INT32)ui->pill_h - (ui->compact_mode ? 12 : 16);
-    UINT32 text_w;
-    INT32 content_w;
-    INT32 start_x;
-    INT32 text_y;
-
-    if (ui->view == SHENG_VIEW_GENERATIONS) {
-        if (ui->gen_total_pages > 1U) {
-            ui_strcpy(label, sizeof(label), "Page ");
-            ui_strcat_u32(label, sizeof(label), ui->gen_page + 1U);
-            ui_strcat(label, sizeof(label), " / ");
-            ui_strcat_u32(label, sizeof(label), ui->gen_total_pages);
-        } else {
-            ui_strcat_u32((label[0] = '\0', label), sizeof(label), ui->gen_total_count);
-            ui_strcat(label, sizeof(label), ui->gen_total_count == 1U ? " generation" : " generations");
-        }
-        border_col = SHENG_COL_PILL_BORDER;
-        dot_col = SHENG_COL_NIX_BORDER;
-        text_col = SHENG_COL_TEXT_NORMAL;
-    } else if (ui->countdown_active) {
-        ui_strcpy(label, sizeof(label), "Booting in ");
-        ui_strcat_u32(label, sizeof(label), ui->countdown_secs);
-        ui_strcat(label, sizeof(label), "s");
-        border_col = SHENG_COL_PILL_BORDER_ACT;
-        dot_col = SHENG_COL_NIX_BORDER;
-        text_col = SHENG_COL_TEXT_BRIGHT;
-    } else {
-        ui_strcpy(label, sizeof(label), "Paused");
-        border_col = SHENG_COL_PILL_BORDER;
-        dot_col = SHENG_COL_EYEBROW;
-        text_col = SHENG_COL_TEXT_MUTED;
-    }
-
-    sheng_surf_round_rect(
-        s,
-        ox,
-        oy,
-        (INT32)ui->pill_w,
-        (INT32)ui->pill_h,
-        (INT32)ui->pill_radius,
-        (INT32)ui->border_norm_w,
-        SHENG_COL_PILL_BG,
-        border_col);
-
-    text_w = sheng_font_measure(ui->font_body, label, 0);
-    content_w = dot_r * 2 + (ui->compact_mode ? 10 : 14) + (INT32)text_w;
-    start_x = ox + ((INT32)ui->pill_w - content_w) / 2;
-
-    if (ui->view == SHENG_VIEW_MAIN) {
-        INT32 text_area_h = (INT32)ui->pill_h - (ui->compact_mode ? 16 : 22);
-        INT32 pill_text_x = start_x + dot_r * 2 + (ui->compact_mode ? 10 : 14);
-        INT32 pill_text_max = ox + (INT32)ui->pill_w - pill_text_x - 16;
-        dot_cx = start_x + dot_r;
-        dot_cy = oy + text_area_h / 2 + 2;
-        text_y = sheng_font_cap_y(ui->font_body, oy + 2, text_area_h);
-
-        sheng_surf_circle(s, dot_cx, dot_cy, dot_r, dot_col);
-        if (pill_text_max > 0) {
-            sheng_surf_draw_inter(
-                s,
-                pill_text_x,
-                text_y,
-                label,
-                ui->font_body,
-                0,
-                text_col,
-                pill_text_max);
-        }
-
-        /* Subtle bottom progress bar inside countdown pill. */
-        if (bar_w > 12) {
-            sheng_surf_round_rect(
-                s,
-                ox + bar_inset,
-                bar_y,
-                bar_w,
-                bar_h,
-                bar_h / 2,
-                0,
-                SHENG_COL_PILL_TRACK,
-                SHENG_COL_PILL_TRACK);
-            if (ui->countdown_active && ui->countdown_total_secs > 0 && ui->countdown_secs > 0) {
-                UINT32 num = (ui->countdown_secs > ui->countdown_total_secs)
-                    ? ui->countdown_total_secs : ui->countdown_secs;
-                INT32 fill_w = (INT32)(((UINT64)(UINT32)bar_w * (UINT64)num) /
-                                       (UINT64)ui->countdown_total_secs);
-                if (fill_w < bar_h) {
-                    fill_w = bar_h;
-                }
-                sheng_surf_round_rect(
-                    s,
-                    ox + bar_inset,
-                    bar_y,
-                    fill_w,
-                    bar_h,
-                    bar_h / 2,
-                    0,
-                    SHENG_COL_NIX_BORDER,
-                    SHENG_COL_NIX_BORDER);
-            }
-        }
-    } else {
-        INT32 pill_text_x = start_x + dot_r * 2 + (ui->compact_mode ? 10 : 14);
-        INT32 pill_text_max = ox + (INT32)ui->pill_w - pill_text_x - 16;
-        dot_cx = start_x + dot_r;
-        dot_cy = oy + (INT32)ui->pill_h / 2;
-        text_y = sheng_font_cap_y(ui->font_body, oy, (INT32)ui->pill_h);
-        sheng_surf_circle(s, dot_cx, dot_cy, dot_r, dot_col);
-        if (pill_text_max > 0) {
-            sheng_surf_draw_inter(
-                s,
-                pill_text_x,
-                text_y,
-                label,
-                ui->font_body,
-                0,
-                text_col,
-                pill_text_max);
-        }
+    if (w > 0) {
+        sheng_surf_draw_inter(s, x, sheng_font_cap_y(font, y, h), text, font, 0, color, w);
     }
 }
 
-/* [Minimal Flagship Top Bar] */
-static VOID draw_header(SHENG_GFX *gfx, const SHENG_UI_STATE *ui)
+static VOID icon_mask(SHENG_SURFACE *s, INT32 x, INT32 y, UINT32 size,
+                      const UINT8 *mask, UINT32 source_size, SHENG_COLOR color)
 {
-    UINT32 hdr_y = (ui->view == SHENG_VIEW_MAIN) ? ui->header_y : ui->gen_header_y;
-    const char *eyebrow = "XIAOMI PAD 6S PRO";
-    const char *heading = (ui->view == SHENG_VIEW_MAIN) ? "Sheng Boot" : "NixOS Generations";
-    INT32 left_x = (ui->view == SHENG_VIEW_MAIN) ? 4 : (INT32)(ui->back_pill_w + (ui->compact_mode ? 24U : 36U));
-    INT32 eyebrow_y = ui->compact_mode ? 8 : 12;
-    INT32 heading_y = ui->compact_mode ? 34 : 48;
-    INT32 max_left_w = (INT32)(ui->panel_w - ui->pill_w) - left_x - 24;
-    INT32 eyebrow_track = ui->compact_mode ? 2 : 4;
+    sheng_surf_alpha_mask_scaled(s, x, y, size, size, mask, source_size, source_size, color, 255U);
+}
 
-    if (!sheng_gfx_begin_region(gfx, ui->panel_w, ui->header_h, SHENG_COL_BG)) {
-        return;
-    }
-
-    if (max_left_w > 0) {
-        sheng_surf_draw_inter(&gfx->surface, left_x, eyebrow_y, eyebrow, ui->font_caption,
-                              eyebrow_track, SHENG_COL_EYEBROW, max_left_w);
-        sheng_surf_draw_inter(&gfx->surface, left_x, heading_y, heading, ui->font_display,
-                              0, SHENG_COL_HEADING, max_left_w);
-    }
-
-    paint_pill_into_surface(
-        &gfx->surface,
-        ui,
-        (INT32)(ui->pill_x - ui->panel_x),
-        (INT32)(ui->header_h > ui->pill_h ? (ui->header_h - ui->pill_h) / 2U : 0U));
-
-    sheng_gfx_commit_region(gfx, ui->panel_x, hdr_y);
+static VOID solid(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h,
+                  INT32 radius, SHENG_COLOR fill)
+{
+    sheng_surf_round_rect(s, x, y, w, h, radius, 0, fill, fill);
 }
 
 VOID sheng_ui_draw_pill(SHENG_GFX *gfx, const SHENG_UI_STATE *ui)
 {
-    UINT32 py;
-    if (!gfx || !ui) {
+    char text[48] = "Booting in ";
+    SHENG_SURFACE *s;
+    INT32 w, h, inset, track_h, track_w, track_y, text_w;
+    if (!gfx || !ui || ui->view != SHENG_VIEW_MAIN ||
+        !sheng_gfx_begin_region(gfx, ui->pill_w, ui->pill_h, MD_SURFACE)) {
         return;
     }
-    py = (ui->view == SHENG_VIEW_MAIN)
-        ? ui->pill_y
-        : (ui->gen_header_y + (ui->header_h > ui->pill_h ? (ui->header_h - ui->pill_h) / 2U : 0U));
+    s = &gfx->surface;
+    w = (INT32)ui->pill_w;
+    h = (INT32)ui->pill_h;
+    inset = ui->compact_mode ? 30 : 64;
+    track_h = ui->compact_mode ? 4 : 8;
+    track_w = w - 2 * inset;
+    track_y = h - (ui->compact_mode ? 13 : 24);
 
-    if (!sheng_gfx_begin_region(gfx, ui->pill_w, ui->pill_h, SHENG_COL_BG)) {
-        return;
+    solid(s, 0, 0, w, h, (INT32)ui->pill_radius, MD_CONTAINER_HIGH);
+    if (ui->countdown_active) {
+        ui_strcat_u32(text, sizeof(text), ui->countdown_secs);
+        ui_strcat(text, sizeof(text), "s");
+        solid(s, inset, track_y, track_w, track_h, track_h / 2, MD_OUTLINE);
+        if (ui->countdown_secs && ui->countdown_total_secs) {
+            UINT32 secs = ui->countdown_secs > ui->countdown_total_secs
+                        ? ui->countdown_total_secs : ui->countdown_secs;
+            INT32 fill_w = (INT32)((UINT64)(UINT32)track_w * secs / ui->countdown_total_secs);
+            solid(s, inset, track_y, fill_w < track_h ? track_h : fill_w,
+                  track_h, track_h / 2, MD_PRIMARY);
+        }
+    } else {
+        ui_strcpy(text, sizeof(text), "Auto-boot paused");
     }
-    paint_pill_into_surface(&gfx->surface, ui, 0, 0);
-    sheng_gfx_commit_region(gfx, ui->pill_x, py);
+    text_w = (INT32)sheng_font_measure(ui->font_body, text, 0);
+    label(s, (w - text_w) / 2, 0, text_w + 2, ui->countdown_active ? track_y : h,
+          text, ui->font_body, MD_ON_SURFACE);
+    sheng_gfx_commit_region(gfx, ui->pill_x, ui->pill_y);
 }
 
-/* [Hero Card Renderer (Side-by-Side NixOS & Android)] */
-static VOID draw_hero_card(SHENG_GFX *gfx, const SHENG_UI_STATE *ui, UINT32 idx)
+static VOID draw_header(SHENG_GFX *gfx, const SHENG_UI_STATE *ui)
 {
-    const SHENG_UI_CARD *card = &ui->cards[idx];
-    BOOLEAN sel = (idx == ui->selected) ? TRUE : FALSE;
-    BOOLEAN is_nix = (card->style == SHENG_CARD_STYLE_HERO_NIXOS) ? TRUE : FALSE;
-    UINT32 w = ui->hero_w;
-    UINT32 h = ui->hero_h;
-    SHENG_COLOR top_c;
-    SHENG_COLOR bot_c;
-    SHENG_COLOR border_c;
-    SHENG_COLOR sheen_c;
-    SHENG_COLOR glow_c;
-    SHENG_COLOR title_c;
-    SHENG_COLOR sub_c;
-    SHENG_COLOR tag_bg;
-    SHENG_COLOR tag_bd;
-    SHENG_COLOR tag_fg;
-    UINT8 sheen_a;
-    UINT8 glow_a;
-    UINT8 logo_op;
-    INT32 bw;
-    INT32 cx = (INT32)(w / 2U);
-    INT32 logo_y;
-    INT32 glow_r;
-    INT32 title_y;
-    INT32 sub_y;
-    INT32 tag_y;
-    INT32 tag_h;
-    INT32 tag_w;
-    INT32 tag_track = ui->compact_mode ? 2 : 3;
-    UINT32 tw;
-
-    if (!sheng_gfx_begin_region(gfx, w, h, SHENG_COL_BG)) {
+    BOOLEAN main = ui->view == SHENG_VIEW_MAIN;
+    char context[64] = "Xiaomi Pad 6S Pro 12.4";
+    INT32 head_h = (INT32)ui->header_h;
+    INT32 context_h = ui->compact_mode ? 30 : 58;
+    INT32 width = (INT32)ui->panel_w - (INT32)(main ? ui->pill_w : ui->back_pill_w) - 12;
+    if (!sheng_gfx_begin_region(gfx, ui->panel_w, ui->header_h, MD_SURFACE)) {
         return;
     }
-
-    if (sel) {
-        if (is_nix) {
-            top_c = SHENG_COL_NIX_TOP;
-            bot_c = SHENG_COL_NIX_BOT;
-            border_c = SHENG_COL_NIX_BORDER;
-            sheen_c = SHENG_COL_NIX_SHEEN;
-            glow_c = SHENG_COL_NIX_GLOW;
-            sub_c = SHENG_COL_NIX_SUB_SEL;
-            tag_bg = SHENG_COL_NIX_TAG_BG;
-            tag_bd = SHENG_COL_NIX_TAG_BORDER;
-            tag_fg = SHENG_COL_NIX_BORDER;
+    if (!main) {
+        ui_strcpy(context, sizeof(context), "NixOS  \xC2\xB7  ");
+        if (ui->gen_total_pages > 1U) {
+            ui_strcat(context, sizeof(context), "Page ");
+            ui_strcat_u32(context, sizeof(context), ui->gen_page + 1U);
+            ui_strcat(context, sizeof(context), " of ");
+            ui_strcat_u32(context, sizeof(context), ui->gen_total_pages);
         } else {
-            top_c = SHENG_COL_AND_TOP;
-            bot_c = SHENG_COL_AND_BOT;
-            border_c = SHENG_COL_AND_BORDER;
-            sheen_c = SHENG_COL_AND_SHEEN;
-            glow_c = SHENG_COL_AND_GLOW;
-            sub_c = SHENG_COL_AND_SUB_SEL;
-            tag_bg = SHENG_COL_AND_TAG_BG;
-            tag_bd = SHENG_COL_AND_TAG_BORDER;
-            tag_fg = SHENG_COL_AND_BORDER;
-        }
-        title_c = SHENG_COL_TEXT_BRIGHT;
-        sheen_a = 90U;
-        glow_a = 108U;
-        logo_op = 255U;
-        bw = (INT32)ui->border_sel_w;
-    } else {
-        top_c = SHENG_COL_HERO_IDLE;
-        bot_c = SHENG_COL_HERO_IDLE;
-        border_c = SHENG_COL_HERO_IDLE_BORDER;
-        sheen_c = SHENG_COL_HERO_IDLE_BORDER;
-        glow_c = is_nix ? SHENG_COL_NIX_GLOW : SHENG_COL_AND_GLOW;
-        title_c = SHENG_COL_TEXT_NORMAL;
-        sub_c = SHENG_COL_EYEBROW;
-        tag_bg = SHENG_COL_TAG_IDLE_BG;
-        tag_bd = SHENG_COL_TAG_IDLE_BORDER;
-        tag_fg = SHENG_COL_TAG_IDLE_TEXT;
-        sheen_a = 24U;
-        glow_a = 28U;
-        logo_op = 215U;
-        bw = (INT32)ui->border_norm_w;
-    }
-
-    sheng_surf_round_rect_grad(
-        &gfx->surface,
-        0,
-        0,
-        (INT32)w,
-        (INT32)h,
-        (INT32)ui->hero_radius,
-        bw,
-        top_c,
-        bot_c,
-        border_c,
-        sheen_c,
-        sheen_a);
-
-    /* Subtle ambient radial halo centered behind the OS emblem. */
-    logo_y = (INT32)(h * 19U / 100U);
-    glow_r = (INT32)(ui->logo_size * 115U / 100U);
-    sheng_surf_radial_glow(
-        &gfx->surface,
-        cx,
-        logo_y + (INT32)(ui->logo_size / 2U),
-        glow_r,
-        glow_c,
-        glow_a);
-
-    /* 4x supersampled OS logo. */
-    if (is_nix) {
-        sheng_surf_alpha_mask_scaled(
-            &gfx->surface,
-            cx - (INT32)(ui->logo_size / 2U),
-            logo_y,
-            ui->logo_size,
-            ui->logo_size,
-            SHENG_ICON_NIXOS_DEEP,
-            SHENG_LOGO_SIZE,
-            SHENG_LOGO_SIZE,
-            SHENG_COL_NIX_LOGO_DEEP,
-            logo_op);
-        sheng_surf_alpha_mask_scaled(
-            &gfx->surface,
-            cx - (INT32)(ui->logo_size / 2U),
-            logo_y,
-            ui->logo_size,
-            ui->logo_size,
-            SHENG_ICON_NIXOS_LIGHT,
-            SHENG_LOGO_SIZE,
-            SHENG_LOGO_SIZE,
-            SHENG_COL_NIX_LOGO_LIGHT,
-            logo_op);
-    } else {
-        sheng_surf_alpha_mask_scaled(
-            &gfx->surface,
-            cx - (INT32)(ui->logo_size / 2U),
-            logo_y,
-            ui->logo_size,
-            ui->logo_size,
-            SHENG_ICON_ANDROID,
-            SHENG_LOGO_SIZE,
-            SHENG_LOGO_SIZE,
-            SHENG_COL_AND_LOGO,
-            logo_op);
-    }
-
-    /* Display OS Title */
-    {
-        INT32 max_text_w = (INT32)w - 80;
-        title_y = logo_y + (INT32)ui->logo_size + (ui->compact_mode ? 26 : 48);
-        if (max_text_w > 0) {
-            tw = sheng_font_measure(ui->font_display, card->title, 0);
-            if (tw > (UINT32)max_text_w) {
-                tw = (UINT32)max_text_w;
-            }
-            sheng_surf_draw_inter(
-                &gfx->surface,
-                cx - (INT32)(tw / 2U),
-                title_y,
-                card->title,
-                ui->font_display,
-                0,
-                title_c,
-                max_text_w);
-        }
-
-        /* Subtitle */
-        sub_y = title_y + (INT32)SHENG_FONT_BANKS[ui->font_display].line_height + (ui->compact_mode ? 8 : 14);
-        if (max_text_w > 0) {
-            tw = sheng_font_measure(ui->font_body, card->subtitle, 0);
-            if (tw > (UINT32)max_text_w) {
-                tw = (UINT32)max_text_w;
-            }
-            sheng_surf_draw_inter(
-                &gfx->surface,
-                cx - (INT32)(tw / 2U),
-                sub_y,
-                card->subtitle,
-                ui->font_body,
-                0,
-                sub_c,
-                max_text_w);
+            ui_strcat_u32(context, sizeof(context), ui->gen_total_count);
+            ui_strcat(context, sizeof(context), ui->gen_total_count == 1U ? " entry" : " entries");
         }
     }
-
-    /* Bottom refined tag capsule */
-    if (card->badge[0] != '\0') {
-        UINT32 btw = sheng_font_measure(ui->font_caption, card->badge, tag_track);
-        INT32 pad_x = ui->compact_mode ? 18 : 28;
-        tag_h = ui->compact_mode ? 38 : 50;
-        tag_w = (INT32)btw + 2 * pad_x;
-        tag_y = (INT32)h - tag_h - (ui->compact_mode ? 36 : 74);
-
-        sheng_surf_round_rect(
-            &gfx->surface,
-            cx - tag_w / 2,
-            tag_y,
-            tag_w,
-            tag_h,
-            tag_h / 2,
-            sel ? 2 : 1,
-            tag_bg,
-            tag_bd);
-        if (tag_w > 12) {
-            sheng_surf_draw_inter(
-                &gfx->surface,
-                cx - (INT32)(btw / 2U),
-                sheng_font_cap_y(ui->font_caption, tag_y, tag_h),
-                card->badge,
-                ui->font_caption,
-                tag_track,
-                tag_fg,
-                tag_w - 12);
-        }
+    label(&gfx->surface, 0, 0, width, context_h, context, ui->font_caption, MD_PRIMARY);
+    label(&gfx->surface, 0, context_h, width, head_h - context_h,
+          main ? "Choose a system" : "Generations", ui->font_display, MD_ON_SURFACE);
+    sheng_gfx_commit_region(gfx, ui->panel_x, main ? ui->header_y : ui->gen_header_y);
+    if (main) {
+        sheng_ui_draw_pill(gfx, ui);
     }
-
-    sheng_gfx_commit_region(gfx, (UINT32)ui->card_rects[idx].x, (UINT32)ui->card_rects[idx].y);
 }
 
-/* [Utility Dock / Back Pill / Pagination Capsule Renderer] */
-static VOID draw_capsule_button(SHENG_GFX *gfx, const SHENG_UI_STATE *ui, UINT32 idx)
+/* 焦点环与按压缩进留在卡片热区内，单次重绘即可擦除旧状态。 */
+static VOID card_surface(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 idx,
+                         INT32 radius, SHENG_COLOR idle)
+{
+    INT32 w = (INT32)s->width;
+    INT32 h = (INT32)s->height;
+    INT32 ring = (INT32)ui->border_sel_w;
+    INT32 inset = 0;
+    SHENG_COLOR fill = idle;
+    if (idx == ui->selected) {
+        fill = ui->pressed ? MD_PRESSED : MD_PRIMARY;
+        if (ui->keyboard_focus) {
+            sheng_surf_round_rect(s, 0, 0, w, h, radius, ring, MD_SURFACE, MD_PRIMARY);
+            inset = ring * 2;
+        } else if (ui->pressed) {
+            inset = ring;
+        }
+    }
+    solid(s, inset, inset, w - 2 * inset, h - 2 * inset, radius - inset, fill);
+}
+
+static VOID draw_hero(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 idx)
 {
     const SHENG_UI_CARD *card = &ui->cards[idx];
-    const SHENG_RECT *r = &ui->card_rects[idx];
-    BOOLEAN sel = (idx == ui->selected) ? TRUE : FALSE;
+    BOOLEAN selected = idx == ui->selected;
+    BOOLEAN nix = card->style == SHENG_CARD_STYLE_HERO_NIXOS;
+    INT32 w = (INT32)s->width;
+    INT32 h = (INT32)s->height;
+    INT32 pad = ui->compact_mode ? 30 : 76;
+    INT32 emblem = (INT32)ui->logo_size;
+    INT32 badge_h = ui->compact_mode ? 34 : 64;
+    INT32 badge_pad = ui->compact_mode ? 13 : 24;
+    INT32 badge_w = (INT32)sheng_font_measure(ui->font_caption, card->badge, 0) + 2 * badge_pad;
+    INT32 badge_x = w - pad - badge_w;
+    INT32 arrow = ui->compact_mode ? 42 : 96;
+    INT32 arrow_x = w - pad - arrow;
+    INT32 arrow_y = h - pad - arrow;
+    INT32 title_h = ui->compact_mode ? 56 : 142;
+    INT32 subtitle_h = ui->compact_mode ? 32 : 60;
+    INT32 subtitle_y = h - pad - subtitle_h;
+    INT32 text_w = arrow_x - 2 * pad;
+    SHENG_COLOR fg = selected ? MD_ON_PRIMARY : MD_ON_SURFACE;
+    SHENG_COLOR secondary = selected ? MD_PRIMARY_CONTAINER : MD_ON_VARIANT;
+    SHENG_COLOR accent = selected ? MD_ON_PRIMARY : (nix ? MD_PRIMARY : MD_TERTIARY);
+    SHENG_COLOR tag = selected ? MD_ON_PRIMARY : MD_CONTAINER_HIGH;
+
+    card_surface(s, ui, idx, (INT32)ui->hero_radius, MD_CONTAINER);
+    icon_mask(s, pad, pad, emblem, nix ? SHENG_ICON_PACKAGE : SHENG_ICON_TABLET,
+              SHENG_LOGO_SIZE, accent);
+    if (badge_x > pad + emblem) {
+        solid(s, badge_x, pad, badge_w, badge_h, badge_h / 2, tag);
+        label(s, badge_x + badge_pad, pad, badge_w - badge_pad, badge_h, card->badge,
+              ui->font_caption, selected ? MD_ON_PRIMARY_CONTAINER : MD_ON_SURFACE);
+    }
+    label(s, pad, subtitle_y - title_h, text_w, title_h, card->title, ui->font_display, fg);
+    label(s, pad, subtitle_y, text_w, subtitle_h, card->subtitle, ui->font_body, secondary);
+
+    solid(s, arrow_x, arrow_y, arrow, arrow, arrow / 2, tag);
+    icon_mask(s, arrow_x + arrow / 4, arrow_y + arrow / 4, arrow / 2,
+              SHENG_ICON_FORWARD, SHENG_DOCK_ICON_SIZE,
+              selected ? MD_ON_PRIMARY_CONTAINER : MD_ON_SURFACE);
+}
+
+static VOID draw_button(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 idx)
+{
+    const SHENG_UI_CARD *card = &ui->cards[idx];
     const UINT8 *icon = lookup_dock_icon(card->icon_id);
-    UINT32 w = (UINT32)r->w;
-    UINT32 h = (UINT32)r->h;
-    INT32 rad = (card->style == SHENG_CARD_STYLE_BACK_PILL)
-        ? (INT32)ui->pill_radius
-        : (INT32)ui->dock_radius;
-    SHENG_COLOR top_c = sel ? SHENG_COL_DOCK_SEL_TOP : SHENG_COL_DOCK_IDLE;
-    SHENG_COLOR bot_c = sel ? SHENG_COL_DOCK_SEL_BOT : SHENG_COL_DOCK_IDLE;
-    SHENG_COLOR border_c = sel ? SHENG_COL_NIX_BORDER : SHENG_COL_DOCK_IDLE_BORDER;
-    SHENG_COLOR sheen_c = sel ? SHENG_COL_NIX_SHEEN : SHENG_COL_DOCK_IDLE_BORDER;
-    SHENG_COLOR icon_c = sel ? SHENG_COL_NIX_LOGO_LIGHT : SHENG_COL_DOCK_ICON_IDLE;
-    SHENG_COLOR text_c = sel ? SHENG_COL_TEXT_BRIGHT : SHENG_COL_DOCK_TEXT_IDLE;
-    UINT32 tw;
-    INT32 icon_gap = ui->compact_mode ? 12 : 16;
-    INT32 content_w;
-    INT32 start_x;
-    INT32 text_x;
-
-    if (!sheng_gfx_begin_region(gfx, w, h, SHENG_COL_BG)) {
-        return;
-    }
-
-    sheng_surf_round_rect_grad(
-        &gfx->surface,
-        0,
-        0,
-        (INT32)w,
-        (INT32)h,
-        rad,
-        sel ? (INT32)ui->border_sel_w : (INT32)ui->border_norm_w,
-        top_c,
-        bot_c,
-        border_c,
-        sheen_c,
-        sel ? 70U : 16U);
-
-    tw = sheng_font_measure(ui->font_body, card->title, 0);
+    INT32 w = (INT32)s->width;
+    INT32 h = (INT32)s->height;
+    INT32 size = (INT32)ui->dock_icon_size;
+    INT32 gap = ui->compact_mode ? 12 : 22;
+    INT32 content = (INT32)sheng_font_measure(ui->font_body, card->title, 0);
+    SHENG_COLOR fg = idx == ui->selected ? MD_ON_PRIMARY : MD_ON_SURFACE;
     if (icon) {
-        content_w = (INT32)ui->dock_icon_size + icon_gap + (INT32)tw;
-        start_x = ((INT32)w - content_w) / 2;
-        if (start_x < 16) start_x = 16;
-        sheng_surf_alpha_mask_scaled(
-            &gfx->surface,
-            start_x,
-            ((INT32)h - (INT32)ui->dock_icon_size) / 2,
-            ui->dock_icon_size,
-            ui->dock_icon_size,
-            icon,
-            SHENG_DOCK_ICON_SIZE,
-            SHENG_DOCK_ICON_SIZE,
-            icon_c,
-            255U);
-        text_x = start_x + (INT32)ui->dock_icon_size + icon_gap;
-    } else {
-        text_x = ((INT32)w - (INT32)tw) / 2;
-        if (text_x < 16) text_x = 16;
+        content += size + gap;
     }
-
-    {
-        INT32 text_max_w = (INT32)w - text_x - 16;
-        if (text_max_w > 0) {
-            sheng_surf_draw_inter(
-                &gfx->surface,
-                text_x,
-                sheng_font_cap_y(ui->font_body, 0, (INT32)h),
-                card->title,
-                ui->font_body,
-                0,
-                text_c,
-                text_max_w);
-        }
+    INT32 x = (w - content) / 2;
+    if (x < 12) {
+        x = 12;
     }
-
-    sheng_gfx_commit_region(gfx, (UINT32)r->x, (UINT32)r->y);
+    card_surface(s, ui, idx, h / 2, MD_CONTAINER_HIGH);
+    if (icon) {
+        icon_mask(s, x, (h - size) / 2, size, icon, SHENG_DOCK_ICON_SIZE,
+                  idx == ui->selected ? MD_ON_PRIMARY : MD_PRIMARY);
+        x += size + gap;
+    }
+    label(s, x, 0, w - x - 8, h, card->title, ui->font_body, fg);
 }
 
-/* [Generations Subpage Row Renderer] */
-static VOID draw_gen_row_card(SHENG_GFX *gfx, const SHENG_UI_STATE *ui, UINT32 idx)
+static VOID draw_row(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 idx)
 {
     const SHENG_UI_CARD *card = &ui->cards[idx];
-    const SHENG_RECT *r = &ui->card_rects[idx];
-    BOOLEAN sel = (idx == ui->selected) ? TRUE : FALSE;
-    UINT32 w = (UINT32)r->w;
-    UINT32 h = (UINT32)r->h;
-    SHENG_COLOR top_c = sel ? SHENG_COL_NIX_TOP : SHENG_COL_HERO_IDLE;
-    SHENG_COLOR bot_c = sel ? SHENG_COL_NIX_BOT : SHENG_COL_HERO_IDLE;
-    SHENG_COLOR border_c = sel ? SHENG_COL_NIX_BORDER : SHENG_COL_HERO_IDLE_BORDER;
-    SHENG_COLOR sheen_c = sel ? SHENG_COL_NIX_SHEEN : SHENG_COL_HERO_IDLE_BORDER;
-    SHENG_COLOR title_c = sel ? SHENG_COL_TEXT_BRIGHT : SHENG_COL_TEXT_NORMAL;
-    SHENG_COLOR sub_c = sel ? SHENG_COL_NIX_SUB_SEL : SHENG_COL_EYEBROW;
-    INT32 pad_x = ui->compact_mode ? 24 : 36;
-    INT32 tag_w;
-    INT32 tag_h = ui->compact_mode ? 34 : 46;
-    INT32 text_x;
-    INT32 right_bound = (INT32)w - pad_x;
-    INT32 title_y;
-    INT32 sub_y;
-    INT32 total_text_h;
+    BOOLEAN sel = idx == ui->selected;
+    INT32 w = (INT32)s->width;
+    INT32 h = (INT32)s->height;
+    INT32 pad = ui->compact_mode ? 26 : 54;
+    INT32 arrow = (INT32)ui->dock_icon_size;
+    INT32 right = w - pad - arrow;
+    INT32 line_h = ui->compact_mode ? 36 : 74;
+    INT32 sub_h = ui->compact_mode ? 24 : 48;
+    INT32 top = (h - line_h - sub_h) / 2;
+    SHENG_COLOR fg = sel ? MD_ON_PRIMARY : MD_ON_SURFACE;
 
-    if (!sheng_gfx_begin_region(gfx, w, h, SHENG_COL_BG)) {
-        return;
-    }
-
-    sheng_surf_round_rect_grad(
-        &gfx->surface,
-        0,
-        0,
-        (INT32)w,
-        (INT32)h,
-        (INT32)ui->gen_row_radius,
-        sel ? (INT32)ui->border_sel_w : (INT32)ui->border_norm_w,
-        top_c,
-        bot_c,
-        border_c,
-        sheen_c,
-        sel ? 75U : 18U);
-
-    /* Left GEN / BASE pill */
-    {
-        INT32 track = ui->compact_mode ? 1 : 2;
-        UINT32 btw = sheng_font_measure(ui->font_caption, card->badge, track);
-        INT32 bpad = ui->compact_mode ? 14 : 20;
-        SHENG_COLOR tbg = sel ? SHENG_COL_NIX_TAG_BG : SHENG_COL_TAG_IDLE_BG;
-        SHENG_COLOR tbd = sel ? SHENG_COL_NIX_TAG_BORDER : SHENG_COL_TAG_IDLE_BORDER;
-        SHENG_COLOR tfg = sel ? SHENG_COL_NIX_BORDER : SHENG_COL_TAG_IDLE_TEXT;
-
-        tag_w = (INT32)btw + 2 * bpad;
-        if (tag_w < (ui->compact_mode ? 84 : 116)) {
-            tag_w = ui->compact_mode ? 84 : 116;
-        }
-        sheng_surf_round_rect(
-            &gfx->surface,
-            pad_x,
-            ((INT32)h - tag_h) / 2,
-            tag_w,
-            tag_h,
-            tag_h / 2,
-            1,
-            tbg,
-            tbd);
-        sheng_surf_draw_inter(
-            &gfx->surface,
-            pad_x + (tag_w - (INT32)btw) / 2,
-            sheng_font_cap_y(ui->font_caption, ((INT32)h - tag_h) / 2, tag_h),
-            card->badge,
-            ui->font_caption,
-            track,
-            tfg,
-            tag_w - 8);
-    }
-
-    /* Right ACTIVE badge for default generation */
+    card_surface(s, ui, idx, (INT32)ui->gen_row_radius, MD_CONTAINER);
+    icon_mask(s, right, (h - arrow) / 2, arrow, SHENG_ICON_FORWARD, SHENG_DOCK_ICON_SIZE,
+              sel ? MD_ON_PRIMARY : MD_ON_VARIANT);
     if (card->is_active_gen) {
-        const char *act_label = "ACTIVE";
-        INT32 track = ui->compact_mode ? 1 : 2;
-        UINT32 atw = sheng_font_measure(ui->font_caption, act_label, track);
-        INT32 dot_r = ui->compact_mode ? 4 : 5;
-        INT32 apad = ui->compact_mode ? 16 : 22;
-        INT32 aw = (INT32)atw + dot_r * 2 + 12 + 2 * apad;
-        INT32 ah = tag_h;
-        INT32 ax = right_bound - aw;
-        INT32 ay = ((INT32)h - ah) / 2;
-
-        sheng_surf_round_rect(
-            &gfx->surface,
-            ax,
-            ay,
-            aw,
-            ah,
-            ah / 2,
-            1,
-            SHENG_COL_AND_TAG_BG,
-            SHENG_COL_AND_TAG_BORDER);
-        sheng_surf_circle(
-            &gfx->surface,
-            ax + apad + dot_r,
-            ay + ah / 2,
-            dot_r,
-            SHENG_COL_AND_BORDER);
-        sheng_surf_draw_inter(
-            &gfx->surface,
-            ax + apad + dot_r * 2 + 12,
-            sheng_font_cap_y(ui->font_caption, ay, ah),
-            act_label,
-            ui->font_caption,
-            track,
-            SHENG_COL_AND_BORDER,
-            aw - 16);
-        right_bound = ax - 24;
+        INT32 bh = ui->compact_mode ? 32 : 60;
+        INT32 bp = ui->compact_mode ? 12 : 24;
+        INT32 bw = (INT32)sheng_font_measure(ui->font_caption, "Default", 0) + 2 * bp;
+        right -= bw + pad;
+        solid(s, right, (h - bh) / 2, bw, bh, bh / 2, MD_SECONDARY);
+        label(s, right + bp, (h - bh) / 2, bw - bp, bh, "Default",
+              ui->font_caption, MD_ON_SECONDARY);
     }
-
-    /* Middle title + subtitle */
-    text_x = pad_x + tag_w + (ui->compact_mode ? 20 : 30);
-    total_text_h = (INT32)SHENG_FONT_BANKS[ui->font_title].line_height +
-                   (INT32)SHENG_FONT_BANKS[ui->font_caption].line_height +
-                   (ui->compact_mode ? 4 : 8);
-    title_y = ((INT32)h - total_text_h) / 2;
-    sub_y = title_y + (INT32)SHENG_FONT_BANKS[ui->font_title].line_height + (ui->compact_mode ? 4 : 8);
-
-    {
-        INT32 text_max_w = right_bound - text_x;
-        if (text_max_w > 0) {
-            sheng_surf_draw_inter(&gfx->surface, text_x, title_y, card->title,
-                                  ui->font_title, 0, title_c, text_max_w);
-            sheng_surf_draw_inter(&gfx->surface, text_x, sub_y, card->subtitle,
-                                  ui->font_caption, 0, sub_c, text_max_w);
-        }
-    }
-
-    sheng_gfx_commit_region(gfx, (UINT32)r->x, (UINT32)r->y);
+    label(s, pad, top, right - 2 * pad, line_h, card->title, ui->font_title, fg);
+    label(s, pad, top + line_h, right - 2 * pad, sub_h, card->subtitle, ui->font_caption,
+          sel ? MD_PRIMARY_CONTAINER : MD_ON_VARIANT);
 }
 
 VOID sheng_ui_draw_card(SHENG_GFX *gfx, const SHENG_UI_STATE *ui, UINT32 idx)
 {
+    const SHENG_RECT *r;
     if (!gfx || !ui || idx >= ui->card_count) {
+        return;
+    }
+    r = &ui->card_rects[idx];
+    if (!sheng_gfx_begin_region(gfx, (UINT32)r->w, (UINT32)r->h, MD_SURFACE)) {
         return;
     }
     switch (ui->cards[idx].style) {
     case SHENG_CARD_STYLE_HERO_NIXOS:
     case SHENG_CARD_STYLE_HERO_ANDROID:
-        draw_hero_card(gfx, ui, idx);
-        break;
-    case SHENG_CARD_STYLE_DOCK:
-    case SHENG_CARD_STYLE_GEN_PAGER:
-    case SHENG_CARD_STYLE_BACK_PILL:
-        draw_capsule_button(gfx, ui, idx);
+        draw_hero(&gfx->surface, ui, idx);
         break;
     case SHENG_CARD_STYLE_GEN_ROW:
-        draw_gen_row_card(gfx, ui, idx);
+        draw_row(&gfx->surface, ui, idx);
+        break;
+    default:
+        draw_button(&gfx->surface, ui, idx);
         break;
     }
+    sheng_gfx_commit_region(gfx, (UINT32)r->x, (UINT32)r->y);
 }
 
-/* [Quiet Footer / Status Pill] */
+static INT32 draw_key_hint(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, INT32 x,
+                           const char *key, const char *action)
+{
+    INT32 h = ui->compact_mode ? 32 : 60;
+    INT32 y = ((INT32)s->height - h) / 2;
+    INT32 gap = ui->compact_mode ? 12 : 20;
+    INT32 key_w = (INT32)sheng_font_measure(ui->font_caption, key, 0) + gap * 2;
+    sheng_surf_round_rect(s, x, y, key_w, h, h / 4, ui->compact_mode ? 1 : 2,
+                          MD_SURFACE, MD_OUTLINE);
+    label(s, x + gap, y, key_w - gap, h, key, ui->font_caption, MD_ON_SURFACE);
+    x += key_w + gap;
+    label(s, x, y, (INT32)s->width - x, h, action, ui->font_caption, MD_ON_VARIANT);
+    return x + (INT32)sheng_font_measure(ui->font_caption, action, 0) + gap * 3;
+}
+
 VOID sheng_ui_draw_footer(SHENG_GFX *gfx, const SHENG_UI_STATE *ui)
 {
-    UINT32 fy;
-    if (!gfx || !ui) {
+    if (!gfx || !ui ||
+        !sheng_gfx_begin_region(gfx, ui->panel_w, ui->footer_h, MD_SURFACE)) {
         return;
     }
-    fy = (ui->view == SHENG_VIEW_MAIN)
-        ? ui->footer_y
-        : (ui->gen_pager_y + ui->gen_pager_h + (ui->compact_mode ? 20U : 36U));
-
-    if (!sheng_gfx_begin_region(gfx, ui->panel_w, ui->footer_h, SHENG_COL_BG)) {
-        return;
-    }
-
-    if (ui->status_msg[0] != '\0') {
-        SHENG_COLOR bg = ui->status_is_error ? SHENG_COL_ERR_BG : SHENG_COL_PILL_BG;
-        SHENG_COLOR bd = ui->status_is_error ? SHENG_COL_ERR_BORDER : SHENG_COL_PILL_BORDER_ACT;
-        SHENG_COLOR fg = ui->status_is_error ? SHENG_COL_ERR_TEXT : SHENG_COL_NIX_BORDER;
-        UINT32 tw = sheng_font_measure(ui->font_caption, ui->status_msg, 0);
-        INT32 pw = (INT32)tw + (ui->compact_mode ? 48 : 72);
-        INT32 ph = (INT32)ui->footer_h - 8;
-        INT32 px;
-
-        if (pw > (INT32)ui->panel_w) {
-            pw = (INT32)ui->panel_w;
-        }
-        px = ((INT32)ui->panel_w - pw) / 2;
-
-        sheng_surf_round_rect(
-            &gfx->surface,
-            px,
-            4,
-            pw,
-            ph,
-            ph / 2,
-            (INT32)ui->border_norm_w,
-            bg,
-            bd);
-        INT32 status_max_w = pw - 24;
-        if (status_max_w > 0) {
-            UINT32 draw_tw = (tw > (UINT32)status_max_w) ? (UINT32)status_max_w : tw;
-            sheng_surf_draw_inter(
-                &gfx->surface,
-                px + (pw - (INT32)draw_tw) / 2,
-                sheng_font_cap_y(ui->font_caption, 4, ph),
-                ui->status_msg,
-                ui->font_caption,
-                0,
-                fg,
-                status_max_w);
-        }
+    SHENG_SURFACE *s = &gfx->surface;
+    INT32 w = (INT32)s->width;
+    INT32 h = (INT32)s->height;
+    if (ui->status_msg[0]) {
+        solid(s, 0, 0, w, h, h / 3, ui->status_is_error ? MD_ERROR_CONTAINER : MD_CONTAINER_HIGH);
+        label(s, h / 2, 0, w - h, h, ui->status_msg, ui->font_caption,
+              ui->status_is_error ? MD_ON_ERROR_CONTAINER : MD_ON_SURFACE);
     } else {
-        const char *hint = "Tap to select   \xC2\xB7   Volume +/- navigate   \xC2\xB7   Power confirm";
-        INT32 hint_max_w = (INT32)ui->panel_w - 16;
-        if (hint_max_w > 0) {
-            UINT32 tw = sheng_font_measure(ui->font_caption, hint, 0);
-            if (tw > (UINT32)hint_max_w) {
-                tw = (UINT32)hint_max_w;
-            }
-            INT32 tx = ((INT32)ui->panel_w - (INT32)tw) / 2;
-            sheng_surf_draw_inter(
-                &gfx->surface,
-                tx,
-                sheng_font_cap_y(ui->font_caption, 0, (INT32)ui->footer_h),
-                hint,
-                ui->font_caption,
-                0,
-                SHENG_COL_FOOTER_QUIET,
-                hint_max_w);
+        INT32 x = draw_key_hint(s, ui, 0, "Volume +/-", "Navigate");
+        x = draw_key_hint(s, ui, x, "Power", "Confirm");
+        const char *hint = "Tap to open";
+        INT32 hint_w = (INT32)sheng_font_measure(ui->font_caption, hint, 0);
+        if (ui->touch_available && w - hint_w >= x) {
+            label(s, w - hint_w, 0, hint_w, h, hint, ui->font_caption, MD_ON_VARIANT);
         }
     }
-
-    sheng_gfx_commit_region(gfx, ui->panel_x, fy);
+    sheng_gfx_commit_region(gfx, ui->panel_x, ui->view == SHENG_VIEW_MAIN ? ui->footer_y : ui->gen_footer_y);
 }
 
 VOID sheng_ui_draw_full(SHENG_GFX *gfx, const SHENG_UI_STATE *ui)
 {
-    UINT32 i;
     if (!gfx || !ui) {
         return;
     }
-
-    /* Clear screen to pure black before laying out full view switch (no SetMode/ClearScreen). */
-    sheng_gfx_fill_screen(gfx, SHENG_COL_BG);
+    sheng_gfx_fill_screen(gfx, MD_SURFACE);
     draw_header(gfx, ui);
-
-    for (i = 0; i < ui->card_count; i++) {
+    for (UINT32 i = 0; i < ui->card_count; i++) {
         sheng_ui_draw_card(gfx, ui, i);
     }
-
     sheng_ui_draw_footer(gfx, ui);
 }

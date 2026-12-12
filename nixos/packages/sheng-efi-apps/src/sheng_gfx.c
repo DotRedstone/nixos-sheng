@@ -1,5 +1,5 @@
 /*
- * Pure-integer 8-bit anti-aliased Obsidian Glass graphics renderer.
+ * Pure-integer 8-bit anti-aliased GOP graphics renderer.
  * Supports smooth vertical micro-gradients, top specular glass highlights,
  * radial glow halos, 4x4 antialiased rounded corners, baked 4x vector icons,
  * and baked Inter proportional anti-aliased fonts with zero FP/NEON usage.
@@ -333,7 +333,7 @@ VOID sheng_surf_round_rect_grad(
     draw_corner_aa_grad(s, x,         y + h - r, r, bw, FALSE, TRUE,  y, h, fill_top, fill_bot, border);
     draw_corner_aa_grad(s, x + w - r, y + h - r, r, bw, TRUE,  TRUE,  y, h, fill_top, fill_bot, border);
 
-    /* Subtle Obsidian Glass top inner highlight rim fading across 2px under top border. */
+    /* Optional top inner highlight fading across 2px under top border. */
     if (sheen_alpha > 0 && w > 2 * r + 8) {
         INT32 sx0 = x + r;
         INT32 sx1 = x + w - r;

@@ -1,9 +1,9 @@
 # ---
 # Module: Sheng UEFI M2 Graphical Boot UI Package
-# Description: Builds the Obsidian Glass high-DPI graphical UEFI boot shell (sheng-boot-ui.efi) with baked anti-aliased Inter fonts and 4x vector icons.
+# Description: 构建含预栅格化 Inter 字体与图标的深色 Material 3 EFI 引导菜单。
 # Scope: Package
 # Notes:
-# - Bakes Inter.ttc 8-bit coverage masks and 4x supersampled NixOS/Android/dock icons at build time with zero runtime dependencies.
+# - Bakes Inter.ttc 8-bit coverage masks and 4x supersampled interface icons at build time with zero runtime dependencies.
 # - Deployed under /EFI/sheng/sheng-boot-ui.efi with manifest.sha256; never replaces /EFI/BOOT/BOOTAA64.EFI.
 # - Never invokes SetMode(), ClearScreen(), or ConOut->OutputString(); enforces pure integer AArch64 codegen (zero FP/NEON) and non-recursive memcpy/memset.
 # ---
@@ -47,8 +47,8 @@ assert "ShengOneShotTarget".encode("utf-16le") in data, "missing ShengOneShotTar
 assert "LoaderEntryOneShot".encode("utf-16le") in data, "missing LoaderEntryOneShot variable name"
 assert "\\EFI\\BOOT\\BOOTAA64.EFI".encode("utf-16le") in data, "missing BOOTAA64.EFI chainload path"
 assert b"sheng_next=android-a\n" in data, "missing nested NEXT.ENV Android A fallback payload"
-assert b"Sheng Boot" in data, "missing Sheng Boot UI heading"
-assert b"XIAOMI PAD 6S PRO" in data, "missing eyebrow label"
+assert b"Choose a system" in data, "missing system menu heading"
+assert b"Generations" in data, "missing generation menu"
 ' "$efi_out"
   '';
 }

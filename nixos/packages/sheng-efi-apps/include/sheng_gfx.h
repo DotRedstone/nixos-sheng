@@ -1,8 +1,4 @@
-/*
- * Obsidian Glass high-DPI UEFI graphics & dirty-rectangle Blt surface engine.
- * Pure integer math (zero FP/NEON), 8-bit alpha blending for baked Inter fonts
- * and 4x supersampled vector icons, vertical micro-gradients, and radial halos.
- */
+/* 整数抗锯齿图形、字形掩模和局部 GOP Blt 接口。 */
 #ifndef SHENG_GFX_H
 #define SHENG_GFX_H
 
@@ -23,65 +19,23 @@ static inline SHENG_COLOR sheng_rgb(UINT8 r, UINT8 g, UINT8 b)
     return c;
 }
 
-/* [Obsidian Glass Palette] */
-#define SHENG_COL_BG                sheng_rgb(0, 0, 0)
-#define SHENG_COL_EYEBROW           sheng_rgb(110, 123, 140)  /* #6E7B8C */
-#define SHENG_COL_HEADING           sheng_rgb(244, 247, 251)  /* #F4F7FB */
-
-/* Top Countdown Pill */
-#define SHENG_COL_PILL_BG           sheng_rgb(14, 20, 29)     /* #0E141D */
-#define SHENG_COL_PILL_BORDER       sheng_rgb(34, 46, 62)     /* #222E3E */
-#define SHENG_COL_PILL_BORDER_ACT   sheng_rgb(48, 72, 102)
-#define SHENG_COL_PILL_TRACK        sheng_rgb(26, 37, 53)
-
-/* Unselected Hero & List Cards */
-#define SHENG_COL_HERO_IDLE         sheng_rgb(11, 15, 22)     /* #0B0F16 */
-#define SHENG_COL_HERO_IDLE_BORDER  sheng_rgb(29, 38, 52)     /* #1D2634 */
-
-/* NixOS Hero Selected (Obsidian Ice Blue) */
-#define SHENG_COL_NIX_TOP           sheng_rgb(20, 34, 54)     /* #142236 */
-#define SHENG_COL_NIX_BOT           sheng_rgb(13, 22, 36)     /* #0D1624 */
-#define SHENG_COL_NIX_BORDER        sheng_rgb(114, 180, 236)  /* #72B4EC */
-#define SHENG_COL_NIX_SHEEN         sheng_rgb(140, 198, 245)
-#define SHENG_COL_NIX_GLOW          sheng_rgb(46, 98, 158)
-#define SHENG_COL_NIX_LOGO_LIGHT    sheng_rgb(126, 186, 228)  /* #7EBAE4 */
-#define SHENG_COL_NIX_LOGO_DEEP     sheng_rgb(82, 119, 195)   /* #5277C3 */
-#define SHENG_COL_NIX_SUB_SEL       sheng_rgb(156, 184, 214)
-#define SHENG_COL_NIX_TAG_BG        sheng_rgb(22, 43, 68)
-#define SHENG_COL_NIX_TAG_BORDER    sheng_rgb(72, 126, 180)
-
-/* Android Hero Selected (Obsidian Mint Emerald) */
-#define SHENG_COL_AND_TOP           sheng_rgb(16, 38, 32)     /* #102620 */
-#define SHENG_COL_AND_BOT           sheng_rgb(11, 24, 21)     /* #0B1815 */
-#define SHENG_COL_AND_BORDER        sheng_rgb(130, 214, 184)  /* #82D6B8 */
-#define SHENG_COL_AND_SHEEN         sheng_rgb(150, 226, 198)
-#define SHENG_COL_AND_GLOW          sheng_rgb(36, 118, 94)
-#define SHENG_COL_AND_LOGO          sheng_rgb(130, 214, 184)  /* #82D6B8 */
-#define SHENG_COL_AND_SUB_SEL       sheng_rgb(154, 200, 184)
-#define SHENG_COL_AND_TAG_BG        sheng_rgb(18, 48, 40)
-#define SHENG_COL_AND_TAG_BORDER    sheng_rgb(76, 156, 130)
-
-/* Utility Dock */
-#define SHENG_COL_DOCK_IDLE         sheng_rgb(11, 15, 21)     /* #0B0F15 */
-#define SHENG_COL_DOCK_IDLE_BORDER  sheng_rgb(27, 35, 48)     /* #1B2330 */
-#define SHENG_COL_DOCK_SEL_TOP      sheng_rgb(22, 34, 51)
-#define SHENG_COL_DOCK_SEL_BOT      sheng_rgb(14, 22, 34)
-#define SHENG_COL_DOCK_ICON_IDLE    sheng_rgb(126, 140, 158)
-#define SHENG_COL_DOCK_TEXT_IDLE    sheng_rgb(186, 198, 214)
-
-/* Neutral Typography & Badges */
-#define SHENG_COL_TEXT_BRIGHT       sheng_rgb(244, 247, 251)  /* #F4F7FB */
-#define SHENG_COL_TEXT_NORMAL       sheng_rgb(218, 226, 236)
-#define SHENG_COL_TEXT_MUTED        sheng_rgb(122, 136, 154)
-#define SHENG_COL_FOOTER_QUIET      sheng_rgb(94, 107, 124)   /* #5E6B7C */
-#define SHENG_COL_TAG_IDLE_BG       sheng_rgb(17, 24, 34)
-#define SHENG_COL_TAG_IDLE_BORDER   sheng_rgb(36, 48, 66)
-#define SHENG_COL_TAG_IDLE_TEXT     sheng_rgb(128, 142, 160)
-
-/* Error & Status Toast */
-#define SHENG_COL_ERR_BG            sheng_rgb(44, 16, 22)
-#define SHENG_COL_ERR_BORDER        sheng_rgb(204, 80, 96)
-#define SHENG_COL_ERR_TEXT          sheng_rgb(248, 192, 198)
+/* 深色主题的 Material 色彩角色。 */
+#define MD_SURFACE                sheng_rgb(0x17, 0x15, 0x1d)
+#define MD_CONTAINER              sheng_rgb(0x29, 0x26, 0x31)
+#define MD_CONTAINER_HIGH         sheng_rgb(0x36, 0x32, 0x3f)
+#define MD_ON_SURFACE             sheng_rgb(0xf1, 0xed, 0xf5)
+#define MD_ON_VARIANT             sheng_rgb(0xcc, 0xc5, 0xd2)
+#define MD_PRIMARY                sheng_rgb(0xd4, 0xba, 0xff)
+#define MD_ON_PRIMARY             sheng_rgb(0x35, 0x14, 0x5c)
+#define MD_PRIMARY_CONTAINER      sheng_rgb(0x4b, 0x30, 0x65)
+#define MD_ON_PRIMARY_CONTAINER   sheng_rgb(0xef, 0xdc, 0xff)
+#define MD_SECONDARY              sheng_rgb(0xe2, 0xbb, 0xce)
+#define MD_ON_SECONDARY           sheng_rgb(0x43, 0x23, 0x36)
+#define MD_TERTIARY               sheng_rgb(0xff, 0xb9, 0x93)
+#define MD_OUTLINE                sheng_rgb(0x93, 0x8b, 0x9c)
+#define MD_PRESSED                sheng_rgb(0xbc, 0xa2, 0xdb)
+#define MD_ERROR_CONTAINER        sheng_rgb(0x64, 0x26, 0x34)
+#define MD_ON_ERROR_CONTAINER     sheng_rgb(0xff, 0xda, 0xdf)
 
 /* [Local Composition Surface (reusable dirty-region buffer)] */
 typedef struct {

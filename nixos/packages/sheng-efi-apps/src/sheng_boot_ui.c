@@ -697,6 +697,23 @@ static BOOLEAN execute_card(
     return FALSE;
 }
 
+/* 选择、按压和按键焦点分别更新；拖出原热区时撤销按压反馈。 */
+static VOID update_focus(SHENG_GFX *gfx, SHENG_UI_STATE *ui, UINT32 next,
+                         BOOLEAN keyboard, BOOLEAN pressed)
+{
+    UINT32 prev = ui->selected;
+    if (prev == next && ui->pressed == pressed && ui->keyboard_focus == keyboard) {
+        return;
+    }
+    ui->selected = next;
+    ui->pressed = pressed;
+    ui->keyboard_focus = keyboard;
+    if (prev != next) {
+        sheng_ui_draw_card(gfx, ui, prev);
+    }
+    sheng_ui_draw_card(gfx, ui, next);
+}
+
 /* [UEFI Application Entry Point] */
 EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
 {
@@ -802,7 +819,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     gfx.commit_fn = gop_commit_rect;
     gfx.fill_fn = gop_fill_rect;
 
-    /* 6. Paint Obsidian Glass UI once via GOP Blt (zero white flash, zero ClearScreen). */
+    /* 6. 通过 GOP Blt 绘制首帧。 */
     sheng_ui_draw_full(&gfx, &ui);
 
     /* 7. Main event loop: local dirty-rect Blt updates only. */
@@ -848,24 +865,20 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                 sheng_ui_draw_footer(&gfx, &ui);
             }
 
-            if (ev.action == SHENG_ACTION_UP && ui.card_count > 1U) {
-                UINT32 prev = ui.selected;
-                ui.selected = (ui.selected + ui.card_count - 1U) % ui.card_count;
-                sheng_ui_draw_card(&gfx, &ui, prev);
-                sheng_ui_draw_card(&gfx, &ui, ui.selected);
-            } else if (ev.action == SHENG_ACTION_DOWN && ui.card_count > 1U) {
-                UINT32 prev = ui.selected;
-                ui.selected = (ui.selected + 1U) % ui.card_count;
-                sheng_ui_draw_card(&gfx, &ui, prev);
-                sheng_ui_draw_card(&gfx, &ui, ui.selected);
-            } else if (ev.action == SHENG_ACTION_CONFIRM) {
-                touch_down_card = -1;
+            touch_down_card = -1;
+            UINT32 next = ui.selected;
+            if (ev.action == SHENG_ACTION_UP) {
+                next = (next + ui.card_count - 1U) % ui.card_count;
+            } else if (ev.action == SHENG_ACTION_DOWN) {
+                next = (next + 1U) % ui.card_count;
+            }
+            update_focus(&gfx, &ui, next, TRUE, FALSE);
+            if (ev.action == SHENG_ACTION_CONFIRM) {
                 if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                  ui.selected, &exit_status)) {
                     return exit_status;
                 }
             } else if (ev.action == SHENG_ACTION_BACK && ui.view == SHENG_VIEW_GENERATIONS) {
-                touch_down_card = -1;
                 ui.view = SHENG_VIEW_MAIN;
                 ui.selected = 2U;
                 sheng_ui_build_cards(&ui, &catalog);
@@ -886,47 +899,23 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                     set_status_msg(&ui, "", FALSE);
                     sheng_ui_draw_footer(&gfx, &ui);
                 }
-                if ((UINT32)hit != ui.selected) {
-                    UINT32 prev = ui.selected;
-                    ui.selected = (UINT32)hit;
-                    sheng_ui_draw_card(&gfx, &ui, prev);
-                    sheng_ui_draw_card(&gfx, &ui, ui.selected);
-                }
+                update_focus(&gfx, &ui, (UINT32)hit, FALSE, TRUE);
             }
-        } else if (ev.type == SHENG_INPUT_TOUCH_MOVE && ev.touch_mapped) {
-            INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
-            if (touch_down_card >= 0 && hit >= 0 && (UINT32)hit != ui.selected) {
-                UINT32 prev = ui.selected;
-                ui.selected = (UINT32)hit;
-                sheng_ui_draw_card(&gfx, &ui, prev);
-                sheng_ui_draw_card(&gfx, &ui, ui.selected);
-            }
-        } else if (ev.type == SHENG_INPUT_TOUCH_UP && ev.touch_mapped) {
-            INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
-            if (hit >= 0 && touch_down_card >= 0 && hit == touch_down_card) {
-                if (ui.countdown_active) {
-                    ui.countdown_active = FALSE;
-                    if (ui.view == SHENG_VIEW_MAIN) {
-                        sheng_ui_draw_pill(&gfx, &ui);
-                    }
-                }
-                if (ui.status_msg[0] != '\0') {
-                    set_status_msg(&ui, "", FALSE);
-                    sheng_ui_draw_footer(&gfx, &ui);
-                }
-                if ((UINT32)hit != ui.selected) {
-                    UINT32 prev = ui.selected;
-                    ui.selected = (UINT32)hit;
-                    sheng_ui_draw_card(&gfx, &ui, prev);
-                    sheng_ui_draw_card(&gfx, &ui, ui.selected);
-                }
-                touch_down_card = -1;
-                if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
-                                 (UINT32)hit, &exit_status)) {
-                    return exit_status;
-                }
-            }
+        } else if (ev.type == SHENG_INPUT_TOUCH_MOVE && touch_down_card >= 0) {
+            INTN hit = ev.touch_mapped
+                ? sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y) : -1;
+            UINT32 next = hit >= 0 ? (UINT32)hit : ui.selected;
+            update_focus(&gfx, &ui, next, FALSE, hit == touch_down_card);
+        } else if (ev.type == SHENG_INPUT_TOUCH_UP && touch_down_card >= 0) {
+            INTN hit = ev.touch_mapped
+                ? sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y) : -1;
+            BOOLEAN confirm = hit == touch_down_card;
             touch_down_card = -1;
+            update_focus(&gfx, &ui, confirm ? (UINT32)hit : ui.selected, FALSE, FALSE);
+            if (confirm && execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
+                                        (UINT32)hit, &exit_status)) {
+                return exit_status;
+            }
         }
     }
 }
