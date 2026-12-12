@@ -42,7 +42,7 @@ and U-Boot drivers/i2c/geni_i2c.c:
  obj-$(CONFIG_ROCKCHIP_SFC) += rockchip_sfc.o
 --- /dev/null
 +++ b/drivers/spi/spi-geni-qcom.c
-@@ -0,0 +1,666 @@
+@@ -0,0 +1,673 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Qualcomm GENI QUPv3 FIFO-mode SPI controller driver
@@ -128,6 +128,7 @@ and U-Boot drivers/i2c/geni_i2c.c:
 +	bool cs_asserted;
 +	bool fifo_disabled;
 +	bool clocks_enabled;
++	bool broken;
 +};
 +
 +static void geni_spi_setup_m_cmd(struct geni_spi_priv *priv, u32 cmd, u32 params)
@@ -238,10 +239,13 @@ and U-Boot drivers/i2c/geni_i2c.c:
 +		status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
 +		if (status & M_CMD_ABORT_EN) {
 +			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
-+			break;
++			goto cleanup;
 +		}
 +		udelay(10);
 +	}
++
++	priv->broken = true;
++	log_err("geni-spi: CANCEL and ABORT both timed out; marking SE broken\n");
 +
 +cleanup:
 +	geni_spi_drain_rx_fifo(priv);
@@ -489,6 +493,9 @@ and U-Boot drivers/i2c/geni_i2c.c:
 +	u32 m_cmd = 0, m_params = 0;
 +	ulong start;
 +	bool err = false;
++
++	if (priv->broken)
++		return -EIO;
 +
 +	if (!bitlen) {
 +		if ((flags & SPI_XFER_END) && priv->cs_asserted)

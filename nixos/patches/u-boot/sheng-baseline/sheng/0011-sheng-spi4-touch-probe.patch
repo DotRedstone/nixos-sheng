@@ -15,8 +15,8 @@ Add the diagnostic command `sheng_touch_probe` to:
   by default (page select + SPI read), with an explicit `--reset` option
   for SPI-only soft reset (0x1FB43E = 0x69) if needed.
 - Support `--save` and `--auto-log` to capture the full probe transcript
-  and write it to `linux-boot:/SHENG/TOUCH-PROBE.TXT` for headless
-  validation without interactive serial access.
+  and write it to `linux-boot:/SHENG/TOUCH.TXT` for headless validation
+  without interactive serial access.
 
 --- a/arch/arm/dts/sm8550-xiaomi-sheng-u-boot.dtsi
 +++ b/arch/arm/dts/sm8550-xiaomi-sheng-u-boot.dtsi
@@ -85,7 +85,7 @@ Add the diagnostic command `sheng_touch_probe` to:
  obj-$(CONFIG_CMD_SMBIOS) += smbios.o
 --- /dev/null
 +++ b/cmd/sheng_touch_probe.c
-@@ -0,0 +1,527 @@
+@@ -0,0 +1,552 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Read-only diagnostic probe for Qualcomm GENI SPI4 + Novatek NT36532E
@@ -120,7 +120,7 @@ Add the diagnostic command `sheng_touch_probe` to:
 +#define SHENG_TOUCH_MAX_HZ		19200000U
 +#define SHENG_TOUCH_LOG_CAP		8192U
 +#define SHENG_TOUCH_LOG_DIR		"/SHENG"
-+#define SHENG_TOUCH_LOG_PATH		"/SHENG/TOUCH-PROBE.TXT"
++#define SHENG_TOUCH_LOG_PATH		"/SHENG/TOUCH.TXT"
 +
 +#define NVT_SPI_WRITE_MASK(a)		((u8)((a) | 0x80U))
 +#define NVT_SPI_READ_MASK(a)		((u8)((a) & 0x7fU))
@@ -257,7 +257,7 @@ Add the diagnostic command `sheng_touch_probe` to:
 +}
 +
 +static int nvt_read_chip_id(struct spi_slave *slave, bool do_spi_soft_reset,
-+			    u8 id[NVT_ID_LEN])
++			    u32 spi_rd_fast_addr, u8 id[NVT_ID_LEN])
 +{
 +	int ret;
 +
@@ -270,6 +270,13 @@ Add the diagnostic command `sheng_touch_probe` to:
 +		if (ret)
 +			return ret;
 +		mdelay(5);
++
++		/* Match Linux nvt_bootloader_reset(): disable SPI_RD_FAST if configured. */
++		if (spi_rd_fast_addr) {
++			ret = nvt_write_addr(slave, spi_rd_fast_addr, 0x00);
++			if (ret)
++				return ret;
++		}
 +
 +		ret = nvt_set_page(slave, NVT_CHIP_VER_TRIM_ADDR);
 +		if (ret)
@@ -368,6 +375,8 @@ Add the diagnostic command `sheng_touch_probe` to:
 +{
 +	struct udevice *bus = NULL;
 +	struct spi_slave *slave = NULL;
++	ofnode ts_node;
++	u32 spi_rd_fast_addr = 0;
 +	u8 id[NVT_ID_LEN] = { 0 };
 +	u8 enb_casc = 0;
 +	bool is_nt36532, is_nt36532e;
@@ -400,7 +409,17 @@ Add the diagnostic command `sheng_touch_probe` to:
 +	sheng_touch_dump_geni_regs(log, bus, dump_full_regs);
 +	sheng_touch_dump_irq_gpio(log, bus);
 +
-+	ret = nvt_read_chip_id(slave, do_spi_soft_reset, id);
++	ts_node = dev_read_subnode(bus, "touchscreen@0");
++	if (ofnode_valid(ts_node))
++		spi_rd_fast_addr = ofnode_read_u32_default(ts_node,
++							   "novatek,spi-rd-fast-addr",
++							   0);
++	if (do_spi_soft_reset)
++		probe_printf(log, "spi_rd_fast_addr=%#06x%s\n",
++			     spi_rd_fast_addr,
++			     spi_rd_fast_addr ? " (will write 0x00)" : " (not set in DT)");
++
++	ret = nvt_read_chip_id(slave, do_spi_soft_reset, spi_rd_fast_addr, id);
 +	if (ret) {
 +		phys_addr_t base = dev_read_addr(bus);
 +
@@ -448,7 +467,10 @@ Add the diagnostic command `sheng_touch_probe` to:
 +	int devnum;
 +
 +	if (env_dev && *env_dev && env_part && *env_part) {
-+		snprintf(dev_part, size, "%s:%s", env_dev, env_part);
++		int n = snprintf(dev_part, size, "%s:%s", env_dev, env_part);
++
++		if (n < 0 || (size_t)n >= size)
++			return -ENOSPC;
 +		return 0;
 +	}
 +
@@ -465,7 +487,10 @@ Add the diagnostic command `sheng_touch_probe` to:
 +			if (part_get_info(desc, p, &info))
 +				continue;
 +			if (!strcmp((const char *)info.name, "linux-boot")) {
-+				snprintf(dev_part, size, "%d:%x", devnum, p);
++				int n = snprintf(dev_part, size, "%d:%x", devnum, p);
++
++				if (n < 0 || (size_t)n >= size)
++					return -ENOSPC;
 +				return 0;
 +			}
 +		}
@@ -610,6 +635,6 @@ Add the diagnostic command `sheng_touch_probe` to:
 +	   "[freq_hz] [--reset] [--save] [--auto-log]\n"
 +	   "  freq_hz    : SPI clock in Hz (default 1000000, max 19200000)\n"
 +	   "  --reset    : issue SPI-only bootloader reset (0x1FB43E=0x69) before ID read\n"
-+	   "  --save     : save output to linux-boot:/SHENG/TOUCH-PROBE.TXT\n"
++	   "  --save     : save output to linux-boot:/SHENG/TOUCH.TXT\n"
 +	   "  --auto-log : run 1 MHz RO + 19.2 MHz RO (+ SPI-only reset if needed) and save"
 +);

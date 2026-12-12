@@ -7,8 +7,10 @@ Reading GENI_FW_REVISION_RO in geni_se_of_to_plat() before enabling
 clocks can trigger a synchronous bus hang during EVT_LAST_STAGE_INIT.
 
 Move the child FW-revision scan from of_to_plat() into probe(), enable
-the wrapper's DT clocks via clk_enable_bulk() first, and enable each
-enabled child's "se" clock before reading its GENI_FW_REVISION_RO.
+the wrapper's DT clocks via clk_enable_bulk() first (skipping the SE
+scan with a warning rather than failing probe if AHB clocks cannot be
+enabled), and require each enabled child's "se" clock to be acquired
+and enabled before reading its GENI_FW_REVISION_RO.
 
 --- a/drivers/misc/qcom_geni.c
 +++ b/drivers/misc/qcom_geni.c
@@ -28,7 +30,7 @@ enabled child's "se" clock before reading its GENI_FW_REVISION_RO.
  };
  
  /**
-@@ -395,19 +397,55 @@ int qcom_geni_load_firmware(phys_addr_t qup_base,
+@@ -395,19 +397,58 @@ int qcom_geni_load_firmware(phys_addr_t qup_base,
  static int geni_se_of_to_plat(struct udevice *dev)
  {
 +	struct geni_se_plat *plat = dev_get_plat(dev);
@@ -52,13 +54,13 @@ enabled child's "se" clock before reading its GENI_FW_REVISION_RO.
 +	if (!ret && plat->clks.count) {
 +		ret = clk_enable_bulk(&plat->clks);
 +		if (ret) {
-+			dev_err(dev, "Failed to enable wrapper clocks: %d\n", ret);
-+			return ret;
++			dev_warn(dev, "failed to enable QUP AHB clocks: %d\n", ret);
++			return 0;
 +		}
 +		udelay(10);
 +	} else if (ret && ret != -ENOENT && ret != -ENOTSUPP) {
-+		dev_err(dev, "Failed to get wrapper clocks: %d\n", ret);
-+		return ret;
++		dev_warn(dev, "failed to get QUP AHB clocks: %d\n", ret);
++		return 0;
 +	}
 +
  	dev_for_each_subnode(child, dev) {
@@ -71,20 +73,23 @@ enabled child's "se" clock before reading its GENI_FW_REVISION_RO.
  			continue;
  
 +		ret = clk_get_by_name_nodev(child, "se", &se_clk);
-+		if (!ret) {
-+			ret = clk_enable(&se_clk);
-+			if (ret) {
-+				dev_warn(dev, "Skip %s: se clk enable failed: %d\n",
-+					 ofnode_get_name(child), ret);
-+				continue;
-+			}
-+			udelay(10);
++		if (ret) {
++			dev_warn(dev, "Skip %s: se clk unavailable: %d\n",
++				 ofnode_get_name(child), ret);
++			continue;
 +		}
++		ret = clk_enable(&se_clk);
++		if (ret) {
++			dev_warn(dev, "Skip %s: se clk enable failed: %d\n",
++				 ofnode_get_name(child), ret);
++			continue;
++		}
++		udelay(10);
 +
  		proto = readl(res.start + GENI_FW_REVISION_RO);
  		proto &= FW_REV_PROTOCOL_MSK;
  		proto >>= FW_REV_PROTOCOL_SHFT;
-@@ -575,6 +613,7 @@ U_BOOT_DRIVER(geni_se_qup) = {
+@@ -575,6 +617,7 @@ U_BOOT_DRIVER(geni_se_qup) = {
  	.id = UCLASS_MISC,
  	.of_match = geni_ids,
  	.of_to_plat = geni_se_of_to_plat,
