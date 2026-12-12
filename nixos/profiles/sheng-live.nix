@@ -25,6 +25,7 @@
     gnome-console
     iw
     nautilus
+    (callPackage ../packages/sheng-install-preview.nix { })
   ];
 
   services.openssh.enable = false;

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=Install Plan Preview
+Comment=Inspect a read-only Sheng installation plan
+Exec=sheng-install-preview
+Icon=drive-harddisk
+Terminal=false
+Categories=System;

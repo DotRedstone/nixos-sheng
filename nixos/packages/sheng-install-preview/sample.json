@@ -1,0 +1,21 @@
+{
+  "version": 1,
+  "source": "synthetic",
+  "disk": {
+    "model": "Xiaomi Pad 6S Pro 12.4",
+    "label": "Example internal UFS · sheng",
+    "size_bytes": 274877906944
+  },
+  "regions": [
+    {"label": "GPT metadata", "start_bytes": 0, "size_bytes": 1048576, "kind": "reserved"},
+    {"label": "boot_a", "start_bytes": 1048576, "size_bytes": 201326592, "kind": "protected"},
+    {"label": "boot_b", "start_bytes": 202375168, "size_bytes": 201326592, "kind": "protected"},
+    {"label": "super", "start_bytes": 403701760, "size_bytes": 12884901888, "kind": "protected"},
+    {"label": "userdata", "start_bytes": 13288603648, "size_bytes": 192331907072, "kind": "protected"},
+    {"label": "linux-boot", "start_bytes": 205620510720, "size_bytes": 536870912, "kind": "protected"},
+    {"label": "linux-live", "start_bytes": 206157381632, "size_bytes": 8589934592, "kind": "protected"},
+    {"label": "linux", "start_bytes": 214747316224, "size_bytes": 25769803776, "kind": "linux", "effect": "replace"},
+    {"label": "Unallocated space", "start_bytes": 240517120000, "size_bytes": 34359738368, "kind": "free"},
+    {"label": "Backup GPT metadata", "start_bytes": 274876858368, "size_bytes": 1048576, "kind": "reserved"}
+  ]
+}

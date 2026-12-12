@@ -326,6 +326,9 @@
         usbLive = true;
         extraModules = [ ./profiles/sheng-live.nix ./profiles/sheng-usb-live.nix ];
       };
+      shengInstallPreview = pkgs.callPackage ./packages/sheng-install-preview.nix { };
+      liveHasInstallPreview = cfg:
+        builtins.any (package: package.outPath == shengInstallPreview.outPath) cfg.environment.systemPackages;
       usbLiveConfigMatches = let
         cfg = mobileUsbLiveEval.config;
         device = "/dev/disk/by-partuuid/${usbLiveIdentity.partition}";
@@ -336,6 +339,7 @@
         && cfg.mobile.boot.stage-1.bootConfig.bootFileSystems."/".device == device
         && cfg.mobile.generatedFilesystems.rootfs.label == "linux-live-usb"
         && cfg.mobile.generatedFilesystems.rootfs.ext4.partitionID == usbLiveIdentity.filesystem
+        && liveHasInstallPreview cfg
         && !cfg.mobile.boot.stage-1.usb.enable;
       shengUsbLive = assert usbLiveConfigMatches; pkgs.callPackage ./packages/sheng-usb-live.nix {
         inherit sourceRevision;
@@ -427,6 +431,7 @@
         arm64LiveMedia = arm64LiveMediaFor system;
         shengUsbLiveBundle = shengUsbLive.bundle;
         shengUsbLiveImage = shengUsbLive.image;
+        inherit shengInstallPreview;
         # RAM-only storage recovery. It is an Android boot image for boot_b
         # testing, not a rootfs or a release artifact.
         shengUbootStorageRecoveryBootimg =
@@ -440,6 +445,9 @@
         '';
       };
 
+      packages.x86_64-linux.shengInstallPreview =
+        let hostPkgs = import nixpkgs { system = "x86_64-linux"; };
+        in hostPkgs.callPackage ./packages/sheng-install-preview.nix { };
       packages.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
       packages.x86_64-linux.arm64LiveMedia = arm64LiveMediaFor "x86_64-linux";
       packages.x86_64-linux.shengUbootEfiShengDtsPreflight = ubootShengDtsPreflightFor "x86_64-linux";
@@ -474,6 +482,7 @@
         in
           assert rootMatches mobileLiveEval "linux-live";
           assert builtins.all (evaluation: rootMatches evaluation "linux") ordinary;
+          assert liveHasInstallPreview mobileLiveEval.config;
           assert builtins.elem "video" mobileLiveEval.config.users.users.live.extraGroups;
           assert builtins.elem "rfkill" mobileLiveEval.config.boot.kernelModules;
           pkgs.runCommand "sheng-live-config-check" {} ''
