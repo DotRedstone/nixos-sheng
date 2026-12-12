@@ -50,7 +50,7 @@ drivers/dma/qcom/gpi.c:
  obj-$(CONFIG_ROCKCHIP_SFC) += rockchip_sfc.o
 --- /dev/null
 +++ b/drivers/spi/spi-geni-qcom.c
-@@ -0,0 +1,1697 @@
+@@ -0,0 +1,1701 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Qualcomm GENI QUPv3 SPI controller driver (FIFO + polling GPI DMA)
@@ -867,7 +867,11 @@ drivers/dma/qcom/gpi.c:
 +	phys_addr_t rx_db_reg = gpi->ee_base + GPII_n_CH_k_DOORBELL_0_OFFS(n, GPI_RX_CHAN);
 +	bool tx_done = false, rx_done = false;
 +	int xfer_err = 0;
-+	ulong start;
++	ulong start, timeout_ms;
++	uint eff_hz = priv->speed_hz ? priv->speed_hz : 1000000U;
++
++	timeout_ms = ((ulong)len * 8000UL) / eff_hz;
++	timeout_ms = max_t(ulong, GENI_SPI_TIMEOUT_MS, timeout_ms * 4UL + 200UL);
 +
 +	if (need_rx) {
 +		size_t rx_alloc = ALIGN(len, ARCH_DMA_MINALIGN);
@@ -968,7 +972,7 @@ drivers/dma/qcom/gpi.c:
 +
 +	/* Poll GPII Event Ring for TX (and RX if duplex) completion. */
 +	start = get_timer(0);
-+	while (get_timer(start) < GENI_SPI_TIMEOUT_MS) {
++	while (get_timer(start) < timeout_ms) {
 +		u32 type = readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n));
 +		u32 hw_rp_off;
 +		bool recycled = false;

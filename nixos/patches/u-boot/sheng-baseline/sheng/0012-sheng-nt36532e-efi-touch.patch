@@ -1,0 +1,1706 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] sheng: add NT36532E Cascade touch loader and UEFI EFI_ABSOLUTE_POINTER_PROTOCOL
+
+Add runtime Novatek NT36532E Cascade SRAM firmware loading and touch
+coordinate decoding for Xiaomi Pad 6S Pro 12.4 (sheng), and expose a
+standard UEFI 2.10 EFI_ABSOLUTE_POINTER_PROTOCOL for UEFI boot frontends
+such as sheng-boot-ui.efi:
+
+- Strictly preserves all hardware and licensing boundaries:
+  * Never touches TDDI panel reset gpio133 (uses SPI-only soft reset
+    0x1FB43E = 0x69 to preserve ABL flicker-free display handoff).
+  * Embeds zero proprietary Novatek firmware; loads /SHENG/NVTFW.BIN
+    on demand from the linux-boot FAT ESP and degrades silently to
+    3-button input if missing or invalid.
+  * Skips all touch initialization when sheng_charger_boot=1 so
+    off-mode charger boots remain fast and unaffected.
+  * Stops polling, cancels the periodic EFI timer, and releases SPI4
+    and gpio25 on EVT_SIGNAL_EXIT_BOOT_SERVICES before DM_FLAG_OS_PREPARE
+    tears down gpi_dma1, ensuring clean Linux NVT-ts-spi handoff.
+- Uses 19.2 MHz GPI DMA 63 KiB chunks matching linux-sheng
+  drivers/input/touchscreen/nt36532e/ (Cascade auto-copy, 3-byte HW CRC
+  bank, RESET_STATE_INIT/REK handshake, FW info readback, 0x117740
+  super-resolution coordinate decoding scaled to [0..abs_x_max] x
+  [0..abs_y_max] native landscape).
+- Installs EFI_ABSOLUTE_POINTER_PROTOCOL ({8D59D32B-C655-4AE9-9B15-F25904992A43})
+  with Reset(), GetState() (EFI_NOT_READY when idle), EVT_NOTIFY_WAIT
+  WaitForInput, 10 ms periodic polling timer, and a 4-entry event queue
+  that preserves fast DOWN+UP taps while coalescing MOVE updates.
+
+--- a/drivers/input/Kconfig
++++ b/drivers/input/Kconfig
+@@ -107,4 +107,13 @@ config TWL4030_INPUT
+ config TWL4030_INPUT
+ 	bool "Enable TWL4030 Input controller"
+ 	help
+ 	  Enable TWL4030 Input controller
++
++config SHENG_NT36532E_TOUCH
++	bool "Xiaomi Pad 6S Pro (sheng) Novatek NT36532E SPI4 touchscreen"
++	depends on DM_SPI && SPI_QCOM_GENI && DM_GPIO && FS_FAT
++	help
++	  Load Novatek NT36532E Cascade SRAM firmware on demand from
++	  linux-boot:/SHENG/NVTFW.BIN over Qualcomm GENI SPI4 (GPI DMA) and
++	  decode touch coordinates without touching TDDI panel reset gpio133.
++	  No proprietary firmware is embedded in U-Boot.
+--- a/drivers/input/Makefile
++++ b/drivers/input/Makefile
+@@ -15,4 +15,5 @@ obj-$(CONFIG_APPLE_SPI_KEYB) += apple_spi_kbd.o
+ obj-$(CONFIG_I8042_KEYB) += i8042.o
+ obj-$(CONFIG_TEGRA_KEYBOARD) += input.o tegra-kbc.o
+ obj-$(CONFIG_TWL4030_INPUT) += twl4030.o
++obj-$(CONFIG_SHENG_NT36532E_TOUCH) += sheng_nt36532e.o
+ endif
+--- a/include/efi_loader.h
++++ b/include/efi_loader.h
+@@ -687,6 +687,8 @@ int efi_disk_create_partitions(efi_handle_t parent, struct blk_desc *desc,
+ 			       const char *pdevname);
+ /* Called by bootefi to make GOP (graphical) interface available */
+ efi_status_t efi_gop_register(void);
++/* Called by efi_init_obj_list() to install Sheng NT36532E AbsolutePointer */
++efi_status_t efi_sheng_touch_register(void);
+ /* Called by bootefi to make the network interface available */
+ efi_status_t efi_net_register(struct udevice *dev);
+ efi_status_t efi_net_do_start(struct udevice *dev);
+--- a/lib/efi_loader/Kconfig
++++ b/lib/efi_loader/Kconfig
+@@ -469,6 +469,15 @@ config EFI_RNG_PROTOCOL
+ 	  Provide a EFI_RNG_PROTOCOL implementation using the hardware random
+ 	  number generator of the platform.
+ 
++config EFI_SHENG_ABSOLUTE_POINTER
++	bool "Sheng NT36532E EFI_ABSOLUTE_POINTER_PROTOCOL support"
++	depends on EFI_LOADER && SHENG_NT36532E_TOUCH
++	help
++	  Install a standard UEFI EFI_ABSOLUTE_POINTER_PROTOCOL backed by
++	  the Xiaomi Pad 6S Pro (sheng) Novatek NT36532E SPI4 touchscreen.
++	  Skipped during off-mode charger boot and gracefully omitted if
++	  /SHENG/NVTFW.BIN is absent from the linux-boot ESP.
++
+ config EFI_TCG2_PROTOCOL
+ 	bool "EFI_TCG2_PROTOCOL support"
+ 	default y
+--- a/lib/efi_loader/Makefile
++++ b/lib/efi_loader/Makefile
+@@ -60,6 +60,7 @@ obj-y += efi_watchdog.o
+ obj-y += efi_esrt.o
+ obj-$(CONFIG_VIDEO) += efi_gop.o
+ obj-$(CONFIG_BLK) += efi_disk.o
++obj-$(CONFIG_EFI_SHENG_ABSOLUTE_POINTER) += efi_sheng_touch.o
+ obj-$(CONFIG_NETDEVICES) += efi_net.o
+ obj-$(CONFIG_EFI_IP4_CONFIG2_PROTOCOL) += efi_ipconfig.o
+ obj-$(CONFIG_EFI_HTTP_PROTOCOL) += efi_http.o
+--- a/lib/efi_loader/efi_setup.c
++++ b/lib/efi_loader/efi_setup.c
+@@ -355,6 +355,11 @@ efi_status_t efi_init_obj_list(void)
+ 		if (ret != EFI_SUCCESS)
+ 			goto out;
+ 	}
++	if (IS_ENABLED(CONFIG_EFI_SHENG_ABSOLUTE_POINTER)) {
++		ret = efi_sheng_touch_register();
++		if (ret != EFI_SUCCESS)
++			goto out;
++	}
+ 	if (IS_ENABLED(CONFIG_NETDEVICES)) {
+ 		ret = efi_net_register(eth_get_dev());
+ 		if (ret != EFI_SUCCESS)
+--- /dev/null
++++ b/include/sheng_nt36532e.h
+@@ -0,0 +1,62 @@
++/* SPDX-License-Identifier: GPL-2.0 */
++/*
++ * Xiaomi Pad 6S Pro 12.4 (sheng) Novatek NT36532E SPI4 touchscreen interface
++ */
++#ifndef _SHENG_NT36532E_H
++#define _SHENG_NT36532E_H
++
++#include <linux/types.h>
++
++#define SHENG_NVT_FW_PATH		"/SHENG/NVTFW.BIN"
++#define SHENG_NVT_DEFAULT_MAX_X		3048U
++#define SHENG_NVT_DEFAULT_MAX_Y		2032U
++
++struct sheng_nvt_info {
++	u8 chip_id[6];
++	u8 enb_casc;
++	bool cascade;
++	bool cascade_2nd_hdr;
++	u32 partitions;
++	u32 fw_size;
++	u32 fw_write_size;
++	u8 fw_ver;
++	u8 x_num;
++	u8 y_num;
++	u16 abs_x_max;
++	u16 abs_y_max;
++	u16 nvt_pid;
++	u8 crc_reg;
++	bool crc_done;
++	bool ilm_crc_ok;
++	bool dlm_crc_ok;
++	u32 ilm_crc_bin;
++	u32 ilm_crc_res;
++	u32 dlm_crc_bin;
++	u32 dlm_crc_res;
++	ulong fat_read_ms;
++	ulong dl_ms;
++	ulong rek_ms;
++	ulong total_ms;
++};
++
++struct sheng_nvt_sample {
++	bool pressed;
++	u8 finger_cnt;
++	u16 x;
++	u16 y;
++	u32 x_super;
++	u32 y_super;
++	int irq_level;
++	u8 fw_state[6];
++	u8 raw_slot0[16];
++};
++
++int sheng_nvt_find_linux_boot_part(char *dev_part, size_t size);
++int sheng_nvt_init(struct sheng_nvt_info *info_out);
++int sheng_nvt_poll(struct sheng_nvt_sample *sample);
++int sheng_nvt_get_irq_level(void);
++void sheng_nvt_shutdown(void);
++bool sheng_nvt_is_ready(void);
++const struct sheng_nvt_info *sheng_nvt_get_info(void);
++
++#endif /* _SHENG_NT36532E_H */
+--- /dev/null
++++ b/drivers/input/sheng_nt36532e.c
+@@ -0,0 +1,995 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Novatek NT36532E Cascade SPI4 SRAM firmware loader and touch reader
++ * for Xiaomi Pad 6S Pro 12.4 (sheng).
++ *
++ * Reference: linux-sheng drivers/input/touchscreen/nt36532e/
++ *
++ * Safety boundaries:
++ * - Never touches TDDI panel reset gpio133 (preserves ABL display handoff).
++ * - Loads /SHENG/NVTFW.BIN on demand from linux-boot FAT ESP; no proprietary
++ *   firmware bytes are embedded in U-Boot.
++ */
++
++#include <asm-generic/gpio.h>
++#include <blk.h>
++#include <dm.h>
++#include <env.h>
++#include <errno.h>
++#include <fs.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <log.h>
++#include <malloc.h>
++#include <mapmem.h>
++#include <part.h>
++#include <sheng_nt36532e.h>
++#include <spi.h>
++#include <time.h>
++
++/* [SPI & Firmware Geometry] */
++#define NVT_SPI_BUS			4
++#define NVT_SPI_CS			0
++#define NVT_SPI_HZ			19200000U
++#define NVT_SPI_WRITE_MASK(a)		((u8)((a) | 0x80U))
++#define NVT_SPI_READ_MASK(a)		((u8)((a) & 0x7fU))
++#define NVT_DUMMY_BYTES			1U
++#define NVT_TRANSFER_LEN		(63U * 1024U)
++#define NVT_FW_MIN_SIZE			4096U
++#define NVT_FW_MAX_SIZE			(512U * 1024U)
++#define NVT_FLASH_SECTOR_SIZE		4096U
++#define NVT_FLASH_END_FLAG_LEN		3U
++#define NVT_MAX_PARTITIONS		64U
++
++/* [NT36532E Cascade Register Map (nt36xxx_mem_map.h)] */
++#define NVT_CHIP_VER_TRIM_ADDR		0x1fb104U
++#define NVT_ENB_CASC_ADDR		0x1fb12cU
++#define NVT_SWRST_SIF_ADDR		0x1fb43eU
++#define NVT_SWRST_BOOTLOADER_CMD	0x69U
++
++#define NVT_EVENT_BUF_ADDR_CASC		0x11c400U
++#define NVT_EVENT_BUF_ADDR_SINGLE	0x125800U
++#define NVT_POINT_PAGE_ADDR		0x117700U
++#define NVT_POINT_DATA_OFF		0x40U
++#define NVT_POINT_SLOT_STRIDE		0x4cU
++#define NVT_MAX_FINGER_NUM		10U
++#define NVT_POINT_DATA_LEN		(NVT_POINT_SLOT_STRIDE * NVT_MAX_FINGER_NUM)
++#define NVT_SUPER_RES_N			10U
++
++#define NVT_BOOT_RDY_ADDR		0x1fb50dU
++#define NVT_TX_AUTO_COPY_EN		0x1fc925U
++#define NVT_TX_AUTO_COPY_CMD		0x56U
++
++#define NVT_ILM_DES_ADDR		0x1fb528U
++#define NVT_ILM_LENGTH_ADDR		0x1fb518U
++#define NVT_G_ILM_CHECKSUM_ADDR		0x1fb500U
++#define NVT_R_ILM_CHECKSUM_ADDR		0x1fb520U
++
++#define NVT_DLM_DES_ADDR		0x1fb52cU
++#define NVT_DLM_LENGTH_ADDR		0x1fb530U
++#define NVT_G_DLM_CHECKSUM_ADDR		0x1fb504U
++#define NVT_R_DLM_CHECKSUM_ADDR		0x1fb524U
++
++#define NVT_BLD_ILM_DLM_CRC_ADDR	0x1fb533U
++
++#define NVT_EVENT_MAP_HOST_CMD		0x50U
++#define NVT_EVENT_MAP_RESET_COMPLETE	0x60U
++#define NVT_EVENT_MAP_FWINFO		0x78U
++
++#define NVT_RESET_STATE_INIT		0xa0U
++#define NVT_RESET_STATE_REK		0xa1U
++#define NVT_RESET_STATE_MAX		0xafU
++
++struct nvt_bin_map {
++	u32 bin_addr;
++	u32 sram_addr;
++	u32 size;
++	u32 crc;
++};
++
++struct sheng_nvt_ctx {
++	struct udevice *bus;
++	struct spi_slave *slave;
++	struct gpio_desc irq_gpio;
++	bool bus_claimed;
++	bool has_irq_gpio;
++	bool ready;
++	u32 event_buf_addr;
++	u32 spi_rd_fast_addr;
++	u8 *poll_tx;
++	u8 *poll_rx;
++	struct sheng_nvt_info info;
++};
++
++static struct sheng_nvt_ctx nvt_ctx;
++
++/* [SPI Helpers] */
++static u32 nvt_le32(const u8 *p)
++{
++	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) | ((u32)p[3] << 24);
++}
++
++static int nvt_spi_write_raw(struct spi_slave *slave, u8 *buf, size_t len)
++{
++	int retries;
++	int ret = -EIO;
++
++	if (!len)
++		return -EINVAL;
++
++	buf[0] = NVT_SPI_WRITE_MASK(buf[0]);
++	for (retries = 0; retries < 3; retries++) {
++		ret = spi_xfer(slave, (unsigned int)(len * 8), buf, NULL,
++			       SPI_XFER_BEGIN | SPI_XFER_END);
++		if (!ret)
++			return 0;
++	}
++
++	return ret;
++}
++
++static int nvt_spi_write_small(struct spi_slave *slave, const u8 *src, size_t len)
++{
++	u8 tx[16];
++
++	if (!len || len > sizeof(tx))
++		return -EINVAL;
++
++	memcpy(tx, src, len);
++	return nvt_spi_write_raw(slave, tx, len);
++}
++
++static int nvt_spi_read_small(struct spi_slave *slave, u8 reg_off, u8 *out,
++			      size_t data_len)
++{
++	u8 tx[64] = { 0 };
++	u8 rx[64] = { 0 };
++	size_t total = 1 + NVT_DUMMY_BYTES + data_len;
++	int retries;
++	int ret = -EIO;
++
++	if (!data_len || total > sizeof(tx))
++		return -EINVAL;
++
++	tx[0] = NVT_SPI_READ_MASK(reg_off);
++	for (retries = 0; retries < 3; retries++) {
++		ret = spi_xfer(slave, (unsigned int)(total * 8), tx, rx,
++			       SPI_XFER_BEGIN | SPI_XFER_END);
++		if (!ret) {
++			memcpy(out, &rx[1 + NVT_DUMMY_BYTES], data_len);
++			return 0;
++		}
++	}
++
++	return ret;
++}
++
++static int nvt_set_page(struct spi_slave *slave, u32 addr)
++{
++	u8 cmd[3];
++
++	cmd[0] = 0xff;
++	cmd[1] = (u8)((addr >> 15) & 0xff);
++	cmd[2] = (u8)((addr >> 7) & 0xff);
++
++	return nvt_spi_write_small(slave, cmd, sizeof(cmd));
++}
++
++static int nvt_write_addr(struct spi_slave *slave, u32 addr, u8 val)
++{
++	u8 cmd[2];
++	int ret;
++
++	ret = nvt_set_page(slave, addr);
++	if (ret)
++		return ret;
++
++	cmd[0] = (u8)(addr & 0x7f);
++	cmd[1] = val;
++	return nvt_spi_write_small(slave, cmd, sizeof(cmd));
++}
++
++static int nvt_read_u32(struct spi_slave *slave, u32 addr, u32 *val_out)
++{
++	u8 buf[4] = { 0 };
++	int ret;
++
++	ret = nvt_set_page(slave, addr);
++	if (ret)
++		return ret;
++
++	ret = nvt_spi_read_small(slave, (u8)(addr & 0x7f), buf, sizeof(buf));
++	if (ret)
++		return ret;
++
++	*val_out = nvt_le32(buf);
++	return 0;
++}
++
++static int nvt_bootloader_reset(struct sheng_nvt_ctx *ctx)
++{
++	int ret;
++
++	/* SPI-only bootloader reset: never touches TDDI reset gpio133. */
++	ret = nvt_write_addr(ctx->slave, NVT_SWRST_SIF_ADDR,
++			     NVT_SWRST_BOOTLOADER_CMD);
++	if (ret)
++		return ret;
++
++	mdelay(5);
++
++	if (ctx->spi_rd_fast_addr) {
++		ret = nvt_write_addr(ctx->slave, ctx->spi_rd_fast_addr, 0x00);
++		if (ret)
++			return ret;
++	}
++
++	return 0;
++}
++
++/* [Firmware Parsing & HW CRC (nt36xxx_fw_update.c)] */
++static u32 nvt_crc32_words(const u8 *data, size_t data_avail, u32 size_minus_1)
++{
++	u32 words = (size_minus_1 + 4U) / 4U;
++	u32 checksum = 0xffffffffU;
++	u32 i, j;
++
++	for (i = 0; i < words; i++) {
++		u32 word = 0;
++		size_t off = (size_t)i * 4U;
++
++		if (off + 4U <= data_avail) {
++			word = nvt_le32(data + off);
++		} else {
++			for (j = 0; j < 4U && off + j < data_avail; j++)
++				word |= (u32)data[off + j] << (j * 8U);
++		}
++		checksum ^= word;
++		for (j = 0; j < 32U; j++) {
++			if (checksum & 0x80000000U)
++				checksum = (checksum << 1) ^ 0x04c11db7U;
++			else
++				checksum <<= 1;
++		}
++	}
++
++	return checksum;
++}
++
++static int nvt_find_fw_write_size(const u8 *fw, size_t fwsize, u32 *out_size)
++{
++	u32 sectors = (u32)(fwsize / NVT_FLASH_SECTOR_SIZE);
++	u32 i;
++
++	for (i = sectors; i > 0; i--) {
++		size_t off = (size_t)i * NVT_FLASH_SECTOR_SIZE - NVT_FLASH_END_FLAG_LEN;
++
++		if (!memcmp(fw + off, "NVT", NVT_FLASH_END_FLAG_LEN) ||
++		    !memcmp(fw + off, "MOD", NVT_FLASH_END_FLAG_LEN)) {
++			*out_size = i * NVT_FLASH_SECTOR_SIZE;
++			return 0;
++		}
++	}
++
++	return -EINVAL;
++}
++
++static int nvt_parse_bin_header(const u8 *fw, size_t fwsize,
++				struct nvt_bin_map **map_out,
++				u32 *part_out, bool *casc_2nd_out)
++{
++	const u32 ilm_dlm_num = 2;
++	u32 end, pos, info_sec_num = 0, ovly_sec_num, partition, list;
++	bool casc_2nd, find_bin_header = false;
++	struct nvt_bin_map *map;
++
++	if (fwsize < 0x40)
++		return -EINVAL;
++
++	end = nvt_le32(fw);
++	if (end < 0x30 || end > fwsize)
++		return -EINVAL;
++
++	casc_2nd = ((fw[0x20] & 0x02) >> 1) != 0;
++	if (casc_2nd) {
++		pos = 0x30;
++		while (pos < (end / 2)) {
++			info_sec_num++;
++			pos += 0x10;
++		}
++		info_sec_num++;
++	} else {
++		pos = 0x30;
++		while (pos < end) {
++			info_sec_num++;
++			pos += 0x10;
++		}
++	}
++
++	ovly_sec_num = (fw[0x28] & 0x10) ? (fw[0x28] & 0x0f) : 0;
++	partition = ilm_dlm_num + ovly_sec_num + info_sec_num;
++	if (!partition || partition > NVT_MAX_PARTITIONS)
++		return -EINVAL;
++
++	map = calloc(partition, sizeof(*map));
++	if (!map)
++		return -ENOMEM;
++
++	for (list = 0; list < partition; list++) {
++		if (list < ilm_dlm_num) {
++			map[list].bin_addr = nvt_le32(&fw[list * 12]);
++			map[list].sram_addr = nvt_le32(&fw[4 + list * 12]);
++			map[list].size = nvt_le32(&fw[8 + list * 12]);
++			if ((u64)map[list].bin_addr + (u64)map[list].size + 1ULL > fwsize) {
++				free(map);
++				return -EINVAL;
++			}
++			map[list].crc = nvt_crc32_words(&fw[map[list].bin_addr],
++							fwsize - map[list].bin_addr,
++							map[list].size);
++		} else if (list < ilm_dlm_num + info_sec_num) {
++			if (!find_bin_header)
++				pos = 0x30 + 0x10 * (list - ilm_dlm_num);
++			else if (casc_2nd)
++				pos = end - 0x10;
++			else
++				pos = 0x30 + 0x10 * (list - ilm_dlm_num);
++
++			if ((u64)pos + 16ULL > fwsize) {
++				free(map);
++				return -EINVAL;
++			}
++			map[list].sram_addr = nvt_le32(&fw[pos]);
++			map[list].size = nvt_le32(&fw[pos + 4]);
++			map[list].bin_addr = nvt_le32(&fw[pos + 8]);
++			map[list].crc = nvt_le32(&fw[pos + 12]);
++			if (map[list].bin_addr < end && map[list].size != 0)
++				find_bin_header = true;
++		} else {
++			pos = map[1].bin_addr + 0x10 * (list - ilm_dlm_num - info_sec_num);
++			if ((u64)pos + 16ULL > fwsize) {
++				free(map);
++				return -EINVAL;
++			}
++			map[list].sram_addr = nvt_le32(&fw[pos]);
++			map[list].size = nvt_le32(&fw[pos + 4]);
++			map[list].bin_addr = nvt_le32(&fw[pos + 8]);
++			map[list].crc = nvt_le32(&fw[pos + 12]);
++		}
++
++		if (map[list].size &&
++		    ((u64)map[list].bin_addr + (u64)map[list].size + 1ULL > fwsize)) {
++			free(map);
++			return -EINVAL;
++		}
++	}
++
++	*map_out = map;
++	*part_out = partition;
++	*casc_2nd_out = casc_2nd;
++	return 0;
++}
++
++static int nvt_set_bld_crc_bank(struct spi_slave *slave, u32 des_addr,
++				u32 sram_addr, u32 len_addr, u32 size,
++				u32 g_crc_addr, u32 crc)
++{
++	u8 cmd[5];
++	int ret;
++
++	ret = nvt_set_page(slave, des_addr);
++	if (ret)
++		return ret;
++
++	cmd[0] = (u8)(des_addr & 0x7f);
++	cmd[1] = (u8)(sram_addr & 0xff);
++	cmd[2] = (u8)((sram_addr >> 8) & 0xff);
++	cmd[3] = (u8)((sram_addr >> 16) & 0xff);
++	ret = nvt_spi_write_small(slave, cmd, 4);
++	if (ret)
++		return ret;
++
++	/* NT36532E uses HWCRC_LEN_3Bytes: 3 length bytes after offset. */
++	cmd[0] = (u8)(len_addr & 0x7f);
++	cmd[1] = (u8)(size & 0xff);
++	cmd[2] = (u8)((size >> 8) & 0xff);
++	cmd[3] = (u8)((size >> 16) & 0xff);
++	ret = nvt_spi_write_small(slave, cmd, 4);
++	if (ret)
++		return ret;
++
++	cmd[0] = (u8)(g_crc_addr & 0x7f);
++	cmd[1] = (u8)(crc & 0xff);
++	cmd[2] = (u8)((crc >> 8) & 0xff);
++	cmd[3] = (u8)((crc >> 16) & 0xff);
++	cmd[4] = (u8)((crc >> 24) & 0xff);
++	return nvt_spi_write_small(slave, cmd, 5);
++}
++
++static int nvt_write_sram(struct spi_slave *slave, u8 *xfer_buf,
++			  const u8 *fwdata, u32 sram_addr, u32 size,
++			  u32 bin_addr)
++{
++	while (size) {
++		u32 chunk = (size < NVT_TRANSFER_LEN) ? size : NVT_TRANSFER_LEN;
++		int ret;
++
++		ret = nvt_set_page(slave, sram_addr);
++		if (ret)
++			return ret;
++
++		xfer_buf[0] = (u8)(sram_addr & 0x7f);
++		memcpy(xfer_buf + 1, fwdata + bin_addr, chunk);
++		ret = nvt_spi_write_raw(slave, xfer_buf, chunk + 1);
++		if (ret)
++			return ret;
++
++		sram_addr += chunk;
++		bin_addr += chunk;
++		size -= chunk;
++	}
++
++	return 0;
++}
++
++static int nvt_wait_tx_auto_copy(struct spi_slave *slave)
++{
++	u8 val = 0xff;
++	int i, ret;
++
++	for (i = 0; i < 200; i++) {
++		ret = nvt_set_page(slave, NVT_TX_AUTO_COPY_EN);
++		if (ret)
++			return ret;
++		ret = nvt_spi_read_small(slave, (u8)(NVT_TX_AUTO_COPY_EN & 0x7f),
++					 &val, 1);
++		if (ret)
++			return ret;
++		if (val == 0x00)
++			return 0;
++		mdelay(1);
++	}
++
++	log_err("sheng-nvt: tx auto copy timed out (val=%#04x)\n", val);
++	return -ETIMEDOUT;
++}
++
++static int nvt_fw_crc_enable(struct sheng_nvt_ctx *ctx)
++{
++	u8 clear_rst[7] = { NVT_EVENT_MAP_RESET_COMPLETE & 0x7f, 0, 0, 0, 0, 0, 0 };
++	u8 crc_cmd[3] = { NVT_EVENT_MAP_HOST_CMD & 0x7f, 0xae, 0x00 };
++	int ret;
++
++	ret = nvt_set_page(ctx->slave, ctx->event_buf_addr);
++	if (ret)
++		return ret;
++
++	ret = nvt_spi_write_small(ctx->slave, clear_rst, sizeof(clear_rst));
++	if (ret)
++		return ret;
++
++	return nvt_spi_write_small(ctx->slave, crc_cmd, sizeof(crc_cmd));
++}
++
++static int nvt_check_fw_reset_state(struct sheng_nvt_ctx *ctx, u8 min_state)
++{
++	int retry_max = (min_state == NVT_RESET_STATE_INIT) ? 15 : 50;
++	u8 buf[5] = { 0 };
++	int i, ret;
++
++	ret = nvt_set_page(ctx->slave, ctx->event_buf_addr);
++	if (ret)
++		return ret;
++
++	for (i = 0; i <= retry_max; i++) {
++		ret = nvt_spi_read_small(ctx->slave, NVT_EVENT_MAP_RESET_COMPLETE,
++					 buf, sizeof(buf));
++		if (ret)
++			return ret;
++		if (buf[0] >= min_state && buf[0] <= NVT_RESET_STATE_MAX)
++			return 0;
++		mdelay(10);
++	}
++
++	log_err("sheng-nvt: fw reset state timeout (want>=%#04x got %02x %02x %02x %02x %02x)\n",
++		min_state, buf[0], buf[1], buf[2], buf[3], buf[4]);
++	return -ETIMEDOUT;
++}
++
++static void nvt_read_crc_status(struct sheng_nvt_ctx *ctx)
++{
++	u8 reg = 0;
++
++	if (!nvt_set_page(ctx->slave, NVT_BLD_ILM_DLM_CRC_ADDR) &&
++	    !nvt_spi_read_small(ctx->slave, (u8)(NVT_BLD_ILM_DLM_CRC_ADDR & 0x7f),
++				&reg, 1)) {
++		ctx->info.crc_reg = reg;
++		ctx->info.crc_done = !!(reg & BIT(2));
++		ctx->info.ilm_crc_ok = !!(reg & BIT(0));
++		ctx->info.dlm_crc_ok = !!(reg & BIT(1));
++	}
++
++	(void)nvt_read_u32(ctx->slave, NVT_R_ILM_CHECKSUM_ADDR,
++			   &ctx->info.ilm_crc_res);
++	(void)nvt_read_u32(ctx->slave, NVT_R_DLM_CHECKSUM_ADDR,
++			   &ctx->info.dlm_crc_res);
++}
++
++static int nvt_get_fw_info(struct sheng_nvt_ctx *ctx)
++{
++	u8 buf[38] = { 0 };
++	int retry, ret;
++
++	for (retry = 0; retry < 4; retry++) {
++		ret = nvt_set_page(ctx->slave, ctx->event_buf_addr);
++		if (ret)
++			return ret;
++		ret = nvt_spi_read_small(ctx->slave, NVT_EVENT_MAP_FWINFO,
++					 buf, sizeof(buf));
++		if (ret)
++			return ret;
++
++		if ((u8)(buf[0] + buf[1]) == 0xff) {
++			ctx->info.fw_ver = buf[0];
++			ctx->info.x_num = buf[2];
++			ctx->info.y_num = buf[3];
++			ctx->info.abs_x_max = (u16)((buf[4] << 8) | buf[5]);
++			ctx->info.abs_y_max = (u16)((buf[6] << 8) | buf[7]);
++			ctx->info.nvt_pid = (u16)((buf[35] << 8) | buf[34]);
++			if (!ctx->info.abs_x_max)
++				ctx->info.abs_x_max = SHENG_NVT_DEFAULT_MAX_X;
++			if (!ctx->info.abs_y_max)
++				ctx->info.abs_y_max = SHENG_NVT_DEFAULT_MAX_Y;
++			return 0;
++		}
++		mdelay(5);
++	}
++
++	ctx->info.abs_x_max = SHENG_NVT_DEFAULT_MAX_X;
++	ctx->info.abs_y_max = SHENG_NVT_DEFAULT_MAX_Y;
++	return -EIO;
++}
++
++/* [FAT Firmware Loading] */
++int sheng_nvt_find_linux_boot_part(char *dev_part, size_t size)
++{
++	const char *env_dev = env_get("android_esp_dev");
++	const char *env_part = env_get("android_esp_part");
++	int devnum;
++
++	if (env_dev && *env_dev && env_part && *env_part) {
++		int n = snprintf(dev_part, size, "%s:%s", env_dev, env_part);
++
++		if (n < 0 || (size_t)n >= size)
++			return -ENOSPC;
++		return 0;
++	}
++
++	for (devnum = 0; devnum < 8; devnum++) {
++		struct blk_desc *desc;
++		struct disk_partition info;
++		int p;
++
++		desc = blk_get_devnum_by_uclass_id(UCLASS_SCSI, devnum);
++		if (!desc || desc->type == DEV_TYPE_UNKNOWN)
++			continue;
++
++		for (p = 1; p <= MAX_SEARCH_PARTITIONS; p++) {
++			if (part_get_info(desc, p, &info))
++				continue;
++			if (!strcmp((const char *)info.name, "linux-boot")) {
++				int n = snprintf(dev_part, size, "%d:%x", devnum, p);
++
++				if (n < 0 || (size_t)n >= size)
++					return -ENOSPC;
++				return 0;
++			}
++		}
++	}
++
++	return -ENOENT;
++}
++
++static int nvt_load_fw_file(u8 **buf_out, size_t *size_out)
++{
++	char dev_part[16];
++	loff_t fsize = 0, actread = 0;
++	u8 *buf;
++	int ret;
++
++	ret = sheng_nvt_find_linux_boot_part(dev_part, sizeof(dev_part));
++	if (ret)
++		return ret;
++
++	ret = fs_set_blk_dev("scsi", dev_part, FS_TYPE_FAT);
++	if (ret)
++		return ret;
++
++	ret = fs_size(SHENG_NVT_FW_PATH, &fsize);
++	if (ret)
++		return -ENOENT;
++
++	if (fsize < NVT_FW_MIN_SIZE || fsize > NVT_FW_MAX_SIZE)
++		return -EINVAL;
++
++	buf = malloc((size_t)fsize);
++	if (!buf)
++		return -ENOMEM;
++
++	ret = fs_set_blk_dev("scsi", dev_part, FS_TYPE_FAT);
++	if (ret) {
++		free(buf);
++		return ret;
++	}
++
++	ret = fs_read(SHENG_NVT_FW_PATH, (ulong)map_to_sysmem(buf), 0, fsize, &actread);
++	if (ret || actread != fsize) {
++		free(buf);
++		return ret ? ret : -EIO;
++	}
++
++	*buf_out = buf;
++	*size_out = (size_t)fsize;
++	return 0;
++}
++
++/* [IRQ GPIO Helper] */
++static void nvt_setup_irq_gpio(struct sheng_nvt_ctx *ctx)
++{
++	ofnode ts_node;
++	int ret = -ENOENT;
++
++	if (ctx->has_irq_gpio)
++		return;
++
++	ts_node = dev_read_subnode(ctx->bus, "touchscreen@0");
++	if (ofnode_valid(ts_node))
++		ret = gpio_request_by_name_nodev(ts_node, "irq-gpios", 0,
++						 &ctx->irq_gpio, GPIOD_IS_IN);
++	if (ret) {
++		ret = dm_gpio_lookup_name("soc25", &ctx->irq_gpio);
++		if (!ret)
++			ret = dm_gpio_request(&ctx->irq_gpio, "sheng-nvt-irq");
++		if (!ret)
++			ret = dm_gpio_set_dir_flags(&ctx->irq_gpio, GPIOD_IS_IN);
++	}
++
++	ctx->has_irq_gpio = (ret == 0);
++}
++
++/* [Public Lifecycle API] */
++int sheng_nvt_init(struct sheng_nvt_info *info_out)
++{
++	struct sheng_nvt_ctx *ctx = &nvt_ctx;
++	struct nvt_bin_map *bin_map = NULL;
++	u8 *fwdata = NULL;
++	u8 *xfer_buf = NULL;
++	size_t fwsize = 0;
++	u32 write_size = 0, part_cnt = 0, ver_off, list;
++	bool casc_2nd = false;
++	ofnode ts_node;
++	ulong t_total, t_step;
++	int retry, ret;
++
++	if (ctx->ready) {
++		if (info_out)
++			*info_out = ctx->info;
++		return 0;
++	}
++
++	t_total = get_timer(0);
++	memset(&ctx->info, 0, sizeof(ctx->info));
++
++	/* 1. Read proprietary firmware blob on demand from linux-boot ESP. */
++	t_step = get_timer(0);
++	ret = nvt_load_fw_file(&fwdata, &fwsize);
++	ctx->info.fat_read_ms = get_timer(t_step);
++	if (ret)
++		return ret;
++	ctx->info.fw_size = (u32)fwsize;
++
++	ret = nvt_find_fw_write_size(fwdata, fwsize, &write_size);
++	if (ret || write_size < NVT_FLASH_SECTOR_SIZE) {
++		ret = -EINVAL;
++		goto err_free_fw;
++	}
++	ctx->info.fw_write_size = write_size;
++
++	ver_off = write_size - NVT_FLASH_SECTOR_SIZE;
++	if ((u8)(fwdata[ver_off] + fwdata[ver_off + 1]) != 0xff) {
++		log_err("sheng-nvt: bad FW_VER checksum (%#04x + %#04x != 0xff)\n",
++			fwdata[ver_off], fwdata[ver_off + 1]);
++		ret = -ENOEXEC;
++		goto err_free_fw;
++	}
++
++	ret = nvt_parse_bin_header(fwdata, fwsize, &bin_map, &part_cnt, &casc_2nd);
++	if (ret) {
++		log_err("sheng-nvt: bin header parse failed (%d)\n", ret);
++		goto err_free_fw;
++	}
++	ctx->info.partitions = part_cnt;
++	ctx->info.cascade_2nd_hdr = casc_2nd;
++	ctx->info.ilm_crc_bin = bin_map[0].crc;
++	ctx->info.dlm_crc_bin = bin_map[1].crc;
++
++	/* 2. Acquire SPI4 at 19.2 MHz and verify NT36532E Cascade ID. */
++	ret = _spi_get_bus_and_cs(NVT_SPI_BUS, NVT_SPI_CS, NVT_SPI_HZ,
++				  SPI_MODE_0, "spi_generic_drv",
++				  "nvt-ts-efi", &ctx->bus, &ctx->slave);
++	if (ret)
++		goto err_free_map;
++
++	ctx->slave->max_hz = NVT_SPI_HZ;
++	ctx->slave->mode = SPI_MODE_0;
++	ret = spi_claim_bus(ctx->slave);
++	if (ret)
++		goto err_free_map;
++	ctx->bus_claimed = true;
++
++	ts_node = dev_read_subnode(ctx->bus, "touchscreen@0");
++	if (ofnode_valid(ts_node))
++		ctx->spi_rd_fast_addr = ofnode_read_u32_default(ts_node,
++								"novatek,spi-rd-fast-addr",
++								0);
++
++	ret = nvt_set_page(ctx->slave, NVT_CHIP_VER_TRIM_ADDR);
++	if (!ret)
++		ret = nvt_spi_read_small(ctx->slave, (u8)(NVT_CHIP_VER_TRIM_ADDR & 0x7f),
++					 ctx->info.chip_id, sizeof(ctx->info.chip_id));
++	if (ret || ctx->info.chip_id[3] != 0x32 ||
++	    ctx->info.chip_id[4] != 0x65 || ctx->info.chip_id[5] != 0x03) {
++		log_err("sheng-nvt: chip ID mismatch (%d: %02x %02x %02x %02x %02x %02x)\n",
++			ret, ctx->info.chip_id[0], ctx->info.chip_id[1],
++			ctx->info.chip_id[2], ctx->info.chip_id[3],
++			ctx->info.chip_id[4], ctx->info.chip_id[5]);
++		ret = ret ? ret : -ENODEV;
++		goto err_shutdown;
++	}
++
++	ret = nvt_set_page(ctx->slave, NVT_ENB_CASC_ADDR);
++	if (!ret)
++		ret = nvt_spi_read_small(ctx->slave, (u8)(NVT_ENB_CASC_ADDR & 0x7f),
++					 &ctx->info.enb_casc, 1);
++	if (ret)
++		goto err_shutdown;
++
++	ctx->info.cascade = !(ctx->info.enb_casc & 0x01);
++	ctx->event_buf_addr = ctx->info.cascade ?
++			      NVT_EVENT_BUF_ADDR_CASC : NVT_EVENT_BUF_ADDR_SINGLE;
++
++	/* 3. Allocate 63 KiB SPI write buffer and persistent poll buffers. */
++	xfer_buf = malloc(NVT_TRANSFER_LEN + 2);
++	if (!xfer_buf) {
++		ret = -ENOMEM;
++		goto err_shutdown;
++	}
++
++	ctx->poll_tx = calloc(1, NVT_POINT_DATA_LEN + 2);
++	ctx->poll_rx = calloc(1, NVT_POINT_DATA_LEN + 2);
++	if (!ctx->poll_tx || !ctx->poll_rx) {
++		ret = -ENOMEM;
++		goto err_free_xfer;
++	}
++
++	/* 4. Download SRAM firmware with HW CRC and Cascade auto-copy. */
++	t_step = get_timer(0);
++	for (retry = 0; retry < 3; retry++) {
++		ret = nvt_bootloader_reset(ctx);
++		if (ret)
++			continue;
++
++		ret = nvt_set_bld_crc_bank(ctx->slave, NVT_ILM_DES_ADDR,
++					   bin_map[0].sram_addr, NVT_ILM_LENGTH_ADDR,
++					   bin_map[0].size, NVT_G_ILM_CHECKSUM_ADDR,
++					   bin_map[0].crc);
++		if (!ret)
++			ret = nvt_set_bld_crc_bank(ctx->slave, NVT_DLM_DES_ADDR,
++						   bin_map[1].sram_addr, NVT_DLM_LENGTH_ADDR,
++						   bin_map[1].size, NVT_G_DLM_CHECKSUM_ADDR,
++						   bin_map[1].crc);
++		if (ret)
++			continue;
++
++		if (casc_2nd) {
++			ret = nvt_write_addr(ctx->slave, NVT_TX_AUTO_COPY_EN,
++					     NVT_TX_AUTO_COPY_CMD);
++			if (ret)
++				continue;
++		}
++
++		for (list = 0; list < part_cnt; list++) {
++			if (!bin_map[list].size)
++				continue;
++			ret = nvt_write_sram(ctx->slave, xfer_buf, fwdata,
++					     bin_map[list].sram_addr,
++					     bin_map[list].size + 1U,
++					     bin_map[list].bin_addr);
++			if (ret)
++				break;
++		}
++		if (ret)
++			continue;
++
++		if (casc_2nd) {
++			ret = nvt_wait_tx_auto_copy(ctx->slave);
++			if (ret)
++				continue;
++		}
++
++		ret = nvt_fw_crc_enable(ctx);
++		if (ret)
++			continue;
++
++		ret = nvt_write_addr(ctx->slave, NVT_BOOT_RDY_ADDR, 0x01);
++		if (ret)
++			continue;
++		mdelay(5);
++
++		ret = nvt_check_fw_reset_state(ctx, NVT_RESET_STATE_INIT);
++		nvt_read_crc_status(ctx);
++		if (!ret)
++			break;
++	}
++	ctx->info.dl_ms = get_timer(t_step);
++	if (ret)
++		goto err_free_xfer;
++
++	/* 5. Wait for ReK baseline completion and fetch active FW geometry. */
++	t_step = get_timer(0);
++	ret = nvt_check_fw_reset_state(ctx, NVT_RESET_STATE_REK);
++	ctx->info.rek_ms = get_timer(t_step);
++	if (ret)
++		goto err_free_xfer;
++
++	ret = nvt_get_fw_info(ctx);
++	if (ret)
++		log_warning("sheng-nvt: nvt_get_fw_info failed (%d), using default %ux%u\n",
++			    ret, ctx->info.abs_x_max, ctx->info.abs_y_max);
++
++	nvt_setup_irq_gpio(ctx);
++	ctx->info.total_ms = get_timer(t_total);
++	ctx->ready = true;
++
++	free(xfer_buf);
++	free(bin_map);
++	free(fwdata);
++
++	if (info_out)
++		*info_out = ctx->info;
++	return 0;
++
++err_free_xfer:
++	free(xfer_buf);
++err_shutdown:
++	sheng_nvt_shutdown();
++err_free_map:
++	free(bin_map);
++err_free_fw:
++	free(fwdata);
++	return ret;
++}
++
++int sheng_nvt_get_irq_level(void)
++{
++	if (!nvt_ctx.has_irq_gpio)
++		return -ENOENT;
++
++	return dm_gpio_get_value(&nvt_ctx.irq_gpio);
++}
++
++int sheng_nvt_poll(struct sheng_nvt_sample *sample)
++{
++	struct sheng_nvt_ctx *ctx = &nvt_ctx;
++	const u8 *pts;
++	u8 fw_state[6] = { 0 };
++	bool esd_77 = true, wdt_fe = true;
++	u32 i;
++	int ret;
++
++	if (!sample)
++		return -EINVAL;
++	memset(sample, 0, sizeof(*sample));
++	sample->irq_level = sheng_nvt_get_irq_level();
++
++	if (!ctx->ready || !ctx->bus_claimed || !ctx->poll_tx || !ctx->poll_rx)
++		return -ENODEV;
++
++	ret = nvt_set_page(ctx->slave, NVT_POINT_PAGE_ADDR);
++	if (ret)
++		return ret;
++
++	memset(ctx->poll_tx, 0, NVT_POINT_DATA_LEN + 1 + NVT_DUMMY_BYTES);
++	ctx->poll_tx[0] = NVT_SPI_READ_MASK(NVT_POINT_DATA_OFF);
++	ret = spi_xfer(ctx->slave,
++		       (unsigned int)((NVT_POINT_DATA_LEN + 1 + NVT_DUMMY_BYTES) * 8),
++		       ctx->poll_tx, ctx->poll_rx,
++		       SPI_XFER_BEGIN | SPI_XFER_END);
++	if (ret)
++		return ret;
++
++	ret = nvt_set_page(ctx->slave, ctx->event_buf_addr);
++	if (ret)
++		return ret;
++
++	ret = nvt_spi_read_small(ctx->slave, 0x00, fw_state, sizeof(fw_state));
++	if (ret)
++		return ret;
++
++	memcpy(sample->fw_state, fw_state, sizeof(fw_state));
++	pts = &ctx->poll_rx[1 + NVT_DUMMY_BYTES];
++	memcpy(sample->raw_slot0, pts, sizeof(sample->raw_slot0));
++
++	for (i = 0; i < sizeof(fw_state); i++) {
++		if (fw_state[i] != 0x77)
++			esd_77 = false;
++		if (fw_state[i] != 0xfd && fw_state[i] != 0xfe)
++			wdt_fe = false;
++	}
++	if (esd_77 || wdt_fe)
++		return -EAGAIN;
++
++	for (i = 0; i < NVT_MAX_FINGER_NUM; i++) {
++		const u8 *slot = pts + NVT_POINT_SLOT_STRIDE * i;
++		u32 x_sup, y_sup;
++
++		if (!(slot[0] & 0x07))
++			continue;
++
++		x_sup = ((u32)slot[9] << 8) | (u32)slot[8];
++		y_sup = ((u32)slot[11] << 8) | (u32)slot[10];
++		if (x_sup > (u32)ctx->info.abs_x_max * NVT_SUPER_RES_N ||
++		    y_sup > (u32)ctx->info.abs_y_max * NVT_SUPER_RES_N)
++			continue;
++
++		if (!sample->pressed) {
++			u32 x = x_sup / NVT_SUPER_RES_N;
++			u32 y = y_sup / NVT_SUPER_RES_N;
++
++			if (x > ctx->info.abs_x_max)
++				x = ctx->info.abs_x_max;
++			if (y > ctx->info.abs_y_max)
++				y = ctx->info.abs_y_max;
++			sample->pressed = true;
++			sample->x = (u16)x;
++			sample->y = (u16)y;
++			sample->x_super = x_sup;
++			sample->y_super = y_sup;
++		}
++		sample->finger_cnt++;
++	}
++
++	return 0;
++}
++
++void sheng_nvt_shutdown(void)
++{
++	struct sheng_nvt_ctx *ctx = &nvt_ctx;
++
++	ctx->ready = false;
++
++	if (ctx->has_irq_gpio) {
++		dm_gpio_free(NULL, &ctx->irq_gpio);
++		ctx->has_irq_gpio = false;
++	}
++
++	if (ctx->bus_claimed && ctx->slave) {
++		spi_release_bus(ctx->slave);
++		ctx->bus_claimed = false;
++	}
++
++	free(ctx->poll_tx);
++	ctx->poll_tx = NULL;
++	free(ctx->poll_rx);
++	ctx->poll_rx = NULL;
++}
++
++bool sheng_nvt_is_ready(void)
++{
++	return nvt_ctx.ready;
++}
++
++const struct sheng_nvt_info *sheng_nvt_get_info(void)
++{
++	return &nvt_ctx.info;
++}
+--- /dev/null
++++ b/lib/efi_loader/efi_sheng_touch.c
+@@ -0,0 +1,325 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Standard UEFI 2.10 EFI_ABSOLUTE_POINTER_PROTOCOL implementation for
++ * Xiaomi Pad 6S Pro 12.4 (sheng) Novatek NT36532E touchscreen.
++ */
++
++#define LOG_CATEGORY LOGC_EFI
++
++#include <dm/ofnode.h>
++#include <efi_loader.h>
++#include <env.h>
++#include <log.h>
++#include <sheng_nt36532e.h>
++#include <time.h>
++
++/* [UEFI 2.10 Section 12.7 Absolute Pointer Protocol ABI] */
++#define EFI_ABSP_TOUCH_ACTIVE		0x00000001U
++
++#define EFI_ABSOLUTE_POINTER_PROTOCOL_GUID \
++	EFI_GUID(0x8d59d32b, 0xc655, 0x4ae9, 0x9b, 0x15, \
++		 0xf2, 0x59, 0x04, 0x99, 0x2a, 0x43)
++
++struct efi_absolute_pointer_mode {
++	u64 absolute_min_x;
++	u64 absolute_min_y;
++	u64 absolute_min_z;
++	u64 absolute_max_x;
++	u64 absolute_max_y;
++	u64 absolute_max_z;
++	u32 attributes;
++};
++
++struct efi_absolute_pointer_state {
++	u64 current_x;
++	u64 current_y;
++	u64 current_z;
++	u32 active_buttons;
++};
++
++struct efi_absolute_pointer_protocol {
++	efi_status_t (EFIAPI *reset)(struct efi_absolute_pointer_protocol *this,
++				     bool extended_verification);
++	efi_status_t (EFIAPI *get_state)(struct efi_absolute_pointer_protocol *this,
++					 struct efi_absolute_pointer_state *state);
++	struct efi_event *wait_for_input;
++	struct efi_absolute_pointer_mode *mode;
++};
++
++#define TOUCH_EVENT_QUEUE_CAP		4U
++#define TOUCH_POLL_PERIOD_MS		10UL
++#define TOUCH_IRQ_MIN_PERIOD_MS		2UL
++#define TOUCH_TIMER_PERIOD_100NS	(TOUCH_POLL_PERIOD_MS * 10000ULL)
++
++static const efi_guid_t efi_guid_absolute_pointer_protocol =
++	EFI_ABSOLUTE_POINTER_PROTOCOL_GUID;
++
++static struct efi_absolute_pointer_mode touch_mode;
++static struct efi_absolute_pointer_protocol touch_proto;
++static efi_handle_t touch_handle;
++static struct efi_event *touch_timer_event;
++static struct efi_event *touch_exit_bs_event;
++
++static struct efi_absolute_pointer_state ev_queue[TOUCH_EVENT_QUEUE_CAP];
++static unsigned int ev_head;
++static unsigned int ev_count;
++
++static bool prev_pressed;
++static u16 prev_x;
++static u16 prev_y;
++static ulong last_poll_ms;
++static bool touch_exited;
++static bool touch_registered;
++
++static void touch_queue_clear(void)
++{
++	ev_head = 0;
++	ev_count = 0;
++}
++
++static void touch_queue_push(u64 x, u64 y, u64 z, u32 buttons, bool coalesce_move)
++{
++	unsigned int idx;
++
++	if (coalesce_move && ev_count > 0) {
++		idx = (ev_head + ev_count - 1U) % TOUCH_EVENT_QUEUE_CAP;
++		if (ev_queue[idx].active_buttons == buttons && buttons != 0) {
++			ev_queue[idx].current_x = x;
++			ev_queue[idx].current_y = y;
++			ev_queue[idx].current_z = z;
++			return;
++		}
++	}
++
++	if (ev_count == TOUCH_EVENT_QUEUE_CAP) {
++		ev_head = (ev_head + 1U) % TOUCH_EVENT_QUEUE_CAP;
++		ev_count--;
++	}
++
++	idx = (ev_head + ev_count) % TOUCH_EVENT_QUEUE_CAP;
++	ev_queue[idx].current_x = x;
++	ev_queue[idx].current_y = y;
++	ev_queue[idx].current_z = z;
++	ev_queue[idx].active_buttons = buttons;
++	ev_count++;
++}
++
++static bool touch_queue_pop(struct efi_absolute_pointer_state *out)
++{
++	if (!ev_count)
++		return false;
++
++	*out = ev_queue[ev_head];
++	ev_head = (ev_head + 1U) % TOUCH_EVENT_QUEUE_CAP;
++	ev_count--;
++	return true;
++}
++
++static void efi_touch_service(bool force_poll)
++{
++	struct sheng_nvt_sample sample;
++	ulong elapsed;
++	int irq;
++
++	if (touch_exited || !touch_registered || !sheng_nvt_is_ready())
++		return;
++
++	elapsed = get_timer(last_poll_ms);
++	irq = sheng_nvt_get_irq_level();
++
++	if (!force_poll) {
++		if (irq > 0) {
++			if (elapsed < TOUCH_IRQ_MIN_PERIOD_MS)
++				goto maybe_signal;
++		} else if (elapsed < TOUCH_POLL_PERIOD_MS) {
++			goto maybe_signal;
++		}
++	}
++
++	last_poll_ms = get_timer(0);
++	if (sheng_nvt_poll(&sample))
++		goto maybe_signal;
++
++	if (sample.pressed) {
++		if (!prev_pressed) {
++			touch_queue_push(sample.x, sample.y, 1,
++					 EFI_ABSP_TOUCH_ACTIVE, false);
++		} else if (sample.x != prev_x || sample.y != prev_y) {
++			touch_queue_push(sample.x, sample.y, 1,
++					 EFI_ABSP_TOUCH_ACTIVE, true);
++		}
++		prev_pressed = true;
++		prev_x = sample.x;
++		prev_y = sample.y;
++	} else if (prev_pressed) {
++		touch_queue_push(prev_x, prev_y, 0, 0, false);
++		prev_pressed = false;
++	}
++
++maybe_signal:
++	if (ev_count && touch_proto.wait_for_input)
++		efi_signal_event(touch_proto.wait_for_input);
++}
++
++static efi_status_t EFIAPI efi_touch_reset(struct efi_absolute_pointer_protocol *this,
++					   bool extended_verification)
++{
++	EFI_ENTRY("%p, %d", this, extended_verification);
++
++	if (!this)
++		return EFI_EXIT(EFI_INVALID_PARAMETER);
++
++	touch_queue_clear();
++	prev_pressed = false;
++	if (this->wait_for_input)
++		this->wait_for_input->is_signaled = false;
++
++	return EFI_EXIT(EFI_SUCCESS);
++}
++
++static efi_status_t EFIAPI efi_touch_get_state(struct efi_absolute_pointer_protocol *this,
++					       struct efi_absolute_pointer_state *state)
++{
++	efi_status_t ret = EFI_NOT_READY;
++
++	EFI_ENTRY("%p, %p", this, state);
++
++	if (!this || !state)
++		return EFI_EXIT(EFI_INVALID_PARAMETER);
++	if (touch_exited)
++		return EFI_EXIT(EFI_DEVICE_ERROR);
++
++	efi_touch_service(false);
++
++	if (touch_queue_pop(state)) {
++		ret = EFI_SUCCESS;
++		if (this->wait_for_input) {
++			if (ev_count)
++				efi_signal_event(this->wait_for_input);
++			else
++				this->wait_for_input->is_signaled = false;
++		}
++	} else if (this->wait_for_input) {
++		this->wait_for_input->is_signaled = false;
++	}
++
++	return EFI_EXIT(ret);
++}
++
++static void EFIAPI efi_touch_wait_notify(struct efi_event *event, void *context)
++{
++	EFI_ENTRY("%p, %p", event, context);
++	efi_touch_service(false);
++	EFI_EXIT(EFI_SUCCESS);
++}
++
++static void EFIAPI efi_touch_timer_notify(struct efi_event *event, void *context)
++{
++	EFI_ENTRY("%p, %p", event, context);
++	efi_touch_service(false);
++	EFI_EXIT(EFI_SUCCESS);
++}
++
++static void EFIAPI efi_touch_exit_bs_notify(struct efi_event *event, void *context)
++{
++	EFI_ENTRY("%p, %p", event, context);
++	touch_exited = true;
++	if (touch_timer_event)
++		efi_set_timer(touch_timer_event, EFI_TIMER_STOP, 0);
++	touch_queue_clear();
++	sheng_nvt_shutdown();
++	EFI_EXIT(EFI_SUCCESS);
++}
++
++efi_status_t efi_sheng_touch_register(void)
++{
++	struct sheng_nvt_info info;
++	const char *charger;
++	efi_status_t ret;
++	int err;
++
++	if (touch_registered ||
++	    !ofnode_device_is_compatible(ofnode_root(), "xiaomi,sheng"))
++		return EFI_SUCCESS;
++
++	/* Off-mode charger boot must never load touch firmware or delay boot. */
++	charger = env_get("sheng_charger_boot");
++	if (charger && !strcmp(charger, "1"))
++		return EFI_SUCCESS;
++
++	err = sheng_nvt_init(&info);
++	if (err) {
++		log_info("Sheng NT36532E touch unavailable (%d); continuing with buttons only\n",
++			 err);
++		return EFI_SUCCESS;
++	}
++
++	touch_mode.absolute_min_x = 0;
++	touch_mode.absolute_min_y = 0;
++	touch_mode.absolute_min_z = 0;
++	touch_mode.absolute_max_x = info.abs_x_max;
++	touch_mode.absolute_max_y = info.abs_y_max;
++	touch_mode.absolute_max_z = 1;
++	touch_mode.attributes = 0;
++
++	touch_proto.reset = efi_touch_reset;
++	touch_proto.get_state = efi_touch_get_state;
++	touch_proto.wait_for_input = NULL;
++	touch_proto.mode = &touch_mode;
++
++	ret = efi_create_event(EVT_NOTIFY_WAIT, TPL_CALLBACK,
++			       efi_touch_wait_notify, NULL, NULL,
++			       &touch_proto.wait_for_input);
++	if (ret != EFI_SUCCESS)
++		goto err_shutdown;
++
++	ret = efi_create_event(EVT_TIMER | EVT_NOTIFY_SIGNAL, TPL_CALLBACK,
++			       efi_touch_timer_notify, NULL, NULL,
++			       &touch_timer_event);
++	if (ret != EFI_SUCCESS)
++		goto err_close_wait;
++
++	ret = efi_create_event(EVT_SIGNAL_EXIT_BOOT_SERVICES, TPL_CALLBACK,
++			       efi_touch_exit_bs_notify, NULL, NULL,
++			       &touch_exit_bs_event);
++	if (ret != EFI_SUCCESS)
++		goto err_close_timer;
++
++	touch_handle = NULL;
++	ret = efi_install_multiple_protocol_interfaces(
++			&touch_handle,
++			&efi_guid_absolute_pointer_protocol, &touch_proto,
++			NULL);
++	if (ret != EFI_SUCCESS)
++		goto err_close_exit;
++
++	touch_queue_clear();
++	prev_pressed = false;
++	touch_exited = false;
++	last_poll_ms = get_timer(0);
++	touch_registered = true;
++
++	ret = efi_set_timer(touch_timer_event, EFI_TIMER_PERIODIC,
++			    TOUCH_TIMER_PERIOD_100NS);
++	if (ret != EFI_SUCCESS)
++		log_warning("Failed to arm Sheng touch polling timer\n");
++
++	log_info("Sheng NT36532E EFI_ABSOLUTE_POINTER_PROTOCOL ready (fw=%#04x, %ux%u, %lums)\n",
++		 info.fw_ver, info.abs_x_max, info.abs_y_max, info.total_ms);
++	return EFI_SUCCESS;
++
++err_close_exit:
++	efi_close_event(touch_exit_bs_event);
++	touch_exit_bs_event = NULL;
++err_close_timer:
++	efi_close_event(touch_timer_event);
++	touch_timer_event = NULL;
++err_close_wait:
++	efi_close_event(touch_proto.wait_for_input);
++	touch_proto.wait_for_input = NULL;
++err_shutdown:
++	sheng_nvt_shutdown();
++	log_warning("Could not install Sheng EFI_ABSOLUTE_POINTER_PROTOCOL (%lu)\n",
++		    (unsigned long)ret);
++	return EFI_SUCCESS;
++}
+--- a/cmd/sheng_touch_probe.c
++++ b/cmd/sheng_touch_probe.c
+@@ -23,6 +23,7 @@
+ #include <mapmem.h>
+ #include <part.h>
+ #include <soc/qcom/geni-se.h>
++#include <sheng_nt36532e.h>
+ #include <spi.h>
+ #include <stdarg.h>
+ #include <vsprintf.h>
+@@ -34,6 +35,7 @@
+ #define SHENG_TOUCH_LOG_CAP		8192U
+ #define SHENG_TOUCH_LOG_DIR		"/SHENG"
+ #define SHENG_TOUCH_LOG_PATH		"/SHENG/TOUCH.TXT"
++#define SHENG_TOUCH_FW_LOG_PATH		"/SHENG/TOUCHFW.TXT"
+ 
+ #define NVT_SPI_WRITE_MASK(a)		((u8)((a) | 0x80U))
+ #define NVT_SPI_READ_MASK(a)		((u8)((a) & 0x7fU))
+@@ -530,7 +532,7 @@
+ 	return -ENOENT;
+ }
+ 
+-static int sheng_touch_save_log(struct probe_log *log)
++static int sheng_touch_save_log(struct probe_log *log, const char *path)
+ {
+ 	char dev_part[16];
+ 	loff_t actwrite = 0;
+@@ -549,35 +551,110 @@
+ 		return ret;
+ 	}
+ 
+-	ret = fs_write(SHENG_TOUCH_LOG_PATH, (ulong)map_to_sysmem(log->buf),
++	ret = fs_write(path, (ulong)map_to_sysmem(log->buf),
+ 		       0, (loff_t)log->len, &actwrite);
+ 	if (ret) {
+ 		/* Ensure /SHENG exists and retry once. */
+ 		if (!fs_set_blk_dev("scsi", dev_part, FS_TYPE_FAT))
+ 			(void)fs_mkdir(SHENG_TOUCH_LOG_DIR);
+ 		if (!fs_set_blk_dev("scsi", dev_part, FS_TYPE_FAT))
+-			ret = fs_write(SHENG_TOUCH_LOG_PATH,
++			ret = fs_write(path,
+ 				       (ulong)map_to_sysmem(log->buf),
+ 				       0, (loff_t)log->len, &actwrite);
+ 	}
+ 
+ 	if (ret) {
+ 		printf("sheng_touch_probe: failed to write scsi %s:%s (err=%d)\n",
+-		       dev_part, SHENG_TOUCH_LOG_PATH, ret);
++		       dev_part, path, ret);
+ 		return ret;
+ 	}
+ 
+ 	printf("sheng_touch_probe: saved %llu bytes to scsi %s:%s\n",
+-	       (unsigned long long)actwrite, dev_part, SHENG_TOUCH_LOG_PATH);
++	       (unsigned long long)actwrite, dev_part, path);
+ 	return 0;
+ }
+ #else
+-static int sheng_touch_save_log(struct probe_log *log)
++static int sheng_touch_save_log(struct probe_log *log, const char *path)
+ {
+ 	printf("sheng_touch_probe: CONFIG_FAT_WRITE disabled; log not saved\n");
+ 	return -ENOSYS;
+ }
+ #endif
++
++#if IS_ENABLED(CONFIG_SHENG_NT36532E_TOUCH)
++static int sheng_touch_run_fw_test(struct probe_log *log)
++{
++	struct sheng_nvt_info info;
++	struct sheng_nvt_sample sample;
++	struct udevice *bus = NULL;
++	unsigned int false_triggers = 0;
++	unsigned int i;
++	int ret;
++
++	probe_printf(log, "=== Sheng U-Boot NT36532E Stage-2 FW & Silent Poll Test ===\n");
++	probe_printf(log, "Policy: gpio133 untouched; runtime FW from %s\n", SHENG_NVT_FW_PATH);
++
++	ret = sheng_nvt_init(&info);
++	if (ret) {
++		probe_printf(log, "sheng_nvt_init FAILED (err=%d, fat_ms=%lu, dl_ms=%lu)\n",
++			     ret, info.fat_read_ms, info.dl_ms);
++		return ret;
++	}
++
++	probe_printf(log, "chip_id=%02x %02x %02x %02x %02x %02x ENB_CASC=%#04x (%s) casc_2nd=%u\n",
++		     info.chip_id[0], info.chip_id[1], info.chip_id[2],
++		     info.chip_id[3], info.chip_id[4], info.chip_id[5],
++		     info.enb_casc, info.cascade ? "Cascade" : "Single",
++		     info.cascade_2nd_hdr);
++	probe_printf(log, "fw_size=%u write_size=%u partitions=%u\n",
++		     info.fw_size, info.fw_write_size, info.partitions);
++	probe_printf(log, "timing_ms: fat_read=%lu sram_dl=%lu rek=%lu total=%lu\n",
++		     info.fat_read_ms, info.dl_ms, info.rek_ms, info.total_ms);
++	probe_printf(log, "crc: reg=%#04x done=%u ilm_bit=%u dlm_bit=%u\n",
++		     info.crc_reg, info.crc_done, info.ilm_crc_ok, info.dlm_crc_ok);
++	probe_printf(log, "crc_ilm: bin=%#010x res=%#010x (%s)\n",
++		     info.ilm_crc_bin, info.ilm_crc_res,
++		     (info.ilm_crc_bin == info.ilm_crc_res) ? "MATCH" : "MISMATCH");
++	probe_printf(log, "crc_dlm: bin=%#010x res=%#010x (%s)\n",
++		     info.dlm_crc_bin, info.dlm_crc_res,
++		     (info.dlm_crc_bin == info.dlm_crc_res) ? "MATCH" : "MISMATCH");
++	probe_printf(log, "fw_info: fw_ver=%#04x pid=%#06x x_num=%u y_num=%u max=%ux%u\n",
++		     info.fw_ver, info.nvt_pid, info.x_num, info.y_num,
++		     info.abs_x_max, info.abs_y_max);
++
++	probe_printf(log, "\n--- [10x silent poll verification (15 ms interval)] ---\n");
++	for (i = 0; i < 10; i++) {
++		int pret = sheng_nvt_poll(&sample);
++
++		if (!pret && (sample.pressed || sample.finger_cnt > 0))
++			false_triggers++;
++		probe_printf(log, "poll[%u]: ret=%d irq=%d pressed=%u fingers=%u xy=(%u,%u) fw_st=%02x%02x%02x%02x%02x%02x s0=%02x%02x%02x%02x\n",
++			     i, pret, sample.irq_level, sample.pressed,
++			     sample.finger_cnt, sample.x, sample.y,
++			     sample.fw_state[0], sample.fw_state[1], sample.fw_state[2],
++			     sample.fw_state[3], sample.fw_state[4], sample.fw_state[5],
++			     sample.raw_slot0[0], sample.raw_slot0[1],
++			     sample.raw_slot0[2], sample.raw_slot0[3]);
++		mdelay(15);
++	}
++
++	sheng_nvt_shutdown();
++
++	probe_printf(log, "\n--- [post-shutdown gpi_dma1 status] ---\n");
++	if (!uclass_get_device_by_seq(UCLASS_SPI, SHENG_TOUCH_SPI_BUS, &bus) && bus)
++		sheng_touch_dump_gpi_regs(log, bus, "post-shutdown ");
++
++	probe_printf(log, "\n=== Summary: fw_ok=YES total_ms=%lu false_triggers=%u/10 ===\n",
++		     info.total_ms, false_triggers);
++	return (false_triggers == 0) ? 0 : -EIO;
++}
++#else
++static int sheng_touch_run_fw_test(struct probe_log *log)
++{
++	probe_printf(log, "CONFIG_SHENG_NT36532E_TOUCH is disabled\n");
++	return -ENOSYS;
++}
++#endif
+ 
+ static int do_sheng_touch_probe(struct cmd_tbl *cmdtp, int flag,
+ 				int argc, char *const argv[])
+@@ -584,6 +658,7 @@
+ 	bool do_spi_soft_reset = false;
+ 	bool save_log = false;
+ 	bool auto_log = false;
++	bool fw_test = false;
+ 	struct probe_log *log = NULL;
+ 	bool matched = false;
+ 	int i, ret;
+@@ -596,6 +671,8 @@
+ 		} else if (!strcmp(argv[i], "--auto-log")) {
+ 			auto_log = true;
+ 			save_log = true;
++		} else if (!strcmp(argv[i], "--fw-test")) {
++			fw_test = true;
+ 		} else {
+ 			ulong parsed = simple_strtoul(argv[i], NULL, 0);
+ 
+@@ -615,6 +692,15 @@
+ 			return CMD_RET_FAILURE;
+ 		}
+ 	}
++
++	if (fw_test) {
++		ret = sheng_touch_run_fw_test(log);
++		if (save_log) {
++			(void)sheng_touch_save_log(log, SHENG_TOUCH_FW_LOG_PATH);
++			free(log);
++		}
++		return !ret ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
++	}
+ 
+ 	if (auto_log) {
+ 		bool match_1m = false, match_19m = false, match_rst = false;
+@@ -644,7 +731,7 @@
+ 			     (!match_1m && !match_19m) ? (match_rst ? "MATCH" : "NO") : "SKIP",
+ 			     ret_rst);
+ 
+-		(void)sheng_touch_save_log(log);
++		(void)sheng_touch_save_log(log, SHENG_TOUCH_LOG_PATH);
+ 		free(log);
+ 		return (match_1m || match_19m || match_rst) ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
+ 	}
+@@ -652,18 +739,19 @@
+ 	ret = sheng_touch_run_pass(log, NULL, speed, do_spi_soft_reset,
+ 				   true, &matched);
+ 	if (save_log) {
+-		(void)sheng_touch_save_log(log);
++		(void)sheng_touch_save_log(log, SHENG_TOUCH_LOG_PATH);
+ 		free(log);
+ 	}
+ 
+ 	return (!ret && matched) ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
+ }
+ 
+ U_BOOT_CMD(sheng_touch_probe, 5, 0, do_sheng_touch_probe,
+ 	   "Probe GENI SPI4 and read Novatek NT36532E chip ID (no gpio133 toggle)",
+-	   "[freq_hz] [--reset] [--save] [--auto-log]\n"
++	   "[freq_hz] [--reset] [--save] [--auto-log] [--fw-test]\n"
+ 	   "  freq_hz    : SPI clock in Hz (default 1000000, max 19200000)\n"
+ 	   "  --reset    : issue SPI-only bootloader reset (0x1FB43E=0x69) before ID read\n"
+-	   "  --save     : save output to linux-boot:/SHENG/TOUCH.TXT\n"
+-	   "  --auto-log : run 1 MHz RO + 19.2 MHz RO (+ SPI-only reset if needed) and save"
++	   "  --save     : save output to linux-boot:/SHENG/TOUCH.TXT (or TOUCHFW.TXT)\n"
++	   "  --auto-log : run 1 MHz RO + 19.2 MHz RO (+ SPI-only reset if needed) and save\n"
++	   "  --fw-test  : load /SHENG/NVTFW.BIN, verify CRC/info + 10x silent poll"
+ );

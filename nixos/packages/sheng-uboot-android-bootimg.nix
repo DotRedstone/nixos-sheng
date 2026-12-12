@@ -57,6 +57,7 @@ let
       ../patches/u-boot/sheng-baseline/sheng/0009-efi-esp-linux-boot-only.patch
       ../patches/u-boot/sheng-baseline/sheng/0010-efi-oneshot-target.patch
       ../patches/u-boot/sheng-baseline/sheng/0011-sheng-spi4-touch-probe.patch
+      ../patches/u-boot/sheng-baseline/sheng/0012-sheng-nt36532e-efi-touch.patch
     ] ++ lib.optionals androidDirectProbe [
       ../patches/u-boot/sheng-baseline/sheng/0006-charger-bypass-direct-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0007-abl-boot-reason-embedded-dt.patch
@@ -151,12 +152,14 @@ let
       CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH=y
       CONFIG_CMD_PMIC=y
       CONFIG_NO_FB_CLEAR=y
-      # [Touch Stage 1: GENI SPI4 & NT36532E Read-Only Probe]
+      # [Touch Stage 1 & 2: GENI SPI4, NT36532E FW Loader & EFI AbsolutePointer]
       CONFIG_SPI=y
       CONFIG_DM_SPI=y
       CONFIG_SPI_QCOM_GENI=y
       CONFIG_CMD_SPI=y
       CONFIG_CMD_SHENG_TOUCH_PROBE=y
+      CONFIG_SHENG_NT36532E_TOUCH=y
+      CONFIG_EFI_SHENG_ABSOLUTE_POINTER=y
       # 继承的 ABL 帧缓冲会在关机充电启动时短暂显示 U-Boot 标志。
       # CONFIG_VIDEO_LOGO is not set
       # This firmware only reads its EFI payload; Android slot writes stay with ABL.
@@ -271,6 +274,10 @@ else
     strings ${firmwareImage} | grep -Fq 'sheng_next}" = touch-probe'
     strings ${firmwareImage} | grep -Fq 'sheng_touch_probe --auto-log'
     strings ${firmwareImage} | grep -Fq '/SHENG/TOUCH.TXT'
+    strings ${firmwareImage} | grep -Fq 'sheng_next}" = touch-fw'
+    strings ${firmwareImage} | grep -Fq 'sheng_touch_probe --fw-test --save'
+    strings ${firmwareImage} | grep -Fq '/SHENG/TOUCHFW.TXT'
+    strings ${firmwareImage} | grep -Fq '/SHENG/NVTFW.BIN'
     ! strings ${firmwareImage} | grep -Fq 'sheng_oneshot_target}" = shell'
     ! strings ${firmwareImage} | grep -Fq 'androidboot.boot_devices=soc/1d84000.ufshc'
   ''}
@@ -334,7 +341,10 @@ else
   grep -Fx 'CONFIG_SPI_QCOM_GENI=y' ${firmware}/.config
   grep -Fx 'CONFIG_CMD_SPI=y' ${firmware}/.config
   grep -Fx 'CONFIG_CMD_SHENG_TOUCH_PROBE=y' ${firmware}/.config
+  grep -Fx 'CONFIG_SHENG_NT36532E_TOUCH=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_SHENG_ABSOLUTE_POINTER=y' ${firmware}/.config
   strings ${firmwareImage} | grep -Fq 'sheng_touch_probe'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/dma-controller@a00000 status)" = 'okay'
   test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000 status)" = 'okay'
   test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000/spi@a90000 status)" = 'okay'
   test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000/spi@a90000/touchscreen@0 compatible)" = 'novatek,NVT-ts-spi'
