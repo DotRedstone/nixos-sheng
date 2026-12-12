@@ -131,7 +131,7 @@ def main():
     args = parser.parse_args()
     hello = args.sandbox.parent / "lib/efi_loader/helloworld.efi"
     env = image_environment(args.image)
-    quiet_value = env["sheng_loader_quiet"].split(" =H", 1)[1]
+    quiet_value = env["sheng_loader_quiet"].split(" LoaderConfigTimeout =H", 1)[1]
     assert bytes.fromhex(quiet_value).decode("utf-16-le") == "menu-disabled\0"
     force_value = env["sheng_recovery_entries"].split(" =H", 1)[1].split(";", 1)[0]
     assert bytes.fromhex(force_value).decode("utf-16-le") == "menu-force\0"
