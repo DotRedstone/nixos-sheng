@@ -22,8 +22,8 @@ zstd -T0 -6 -o out/sheng-live.img.zst out/sheng-live/sheng-live.img
 ```
 
 也可运行原生 ARM64 工作流 [Build Sheng Graphical Live](../.github/workflows/sheng-graphical-live.yml)。
-由 PR 或 push 触发时，以及手动选择默认的 `media=internal` 时，
-工作流上传 `sheng-graphical-live`，内含
+常规 PR、`sheng` 和 `feat/sheng-graphical-live-clean` 分支的构建只生成内置镜像。
+手动选择默认的 `media=internal` 也生成内置镜像。附件 `sheng-graphical-live` 内含
 `sheng-live.img.zst`、`sheng-live.img.zst.sha256` 和 `sheng-live.source-revision`。
 两种镜像均校验 4 KiB ext4 几何、Nix 树属主、Wi-Fi c7 固件、EFI 载荷、GTK
 桌面条目和两个命令入口。
@@ -31,6 +31,19 @@ zstd -T0 -6 -o out/sheng-live.img.zst out/sheng-live/sheng-live.img
 `sheng-live.img` 是刷写文件。`.zst` 用于分发。预留空间按解压后的
 镜像大小计算。若平板需要拉取大型包闭包或从源码构建，应另外给
 `linux-live` 留出足够的空间。首次启动时会把 ext4 扩容到分区末尾。
+
+### 从同一提交构建双介质候选
+
+`ci/sheng-live-candidate` 是实验构建分支。推送包含工作流监测路径变更的候选时，
+两个独立的原生 ARM64 作业分别生成内置与 USB 镜像。候选提交应包含该工作流。
+
+```sh
+git push origin HEAD:refs/heads/ci/sheng-live-candidate
+```
+
+从同一次运行下载 `sheng-graphical-live` 与 `sheng-usb-live`，核对
+`sheng-live.source-revision` 和 `source-revision.txt` 均等于该运行的提交 SHA。
+GitHub 的手动运行入口在工作流进入默认分支后可用。
 
 ### 启动
 
@@ -66,7 +79,8 @@ sgdisk --info=2 out/sheng-usb-live/arm64-live.img
 mtype -i 'out/sheng-usb-live/arm64-live.img@@1048576' ::/loader/entries/arm64-live.conf
 ```
 
-手动运行相同工作流并选择 `media=usb`，从 `sheng-usb-live` 下载 `arm64-live.img`、
+从双介质候选构建获取 USB 附件，或在手动入口选择 `media=usb`。
+从 `sheng-usb-live` 下载 `arm64-live.img`、
 `sha256sums.txt` 和 `source-revision.txt`。打包器检查 AArch64 EFI 头、initramfs、DTB、
 ext4、GPT 主备表及 ESP 文件，并读回根分区与配套 bundle 比较。CI 另外核对
 产物摘要、检出提交、GPT 根分区 UUID 与 EFI 条目，并从匹配的 ext4 载荷验证桌面入口。
