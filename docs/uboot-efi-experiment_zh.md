@@ -734,3 +734,35 @@ NixOS 7.3.0 再次启动。B 槽完整哈希与原始备份一致，A 槽关键�
 尚未具备可日常使用的桌面、服务与更新支持。
 实际分区边界和验收记录见 [存储迁移预案](uboot-efi-storage-plan_zh.md)。
 Android A 槽与更多 Linux 的可行性及验收边界见[多系统路线图](uboot-multiboot-roadmap_zh.md)。
+
+## NT36532E 触控实验
+
+QUP1 SE4 的 CPU FIFO 被禁用时，实验 U-Boot 通过 GPI DMA 访问 NT36532E。
+关机充电路径跳过触控初始化。普通启动时，驱动从 `linux-boot:/SHENG/NVTFW.BIN`
+读取设备已安装的 Novatek 固件并下载到 SRAM，随后提供
+`EFI_ABSOLUTE_POINTER_PROTOCOL`。构建产物不内置固件。
+
+在运行 NixOS 的 B 槽验证时，先确认 `/boot` 是 `linux-boot`，且没有待消费的
+`NEXT.ENV` 请求。已安装固件的源文件为
+`/lib/firmware/novatek/novatek_nt36532e_fw.bin`，复制至 `/boot/SHENG/NVTFW.BIN`
+后核对两份文件的 SHA-256。以 root 身份触发一次自检：
+
+```bash
+esp=/dev/disk/by-partlabel/linux-boot
+test -b "$esp" &&
+  test "$(findmnt -n -t vfat -o SOURCE --target /boot/SHENG)" = "$(readlink -f "$esp")" &&
+  test ! -s /boot/SHENG/NEXT.ENV &&
+  printf 'sheng_next=touch-fw\n' > /boot/SHENG/NEXT.ENV &&
+  sync &&
+  systemctl reboot
+```
+
+提交 `10c87b5` 的实验 `boot_b` 于 2026-12-12 完成实机自检。
+`/boot/SHENG/TOUCHFW.TXT` 识别到 NT36532E Cascade，固件下载及初始化总耗时
+124 ms，硬件 CRC 状态无错误，固件与 EFI 的坐标上限均为 `30480 × 20320`，
+10 次静默轮询未报告触点。`NEXT.ENV` 被清空，回到 NixOS 7.3.0 后
+`systemctl is-system-running` 为 `running`，且 Linux 枚举了
+`NVTCapacitiveTouchScreen`。ESP 卸载后 `fsck.vfat -n` 通过。
+
+静默轮询仅覆盖无触点场景。图形引导界面的按下与抬起、全屏坐标及选定系统的实际交接
+需要点按验收。图形预览从 systemd-boot 的 `Sheng Boot UI (Preview)` 条目进入。
