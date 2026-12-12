@@ -38,6 +38,9 @@ mkShengEfiApp {
     hostcc=${buildPackages.stdenv.cc}/bin/cc
     flags=(-std=c11 -O2 -Wall -Wextra -Werror -fshort-wchar -fno-builtin
            "-I$work/gen-include" "-I$srcdir/include")
+    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_bls_catalog.c" "$srcdir/src/sheng_bls.c" -o "$work/bls-check"
+    "$work/bls-check"
+
     painters=("$srcdir"/src/{sheng_ui,sheng_gfx,sheng_art,sheng_bls}.c)
     "$hostcc" "''${flags[@]}" "$srcdir/tools/preview_boot_ui.c" "''${painters[@]}" -o "$work/preview"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm"
