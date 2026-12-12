@@ -643,12 +643,13 @@ stage-1 判定，再交给 stage-2 充电目标。备份 `boot_b` 的刷回与�
 断电冷启动和恢复键均已实测。统一菜单中的 Android 启动和长期可用的其他 Linux 条目
 仍未验收；本实验分支不得作为完整多系统支持合并或发布刷机镜像。
 
-## 已接入的 EFI 载荷更新路径
+## EFI 世代同步、安装与回退
 
-`services.sheng-uboot-efi` 向 rootfs 安装 `sheng-efi`，并通过
-`sheng-efi-sync-generations.path` 监听系统 profile 的世代变化。普通 `nixos-rebuild` 只增加或切换 stage-2 世代；同步服务在 ESP 上为现存且内核闭包与 EFI 载荷一致的 `system-N-link` 生成 Type #1 条目，把匹配的 `system` profile 条目设为默认。不匹配的默认世代会使同步失败，已有菜单保持不变。它不会覆盖固定的 EFI 内核、DTB 或 stage-1 initrd。
-
-手动核对或同步菜单：
+`services.sheng-uboot-efi` 安装 `sheng-efi`。其 path 单元监听系统 profile 的变化，
+为内核闭包匹配且仍可运行的 `system-N-link` 生成 Type #1 条目。普通 stage-2 升级以
+`system` profile 指向的编号为默认，即使菜单超过 48 个条目也使用这个明确的编号。
+默认 profile 缺失或与 EFI 载荷的内核不匹配时，同步会报错。旧载荷缺少内核闭包标识时，
+同步使用其 BLS 版本记录核对内核发行号。
 
 ```bash
 sudo sheng-efi sync-generations
@@ -656,13 +657,13 @@ bootctl --esp-path=/boot list
 sudo sheng-efi status
 ```
 
-旧版本设备系统尚无该命令时，可以从仓库执行
-`sudo bash nixos/scripts/sheng-efi-generations.sh /boot`。同步脚本只接受
-PARTLABEL 为 `linux-boot` 的 FAT ESP，先写入世代条目并校验它们引用的载荷，最后才替换
-`loader.conf` 默认项和 manifest。不可变的旧 EFI 载荷条目保持可选，失效或已被清理的
-NixOS profile 条目会从 ESP 菜单移除。
+同步先发布新世代条目并写入默认项，再删除已失效的数字世代条目，最后重建
+`manifest.sha256`。固定的 NixOS EFI 条目、社区条目、Android 配置及其文件仍会保留。
+对旧系统直接执行 `bash nixos/scripts/sheng-efi-generations.sh /boot` 时，需要 root 权限，
+并应先确认 ESP 安装或回退已经完成。独立脚本和已安装的管理命令共用一把 ESP 锁，
+但独立脚本只读取 ESP 和系统 profile。
 
-构建新的、不可变的 ESP 文件树后，使用 root 身份显式安装：
+需要更新固定载荷时，构建 ESP 文件树并显式安装。
 
 ```bash
 nix build ./nixos#shengUbootEfiEsp -o result/sheng-efi-esp
@@ -670,19 +671,55 @@ sudo sheng-efi install "$PWD/result/sheng-efi-esp/esp"
 sudo sheng-efi status
 ```
 
-安装器只接受含完整 `manifest.sha256` 的 `shengUbootEfiEsp/esp` 树，并确认 `/boot` 是
-PARTLABEL 为 `linux-boot` 的 FAT ESP。它先把新的版本化目录
-`EFI/NixOS/sheng-<kernel-version>-<payload-hash>/`、BLS 条目和 systemd-boot 写入临时目录，再逐文件校验；
-新载荷全部存在后才用重命名切换 `loader.conf` 的默认项，再同步世代条目。安装前还会核对载荷记录的内核 store 路径与当前系统内核闭包完全一致，并确认运行内核版本相同；不满足时拒绝写入 ESP。旧 BLS 条目和旧内核/initrd/DTB 保留在 ESP；旧 `loader.conf` 和 `BOOTAA64.EFI` 备份在 `/var/lib/sheng-efi/`，供 `sheng-efi rollback` 使用。早期安装只在 ESP 留有 `BOOTAA64.EFI.previous` 时，回退器会使用这份备份。
-
-如果还没有重启，或者在仍可进入 stage-2 时决定撤销默认项：
+安装前确认已将 PARTLABEL 为 `linux-boot` 的 FAT ESP 挂载在 `/boot`，并启动到与新载荷
+匹配的 NixOS 内核。安装器校验暂存文件的完整清单、当前系统内核闭包、运行内核发行号
+和默认 profile。随后发布版本化内核、initrd、DTB 与固定 BLS 条目，保留旧载荷。
+升级和回退都先切换到对应的固定条目，再让数字世代条目引用该载荷。旧 boot manager
+和以固定条目为默认的 loader 配置备份到 ESP 和 `/var/lib/sheng-efi/previous/`，
+其中 rootfs 快照也记录未完成的安装。回退器仍兼容旧版的平铺备份及 ESP 侧的
+`BOOTAA64.EFI.previous`。
 
 ```bash
 sudo sheng-efi rollback
 sudo sheng-efi status
 ```
 
-回退先校验旧 boot manager 备份，再恢复 `BOOTAA64.EFI` 和旧默认项；如果备份缺失，命令会在切换默认项前报错。ESP 的 FAT 文件替换不具备跨文件事务能力，回退完成后仍需执行 `sheng-efi status` 核对清单与默认项。若设备已无法进入 stage-2，须从 ABL fastboot 将已知可启动的 Mobile NixOS 镜像刷回 `boot_b`，不能依赖设备内的回退命令。
+回退前需要旧载荷、boot manager 备份和可启动的默认 profile。旧载荷有闭包标识时，
+回退要求它与当前系统内核闭包一致。更早的载荷仅按运行内核发行号核对。回退恢复上一套
+EFI 载荷和 boot manager，默认世代继续取自当前 `system` profile。若要回退 NixOS
+stage-2 配置，先选择匹配的旧系统 profile，再同步菜单。
+
+### 中断恢复与实机验收
+
+管理命令串行更新 ESP，定期将文件写回设备。FAT 缺少跨文件事务；断电或 I/O 错误后，
+boot manager、`loader.conf` 与 manifest 可能来自不同更新阶段。同步报告错误后可先看
+`loader.conf` 指向的条目及载荷是否齐全，再重跑同步修复条目和清单。若 `status` 报告
+安装中断，重跑同一份 ESP 产物的安装，或在旧载荷和内核仍配对时执行回退。若报告回退
+中断，重跑回退。更早版本遗留的悬空默认项需要从有效备份恢复或明确选定已知可用的
+固定条目。若 FAT 损坏或已无法进入 stage-2，应使用留存的 ESP 备份与已知可启动的
+Mobile NixOS B 槽镜像，按 [RC 恢复流程](uboot-dualboot-rc_zh.md) 进入恢复环境。
+
+本地普通目录回归使用合成 BLS、载荷和系统 profile，与真实 ESP 和硬件分开验证。
+
+```bash
+bash scripts/test-sheng-efi.sh
+nix eval ./nixos#nixosConfigurations.sheng.config.systemd.services.sheng-efi-sync-generations.serviceConfig.ExecStart --raw
+nix build ./nixos#packages.aarch64-linux.mobileRootfsImage --dry-run --no-link
+```
+
+7.3 候选合流后，按同一提交构建 rootfs 和 EFI 产物。此修复随已安装的 stage-2 系统
+更新即可获得。使用 B 槽和独立 ESP 验收以下行为。
+
+1. 记录 ESP、boot manager、固定条目和 Android 配置的备份及摘要。用同内核闭包的
+   `nixos-rebuild boot` 新增世代，对比 `readlink /nix/var/nix/profiles/system`、
+   `bootctl --esp-path=/boot list` 和 `sheng-efi status` 的默认编号。
+2. 重启验证默认项，再手选旧世代并核对 `/proc/cmdline`、
+   `readlink -f /run/current-system`、`uname -r`。删除一个已备份且不再需要的世代后，
+   同步应清理相应菜单项。社区启动项与 Android 配置的摘要应一致。
+3. 用同闭包的新载荷验证安装、重启、回退及再次启动，并逐次核对默认项与 manifest。
+   在仍可恢复的环境里分别验证不同内核闭包的安装和回退会被拒绝。检查服务状态与
+   选中的实际世代。ESP 上的文件校验只覆盖列入清单的字节；实际启动仍取决于 stage-1、
+   Nix store 闭包和 boot manager。
 
 boot 镜像和 ESP 载荷由两个独立 workflow 构建。准备同一发布候选时，应从同一实验分支提交分别手动触发两项 workflow，核对两份 artifact 内的 `*.source-revision` 完全相同，且等于审查的分支提交；再分别校验 boot 镜像 SHA-256 和 ESP 的 `manifest.sha256`。PR 自动构建采用 GitHub 临时合并提交，`source-revision` 不等于 PR 分支提交，不能直接与分支手动构建产物配对。内核版本、U-Boot 版本或 workflow 均成功不能代替提交一致性检查。
 
