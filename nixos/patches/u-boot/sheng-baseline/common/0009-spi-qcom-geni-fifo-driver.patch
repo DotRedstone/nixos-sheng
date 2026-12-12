@@ -50,7 +50,7 @@ drivers/dma/qcom/gpi.c:
  obj-$(CONFIG_ROCKCHIP_SFC) += rockchip_sfc.o
 --- /dev/null
 +++ b/drivers/spi/spi-geni-qcom.c
-@@ -0,0 +1,1701 @@
+@@ -0,0 +1,1744 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Qualcomm GENI QUPv3 SPI controller driver (FIFO + polling GPI DMA)
@@ -658,38 +658,66 @@ drivers/dma/qcom/gpi.c:
 +static void geni_gpi_teardown(struct geni_spi_priv *priv)
 +{
 +	struct geni_gpi_state *gpi = &priv->gpi;
++	bool all_ch_stopped = true;
 +	int chid;
 +
 +	if (!gpi->dma_dev || !gpi->ee_base)
 +		return;
 +
 +	for (chid = 0; chid < 2; chid++) {
++		bool ch_stopped = true;
++
 +		if (gpi->ch_started[chid]) {
-+			(void)gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_STOP,
-+					      CH_STATE_STOPPED, true);
-+			gpi->ch_started[chid] = false;
++			if (gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_STOP,
++					    CH_STATE_STOPPED, true))
++				ch_stopped = false;
++			else
++				gpi->ch_started[chid] = false;
 +		}
 +		if (gpi->ch_allocated[chid]) {
-+			(void)gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_RESET,
-+					      CH_STATE_ALLOCATED, true);
-+			(void)gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_DE_ALLOC,
-+					      CH_STATE_NOT_ALLOCATED, false);
-+			gpi->ch_allocated[chid] = false;
++			if (ch_stopped &&
++			    gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_RESET,
++					    CH_STATE_ALLOCATED, true))
++				ch_stopped = false;
++			if (ch_stopped) {
++				if (gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_DE_ALLOC,
++						    CH_STATE_NOT_ALLOCATED, false))
++					ch_stopped = false;
++				else
++					gpi->ch_allocated[chid] = false;
++			}
 +		}
-+		gpi_ring_free(&gpi->ch_ring[chid]);
++		if (ch_stopped) {
++			gpi_ring_free(&gpi->ch_ring[chid]);
++		} else {
++			all_ch_stopped = false;
++			log_err("geni-spi: GPII%u CH%u teardown incomplete; retaining ring memory\n",
++				gpi->gpii_id, chid);
++		}
 +	}
 +
 +	if (gpi->ev_allocated) {
-+		(void)gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_DE_ALLOC,
-+				      EV_STATE_NOT_ALLOCATED, false);
-+		gpi->ev_allocated = false;
++		bool ev_stopped = false;
++
++		if (all_ch_stopped &&
++		    !gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_DE_ALLOC,
++				     EV_STATE_NOT_ALLOCATED, false)) {
++			gpi->ev_allocated = false;
++			ev_stopped = true;
++		}
++		if (ev_stopped)
++			gpi_ring_free(&gpi->ev_ring);
++		else
++			log_err("geni-spi: GPII%u EV teardown incomplete; retaining EV ring memory\n",
++				gpi->gpii_id);
++	} else if (all_ch_stopped) {
++		gpi_ring_free(&gpi->ev_ring);
 +	}
-+	gpi_ring_free(&gpi->ev_ring);
 +
 +	if (gpi->irqs_configured)
 +		gpi_config_interrupts(gpi, false);
 +
-+	if (gpi->dma_dev) {
++	if (gpi->dma_dev && all_ch_stopped && !gpi->ev_allocated) {
 +		struct qcom_gpi_dma_priv *dpriv = dev_get_priv(gpi->dma_dev);
 +
 +		if (dpriv)
@@ -698,10 +726,13 @@ drivers/dma/qcom/gpi.c:
 +	priv->gpi_mode = false;
 +}
 +
-+static int geni_gpi_terminate_and_restart(struct geni_spi_priv *priv)
++static int geni_gpi_terminate_and_restart(struct geni_spi_priv *priv,
++					  bool *dma_quiesced)
 +{
 +	struct geni_gpi_state *gpi = &priv->gpi;
 +	int chid, ret;
++
++	*dma_quiesced = false;
 +
 +	for (chid = 0; chid < 2; chid++) {
 +		ret = gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_STOP,
@@ -720,6 +751,8 @@ drivers/dma/qcom/gpi.c:
 +		geni_dma_flush(gpi->ch_ring[chid].base, gpi->ch_ring[chid].len);
 +		gpi_program_ch_context(gpi, chid);
 +	}
++
++	*dma_quiesced = true;
 +
 +	/* Consume any stale events already placed into ev_ring. */
 +	{
@@ -1044,14 +1077,24 @@ drivers/dma/qcom/gpi.c:
 +	}
 +
 +	if (!tx_done || (need_rx && !rx_done)) {
++		bool dma_quiesced = false;
++
 +		dev_err(bus, "GPI SPI timeout (len=%u tx_done=%u rx_done=%u TYPE_IRQ=%#010x ERR=%#010x)\n",
 +			len, tx_done, rx_done,
 +			readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n)),
 +			readl(gpi->ee_base + GPII_n_ERROR_LOG_OFFS(n)));
-+		if (geni_gpi_terminate_and_restart(priv))
++		if (geni_gpi_terminate_and_restart(priv, &dma_quiesced))
 +			priv->broken = true;
-+		free(tx_bounce);
-+		free(rx_bounce);
++		/*
++		 * Only free DMA bounce buffers if hardware STOP+RESET succeeded;
++		 * retaining a few KiB is safer than letting active DMA corrupt heap.
++		 */
++		if (dma_quiesced) {
++			free(tx_bounce);
++			free(rx_bounce);
++		} else {
++			dev_err(bus, "GPII%u not quiesced; retaining DMA bounce buffers\n", n);
++		}
 +		return -ETIMEDOUT;
 +	}
 +

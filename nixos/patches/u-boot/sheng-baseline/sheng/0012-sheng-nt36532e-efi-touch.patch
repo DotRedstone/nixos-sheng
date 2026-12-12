@@ -106,7 +106,7 @@ such as sheng-boot-ui.efi:
  		if (ret != EFI_SUCCESS)
 --- /dev/null
 +++ b/include/sheng_nt36532e.h
-@@ -0,0 +1,62 @@
+@@ -0,0 +1,63 @@
 +/* SPDX-License-Identifier: GPL-2.0 */
 +/*
 + * Xiaomi Pad 6S Pro 12.4 (sheng) Novatek NT36532E SPI4 touchscreen interface
@@ -119,6 +119,7 @@ such as sheng-boot-ui.efi:
 +#define SHENG_NVT_FW_PATH		"/SHENG/NVTFW.BIN"
 +#define SHENG_NVT_DEFAULT_MAX_X		3048U
 +#define SHENG_NVT_DEFAULT_MAX_Y		2032U
++#define SHENG_NVT_SUPER_THRESHOLD	10000U
 +
 +struct sheng_nvt_info {
 +	u8 chip_id[6];
@@ -133,11 +134,13 @@ such as sheng-boot-ui.efi:
 +	u8 y_num;
 +	u16 abs_x_max;
 +	u16 abs_y_max;
++	u32 super_max_x;
++	u32 super_max_y;
 +	u16 nvt_pid;
 +	u8 crc_reg;
 +	bool crc_done;
-+	bool ilm_crc_ok;
-+	bool dlm_crc_ok;
++	bool ilm_crc_err;
++	bool dlm_crc_err;
 +	u32 ilm_crc_bin;
 +	u32 ilm_crc_res;
 +	u32 dlm_crc_bin;
@@ -151,10 +154,8 @@ such as sheng-boot-ui.efi:
 +struct sheng_nvt_sample {
 +	bool pressed;
 +	u8 finger_cnt;
-+	u16 x;
-+	u16 y;
-+	u32 x_super;
-+	u32 y_super;
++	u32 x;
++	u32 y;
 +	int irq_level;
 +	u8 fw_state[6];
 +	u8 raw_slot0[16];
@@ -171,7 +172,7 @@ such as sheng-boot-ui.efi:
 +#endif /* _SHENG_NT36532E_H */
 --- /dev/null
 +++ b/drivers/input/sheng_nt36532e.c
-@@ -0,0 +1,995 @@
+@@ -0,0 +1,1037 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Novatek NT36532E Cascade SPI4 SRAM firmware loader and touch reader
@@ -214,6 +215,7 @@ such as sheng-boot-ui.efi:
 +#define NVT_FLASH_SECTOR_SIZE		4096U
 +#define NVT_FLASH_END_FLAG_LEN		3U
 +#define NVT_MAX_PARTITIONS		64U
++#define NVT_INIT_BUDGET_MS		1500UL
 +
 +/* [NT36532E Cascade Register Map (nt36xxx_mem_map.h)] */
 +#define NVT_CHIP_VER_TRIM_ADDR		0x1fb104U
@@ -580,13 +582,21 @@ such as sheng-boot-ui.efi:
 +	return nvt_spi_write_small(slave, cmd, 5);
 +}
 +
++static bool nvt_budget_expired(ulong t_start)
++{
++	return get_timer(t_start) >= NVT_INIT_BUDGET_MS;
++}
++
 +static int nvt_write_sram(struct spi_slave *slave, u8 *xfer_buf,
 +			  const u8 *fwdata, u32 sram_addr, u32 size,
-+			  u32 bin_addr)
++			  u32 bin_addr, ulong t_budget)
 +{
 +	while (size) {
 +		u32 chunk = (size < NVT_TRANSFER_LEN) ? size : NVT_TRANSFER_LEN;
 +		int ret;
++
++		if (nvt_budget_expired(t_budget))
++			return -ETIMEDOUT;
 +
 +		ret = nvt_set_page(slave, sram_addr);
 +		if (ret)
@@ -606,12 +616,14 @@ such as sheng-boot-ui.efi:
 +	return 0;
 +}
 +
-+static int nvt_wait_tx_auto_copy(struct spi_slave *slave)
++static int nvt_wait_tx_auto_copy(struct spi_slave *slave, ulong t_budget)
 +{
 +	u8 val = 0xff;
 +	int i, ret;
 +
 +	for (i = 0; i < 200; i++) {
++		if (nvt_budget_expired(t_budget))
++			return -ETIMEDOUT;
 +		ret = nvt_set_page(slave, NVT_TX_AUTO_COPY_EN);
 +		if (ret)
 +			return ret;
@@ -645,7 +657,8 @@ such as sheng-boot-ui.efi:
 +	return nvt_spi_write_small(ctx->slave, crc_cmd, sizeof(crc_cmd));
 +}
 +
-+static int nvt_check_fw_reset_state(struct sheng_nvt_ctx *ctx, u8 min_state)
++static int nvt_check_fw_reset_state(struct sheng_nvt_ctx *ctx, u8 min_state,
++				    ulong t_budget)
 +{
 +	int retry_max = (min_state == NVT_RESET_STATE_INIT) ? 15 : 50;
 +	u8 buf[5] = { 0 };
@@ -656,6 +669,8 @@ such as sheng-boot-ui.efi:
 +		return ret;
 +
 +	for (i = 0; i <= retry_max; i++) {
++		if (nvt_budget_expired(t_budget))
++			return -ETIMEDOUT;
 +		ret = nvt_spi_read_small(ctx->slave, NVT_EVENT_MAP_RESET_COMPLETE,
 +					 buf, sizeof(buf));
 +		if (ret)
@@ -674,19 +689,44 @@ such as sheng-boot-ui.efi:
 +{
 +	u8 reg = 0;
 +
++	/*
++	 * BLD_ILM_DLM_CRC_ADDR (0x1FB533): bit2=crc_done, bit0=ilm_err, bit1=dlm_err
++	 * (0 means pass). Note: once MCU boots past RESET_STATE_INIT, running FW may
++	 * reuse R_DLM_CHECKSUM_ADDR (0x1FB524) for overlay/runtime DMA CRC.
++	 */
 +	if (!nvt_set_page(ctx->slave, NVT_BLD_ILM_DLM_CRC_ADDR) &&
 +	    !nvt_spi_read_small(ctx->slave, (u8)(NVT_BLD_ILM_DLM_CRC_ADDR & 0x7f),
 +				&reg, 1)) {
 +		ctx->info.crc_reg = reg;
 +		ctx->info.crc_done = !!(reg & BIT(2));
-+		ctx->info.ilm_crc_ok = !!(reg & BIT(0));
-+		ctx->info.dlm_crc_ok = !!(reg & BIT(1));
++		ctx->info.ilm_crc_err = !!(reg & BIT(0));
++		ctx->info.dlm_crc_err = !!(reg & BIT(1));
 +	}
 +
 +	(void)nvt_read_u32(ctx->slave, NVT_R_ILM_CHECKSUM_ADDR,
 +			   &ctx->info.ilm_crc_res);
 +	(void)nvt_read_u32(ctx->slave, NVT_R_DLM_CHECKSUM_ADDR,
 +			   &ctx->info.dlm_crc_res);
++}
++
++static void nvt_normalize_super_bounds(struct sheng_nvt_info *info)
++{
++	if (!info->abs_x_max)
++		info->abs_x_max = SHENG_NVT_DEFAULT_MAX_X;
++	if (!info->abs_y_max)
++		info->abs_y_max = SHENG_NVT_DEFAULT_MAX_Y;
++
++	/*
++	 * Sheng NT36532E firmware already reports x10 super-resolution bounds
++	 * (30480x20320) in EVENT_MAP_FWINFO. Normalize both firmware styles to
++	 * super-resolution coordinates matching Linux /dev/input/event3.
++	 */
++	info->super_max_x = (info->abs_x_max >= SHENG_NVT_SUPER_THRESHOLD) ?
++			    (u32)info->abs_x_max :
++			    (u32)info->abs_x_max * NVT_SUPER_RES_N;
++	info->super_max_y = (info->abs_y_max >= SHENG_NVT_SUPER_THRESHOLD) ?
++			    (u32)info->abs_y_max :
++			    (u32)info->abs_y_max * NVT_SUPER_RES_N;
 +}
 +
 +static int nvt_get_fw_info(struct sheng_nvt_ctx *ctx)
@@ -710,17 +750,13 @@ such as sheng-boot-ui.efi:
 +			ctx->info.abs_x_max = (u16)((buf[4] << 8) | buf[5]);
 +			ctx->info.abs_y_max = (u16)((buf[6] << 8) | buf[7]);
 +			ctx->info.nvt_pid = (u16)((buf[35] << 8) | buf[34]);
-+			if (!ctx->info.abs_x_max)
-+				ctx->info.abs_x_max = SHENG_NVT_DEFAULT_MAX_X;
-+			if (!ctx->info.abs_y_max)
-+				ctx->info.abs_y_max = SHENG_NVT_DEFAULT_MAX_Y;
++			nvt_normalize_super_bounds(&ctx->info);
 +			return 0;
 +		}
 +		mdelay(5);
 +	}
 +
-+	ctx->info.abs_x_max = SHENG_NVT_DEFAULT_MAX_X;
-+	ctx->info.abs_y_max = SHENG_NVT_DEFAULT_MAX_Y;
++	nvt_normalize_super_bounds(&ctx->info);
 +	return -EIO;
 +}
 +
@@ -845,6 +881,9 @@ such as sheng-boot-ui.efi:
 +	ulong t_total, t_step;
 +	int retry, ret;
 +
++	if (info_out)
++		memset(info_out, 0, sizeof(*info_out));
++
 +	if (ctx->ready) {
 +		if (info_out)
 +			*info_out = ctx->info;
@@ -858,8 +897,12 @@ such as sheng-boot-ui.efi:
 +	t_step = get_timer(0);
 +	ret = nvt_load_fw_file(&fwdata, &fwsize);
 +	ctx->info.fat_read_ms = get_timer(t_step);
-+	if (ret)
++	if (ret) {
++		ctx->info.total_ms = get_timer(t_total);
++		if (info_out)
++			*info_out = ctx->info;
 +		return ret;
++	}
 +	ctx->info.fw_size = (u32)fwsize;
 +
 +	ret = nvt_find_fw_write_size(fwdata, fwsize, &write_size);
@@ -949,6 +992,12 @@ such as sheng-boot-ui.efi:
 +	/* 4. Download SRAM firmware with HW CRC and Cascade auto-copy. */
 +	t_step = get_timer(0);
 +	for (retry = 0; retry < 3; retry++) {
++		if (nvt_budget_expired(t_total)) {
++			log_err("sheng-nvt: init exceeded %lu ms budget\n", NVT_INIT_BUDGET_MS);
++			ret = -ETIMEDOUT;
++			break;
++		}
++
 +		ret = nvt_bootloader_reset(ctx);
 +		if (ret)
 +			continue;
@@ -978,7 +1027,7 @@ such as sheng-boot-ui.efi:
 +			ret = nvt_write_sram(ctx->slave, xfer_buf, fwdata,
 +					     bin_map[list].sram_addr,
 +					     bin_map[list].size + 1U,
-+					     bin_map[list].bin_addr);
++					     bin_map[list].bin_addr, t_total);
 +			if (ret)
 +				break;
 +		}
@@ -986,7 +1035,7 @@ such as sheng-boot-ui.efi:
 +			continue;
 +
 +		if (casc_2nd) {
-+			ret = nvt_wait_tx_auto_copy(ctx->slave);
++			ret = nvt_wait_tx_auto_copy(ctx->slave, t_total);
 +			if (ret)
 +				continue;
 +		}
@@ -1000,7 +1049,7 @@ such as sheng-boot-ui.efi:
 +			continue;
 +		mdelay(5);
 +
-+		ret = nvt_check_fw_reset_state(ctx, NVT_RESET_STATE_INIT);
++		ret = nvt_check_fw_reset_state(ctx, NVT_RESET_STATE_INIT, t_total);
 +		nvt_read_crc_status(ctx);
 +		if (!ret)
 +			break;
@@ -1011,7 +1060,7 @@ such as sheng-boot-ui.efi:
 +
 +	/* 5. Wait for ReK baseline completion and fetch active FW geometry. */
 +	t_step = get_timer(0);
-+	ret = nvt_check_fw_reset_state(ctx, NVT_RESET_STATE_REK);
++	ret = nvt_check_fw_reset_state(ctx, NVT_RESET_STATE_REK, t_total);
 +	ctx->info.rek_ms = get_timer(t_step);
 +	if (ret)
 +		goto err_free_xfer;
@@ -1019,7 +1068,7 @@ such as sheng-boot-ui.efi:
 +	ret = nvt_get_fw_info(ctx);
 +	if (ret)
 +		log_warning("sheng-nvt: nvt_get_fw_info failed (%d), using default %ux%u\n",
-+			    ret, ctx->info.abs_x_max, ctx->info.abs_y_max);
++			    ret, ctx->info.super_max_x, ctx->info.super_max_y);
 +
 +	nvt_setup_irq_gpio(ctx);
 +	ctx->info.total_ms = get_timer(t_total);
@@ -1041,6 +1090,9 @@ such as sheng-boot-ui.efi:
 +	free(bin_map);
 +err_free_fw:
 +	free(fwdata);
++	ctx->info.total_ms = get_timer(t_total);
++	if (info_out)
++		*info_out = ctx->info;
 +	return ret;
 +}
 +
@@ -1112,23 +1164,14 @@ such as sheng-boot-ui.efi:
 +
 +		x_sup = ((u32)slot[9] << 8) | (u32)slot[8];
 +		y_sup = ((u32)slot[11] << 8) | (u32)slot[10];
-+		if (x_sup > (u32)ctx->info.abs_x_max * NVT_SUPER_RES_N ||
-+		    y_sup > (u32)ctx->info.abs_y_max * NVT_SUPER_RES_N)
++		if (x_sup > ctx->info.super_max_x ||
++		    y_sup > ctx->info.super_max_y)
 +			continue;
 +
 +		if (!sample->pressed) {
-+			u32 x = x_sup / NVT_SUPER_RES_N;
-+			u32 y = y_sup / NVT_SUPER_RES_N;
-+
-+			if (x > ctx->info.abs_x_max)
-+				x = ctx->info.abs_x_max;
-+			if (y > ctx->info.abs_y_max)
-+				y = ctx->info.abs_y_max;
 +			sample->pressed = true;
-+			sample->x = (u16)x;
-+			sample->y = (u16)y;
-+			sample->x_super = x_sup;
-+			sample->y_super = y_sup;
++			sample->x = x_sup;
++			sample->y = y_sup;
 +		}
 +		sample->finger_cnt++;
 +	}
@@ -1169,7 +1212,7 @@ such as sheng-boot-ui.efi:
 +}
 --- /dev/null
 +++ b/lib/efi_loader/efi_sheng_touch.c
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,352 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Standard UEFI 2.10 EFI_ABSOLUTE_POINTER_PROTOCOL implementation for
@@ -1221,6 +1264,7 @@ such as sheng-boot-ui.efi:
 +#define TOUCH_EVENT_QUEUE_CAP		4U
 +#define TOUCH_POLL_PERIOD_MS		10UL
 +#define TOUCH_IRQ_MIN_PERIOD_MS		2UL
++#define TOUCH_MAX_CONSEC_ERRORS		5U
 +#define TOUCH_TIMER_PERIOD_100NS	(TOUCH_POLL_PERIOD_MS * 10000ULL)
 +
 +static const efi_guid_t efi_guid_absolute_pointer_protocol =
@@ -1237,9 +1281,11 @@ such as sheng-boot-ui.efi:
 +static unsigned int ev_count;
 +
 +static bool prev_pressed;
-+static u16 prev_x;
-+static u16 prev_y;
++static u32 prev_x;
++static u32 prev_y;
 +static ulong last_poll_ms;
++static unsigned int consec_poll_errors;
++static bool touch_faulted;
 +static bool touch_exited;
 +static bool touch_registered;
 +
@@ -1291,9 +1337,10 @@ such as sheng-boot-ui.efi:
 +{
 +	struct sheng_nvt_sample sample;
 +	ulong elapsed;
-+	int irq;
++	int irq, err;
 +
-+	if (touch_exited || !touch_registered || !sheng_nvt_is_ready())
++	if (touch_exited || touch_faulted || !touch_registered ||
++	    !sheng_nvt_is_ready())
 +		return;
 +
 +	elapsed = get_timer(last_poll_ms);
@@ -1309,8 +1356,27 @@ such as sheng-boot-ui.efi:
 +	}
 +
 +	last_poll_ms = get_timer(0);
-+	if (sheng_nvt_poll(&sample))
++	err = sheng_nvt_poll(&sample);
++	if (err) {
++		if (err != -EAGAIN) {
++			consec_poll_errors++;
++			if (consec_poll_errors >= TOUCH_MAX_CONSEC_ERRORS) {
++				touch_faulted = true;
++				if (touch_timer_event)
++					efi_set_timer(touch_timer_event,
++						      EFI_TIMER_STOP, 0);
++				touch_queue_clear();
++				prev_pressed = false;
++				if (touch_proto.wait_for_input)
++					touch_proto.wait_for_input->is_signaled = false;
++				log_warning("Sheng touch disabled after %u consecutive SPI poll errors (last=%d)\n",
++					    consec_poll_errors, err);
++				return;
++			}
++		}
 +		goto maybe_signal;
++	}
++	consec_poll_errors = 0;
 +
 +	if (sample.pressed) {
 +		if (!prev_pressed) {
@@ -1358,10 +1424,12 @@ such as sheng-boot-ui.efi:
 +
 +	if (!this || !state)
 +		return EFI_EXIT(EFI_INVALID_PARAMETER);
-+	if (touch_exited)
++	if (touch_exited || touch_faulted)
 +		return EFI_EXIT(EFI_DEVICE_ERROR);
 +
 +	efi_touch_service(false);
++	if (touch_faulted)
++		return EFI_EXIT(EFI_DEVICE_ERROR);
 +
 +	if (touch_queue_pop(state)) {
 +		ret = EFI_SUCCESS;
@@ -1429,8 +1497,8 @@ such as sheng-boot-ui.efi:
 +	touch_mode.absolute_min_x = 0;
 +	touch_mode.absolute_min_y = 0;
 +	touch_mode.absolute_min_z = 0;
-+	touch_mode.absolute_max_x = info.abs_x_max;
-+	touch_mode.absolute_max_y = info.abs_y_max;
++	touch_mode.absolute_max_x = info.super_max_x;
++	touch_mode.absolute_max_y = info.super_max_y;
 +	touch_mode.absolute_max_z = 1;
 +	touch_mode.attributes = 0;
 +
@@ -1467,6 +1535,8 @@ such as sheng-boot-ui.efi:
 +
 +	touch_queue_clear();
 +	prev_pressed = false;
++	consec_poll_errors = 0;
++	touch_faulted = false;
 +	touch_exited = false;
 +	last_poll_ms = get_timer(0);
 +	touch_registered = true;
@@ -1477,7 +1547,7 @@ such as sheng-boot-ui.efi:
 +		log_warning("Failed to arm Sheng touch polling timer\n");
 +
 +	log_info("Sheng NT36532E EFI_ABSOLUTE_POINTER_PROTOCOL ready (fw=%#04x, %ux%u, %lums)\n",
-+		 info.fw_ver, info.abs_x_max, info.abs_y_max, info.total_ms);
++		 info.fw_ver, info.super_max_x, info.super_max_y, info.total_ms);
 +	return EFI_SUCCESS;
 +
 +err_close_exit:
@@ -1522,7 +1592,7 @@ such as sheng-boot-ui.efi:
  {
  	char dev_part[16];
  	loff_t actwrite = 0;
-@@ -549,35 +551,110 @@
+@@ -549,35 +551,112 @@
  		return ret;
  	}
  
@@ -1564,7 +1634,7 @@ such as sheng-boot-ui.efi:
 +#if IS_ENABLED(CONFIG_SHENG_NT36532E_TOUCH)
 +static int sheng_touch_run_fw_test(struct probe_log *log)
 +{
-+	struct sheng_nvt_info info;
++	struct sheng_nvt_info info = { 0 };
 +	struct sheng_nvt_sample sample;
 +	struct udevice *bus = NULL;
 +	unsigned int false_triggers = 0;
@@ -1576,8 +1646,8 @@ such as sheng-boot-ui.efi:
 +
 +	ret = sheng_nvt_init(&info);
 +	if (ret) {
-+		probe_printf(log, "sheng_nvt_init FAILED (err=%d, fat_ms=%lu, dl_ms=%lu)\n",
-+			     ret, info.fat_read_ms, info.dl_ms);
++		probe_printf(log, "sheng_nvt_init FAILED (err=%d, fat_ms=%lu, dl_ms=%lu, total_ms=%lu)\n",
++			     ret, info.fat_read_ms, info.dl_ms, info.total_ms);
 +		return ret;
 +	}
 +
@@ -1590,17 +1660,19 @@ such as sheng-boot-ui.efi:
 +		     info.fw_size, info.fw_write_size, info.partitions);
 +	probe_printf(log, "timing_ms: fat_read=%lu sram_dl=%lu rek=%lu total=%lu\n",
 +		     info.fat_read_ms, info.dl_ms, info.rek_ms, info.total_ms);
-+	probe_printf(log, "crc: reg=%#04x done=%u ilm_bit=%u dlm_bit=%u\n",
-+		     info.crc_reg, info.crc_done, info.ilm_crc_ok, info.dlm_crc_ok);
++	probe_printf(log, "crc: reg=%#04x done=%u ilm_err=%u dlm_err=%u (%s)\n",
++		     info.crc_reg, info.crc_done, info.ilm_crc_err, info.dlm_crc_err,
++		     (info.crc_done && !info.ilm_crc_err && !info.dlm_crc_err) ? "PASS" : "FAIL");
 +	probe_printf(log, "crc_ilm: bin=%#010x res=%#010x (%s)\n",
 +		     info.ilm_crc_bin, info.ilm_crc_res,
-+		     (info.ilm_crc_bin == info.ilm_crc_res) ? "MATCH" : "MISMATCH");
++		     (info.ilm_crc_bin == info.ilm_crc_res) ? "MATCH" : "POST-BOOT-CHANGED");
 +	probe_printf(log, "crc_dlm: bin=%#010x res=%#010x (%s)\n",
 +		     info.dlm_crc_bin, info.dlm_crc_res,
-+		     (info.dlm_crc_bin == info.dlm_crc_res) ? "MATCH" : "MISMATCH");
-+	probe_printf(log, "fw_info: fw_ver=%#04x pid=%#06x x_num=%u y_num=%u max=%ux%u\n",
++		     (info.dlm_crc_bin == info.dlm_crc_res) ? "MATCH" : "POST-BOOT-OVERLAY");
++	probe_printf(log, "fw_info: fw_ver=%#04x pid=%#06x x_num=%u y_num=%u raw_max=%ux%u super_max=%ux%u\n",
 +		     info.fw_ver, info.nvt_pid, info.x_num, info.y_num,
-+		     info.abs_x_max, info.abs_y_max);
++		     info.abs_x_max, info.abs_y_max,
++		     info.super_max_x, info.super_max_y);
 +
 +	probe_printf(log, "\n--- [10x silent poll verification (15 ms interval)] ---\n");
 +	for (i = 0; i < 10; i++) {
