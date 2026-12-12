@@ -367,7 +367,8 @@ static EFI_STATUS handoff_nixos_entry(
     VOID *fallback_buf = NULL;
     UINTN fallback_size = 0;
     EFI_STATUS status;
-    static const CHAR16 timeout_name[] = L"LoaderConfigTimeoutOneShot";
+    /* TimeoutOneShot forces systemd-boot to open its menu even for menu-disabled. */
+    static const CHAR16 timeout_name[] = L"LoaderConfigTimeout";
     static const CHAR16 hidden_menu[] = L"menu-disabled";
 
     if (!self_image || !self_image->DeviceHandle || !bs->LoadImage || !bs->StartImage) {

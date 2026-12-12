@@ -168,7 +168,7 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
 {
     (void)guid; (void)attr;
     if (name[0] == 'L' && name[6] == 'C') {
-        assert(!memcmp(name, L"LoaderConfigTimeoutOneShot", sizeof(L"LoaderConfigTimeoutOneShot")));
+        assert(!memcmp(name, L"LoaderConfigTimeout", sizeof(L"LoaderConfigTimeout")));
         if (n) {
             assert(n == sizeof(L"menu-disabled") && !memcmp(data, L"menu-disabled", n));
         }
