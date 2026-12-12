@@ -1,6 +1,6 @@
-# U-Boot 一级图形入口单次预览
+# U-Boot 一级图形入口
 
-`shengUbootUiPreviewBootimg` 是独立的 `boot_b` 实验镜像。平时沿用 U-Boot 文本菜单和 EFI Boot Manager。只有已选定的 UFS SCSI `linux-boot` 分区上的 `/SHENG/NEXT.ENV` 请求 `sheng_next=boot-ui`，才直接加载同分区的 `/EFI/sheng/sheng-boot-ui.efi`。EFI 应用由图形界面分支单独提供。
+`shengUbootUiPreviewBootimg` 是独立的 `boot_b` 实验镜像。正常启动时，U-Boot 从已选定的 `linux-boot` ESP 启动同分区的 `/EFI/sheng/sheng-boot-ui.efi`，作为第一层菜单。关机充电直接进入标准 EFI 引导，音量减键可打开文本恢复菜单。若图形应用无法加载或返回，U-Boot 回到文本菜单与标准 EFI 路径。图形应用由图形界面分支单独提供。
 
 ## 构建与离线检查
 
@@ -25,9 +25,9 @@ make NO_PYTHON=1 CONFIG_PYLIBFDT= -j3 u-boot u-boot.dtb
 
 实验沿用原 v4 候选的 ABL 封装配置。启用实验时只需配套的 B 槽启动镜像及 ESP 上的可选应用。核对适用条件、配套分区和恢复备份后，再按 [RC 指南](uboot-dualboot-rc_zh.md) 安排设备测试。已有 `linux` rootfs、`dtbo_b`、`vendor_boot_b` 和 Android A 分区继续使用。
 
-## 从 NixOS 请求一次预览
+## 从 NixOS 安装图形应用或提交显式启动请求
 
-先核对预览 EFI 应用的来源、架构和 SHA-256。确认 NixOS 通过 B 槽启动，且 `/boot` 是可写的 `linux-boot` FAT ESP。若 ESP 已有可用的 `/EFI/sheng/sheng-boot-ui.efi`，先校验并复用。初次安装时，将应用分支 `shengBootUi` 构建产物中 `EFI/sheng/sheng-boot-ui.efi` 的实际路径作为下一段脚本的第一个参数。命令以 root 身份运行，`/EFI/BOOT/BOOTAA64.EFI` 继续保留为已验证的系统引导器。
+先核对图形 EFI 应用的来源、架构和 SHA-256。确认 NixOS 通过 B 槽启动，且 `/boot` 是可写的 `linux-boot` FAT ESP。若 ESP 已有可用的 `/EFI/sheng/sheng-boot-ui.efi`，先校验并复用。初次安装时，将应用分支 `shengBootUi` 构建产物中 `EFI/sheng/sheng-boot-ui.efi` 的实际路径作为下一段脚本的第一个参数。命令以 root 身份运行。默认图形启动无需写请求。最后一段可用于单独验证显式请求的兼容性。
 
 ```bash
 sudo bash -s -- /path/to/shengBootUi/EFI/sheng/sheng-boot-ui.efi <<'SH'
@@ -63,13 +63,13 @@ trap - EXIT
 SH
 ```
 
-核对哈希和请求后执行 `sudo systemctl reboot`。返回 NixOS 后，用 `sudo stat -c '%s %n' /boot/SHENG/NEXT.ENV` 确认大小为 `0`，再重启一次确认恢复默认菜单。存在非空请求时，先核对其内容与所属测试再处理，避免覆盖待运行的 Android 或触控请求。
+核对哈希和请求后执行 `sudo systemctl reboot`。返回 NixOS 后，用 `sudo stat -c '%s %n' /boot/SHENG/NEXT.ENV` 确认大小为 `0`，再重启一次确认无请求也能进入一级图形菜单。存在非空请求时，先核对其内容与所属测试再处理，避免覆盖待运行的 Android 或触控请求。
 
 ## 设备验收与回退
 
 | 场景 | 预期 |
 | --- | --- |
-| 无请求 | 文本菜单之后沿用 `bootefi bootmgr` 对 `BootNext` 和 `BootOrder` 的处理。需要回退时使用现有 `BOOTAA64.EFI`。显式图形请求先于 Boot Manager，预览入口本身不消费 `BootNext`。 |
+| 无请求 | 从选定 ESP 加载图形菜单。文本回退沿用 `bootefi bootmgr` 对 `BootNext` 和 `BootOrder` 的处理。图形菜单启动本身不消费 `BootNext`。 |
 | 有请求且按住 Volume Down | 进入原救援菜单。按键处理可以覆盖 `bootcmd`，已消费的预览请求不会进入图形界面。ABL 的 fastboot 入口仍由 ABL 管理。 |
 | 有请求的关机插线充电 | 原充电绕过直接走 `BOOTAA64.EFI`，跳过图形预览与触控初始化。请求保留到下一次正常启动。 |
 | EFI 文件缺失、为空、加载失败或无动作返回 | 当前请求已消费，进入原文本菜单与默认路径。可用唯一的临时备份名移开 EFI 文件来测试缺失，再恢复原路径和哈希。 |
