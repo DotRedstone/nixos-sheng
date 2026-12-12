@@ -778,6 +778,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     ui.selected = 0;
     ui.countdown_active = TRUE;
     ui.countdown_secs = catalog.timeout_secs;
+    ui.countdown_total_secs = catalog.timeout_secs;
     ui.touch_available = (input.touch != NULL) ? TRUE : FALSE;
     ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
     sheng_ui_build_cards(&ui, &catalog);
@@ -801,8 +802,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     gfx.commit_fn = gop_commit_rect;
     gfx.fill_fn = gop_fill_rect;
 
-    /* 6. Paint dark background once via GOP Blt and render initial UI (zero white flash). */
-    sheng_gfx_fill_screen(&gfx, SHENG_COL_BG);
+    /* 6. Paint Obsidian Glass UI once via GOP Blt (zero white flash, zero ClearScreen). */
     sheng_ui_draw_full(&gfx, &ui);
 
     /* 7. Main event loop: local dirty-rect Blt updates only. */

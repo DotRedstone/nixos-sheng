@@ -19,6 +19,8 @@
   includeDirs ? [ ./sheng-efi-apps/include ],
   entryPoint ? "efi_main",
   blsEntry ? null,
+  extraNativeBuildInputs ? [ ],
+  preBuild ? "",
   extraCheck ? "",
 }:
 let
@@ -112,7 +114,7 @@ runCommand "${pname}-${version}" {
     buildPackages.coreutils
     buildPackages.findutils
     buildPackages.python3
-  ];
+  ] ++ extraNativeBuildInputs;
   passthru = {
     inherit efiFileName entryPoint;
   };
@@ -120,7 +122,9 @@ runCommand "${pname}-${version}" {
   set -euo pipefail
 
   work="$TMPDIR/build"
-  mkdir -p "$work" "$out/EFI/sheng"
+  mkdir -p "$work" "$work/gen-include" "$out/EFI/sheng"
+
+  ${preBuild}
 
   objs=()
   idx=0
@@ -138,6 +142,7 @@ runCommand "${pname}-${version}" {
       -O2 \
       -std=c11 \
       -Wall -Wextra -Werror \
+      -I"$work/gen-include" \
       ${includeFlags} \
       -c "$src" \
       -o "$obj"

@@ -1,7 +1,10 @@
 /*
- * Host off-screen PPM preview renderer for sheng-boot-ui.
- * Compiles with the exact same sheng_gfx.c, sheng_bls.c, and sheng_ui.c
- * to verify the native 3048x2032 landscape layout without touching hardware.
+ * Host off-screen PPM preview renderer for sheng-boot-ui (Obsidian Glass).
+ * Compiles with the exact same sheng_gfx.c, sheng_bls.c, sheng_ui.c, and
+ * build-time generated sheng_ui_assets.h to produce 3 native 3048x2032 previews:
+ *   1. Main view (NixOS Hero selected, countdown active)
+ *   2. Main view (Android Hero selected, countdown paused)
+ *   3. Generations subpage (Back pill + GEN tags + ACTIVE indicator)
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -134,7 +137,8 @@ static void populate_sample_catalog(SHENG_BLS_CATALOG *cat)
 int main(int argc, char **argv)
 {
     const char *main_ppm = (argc > 1) ? argv[1] : "boot-ui-main.ppm";
-    const char *gen_ppm = (argc > 2) ? argv[2] : "boot-ui-generations.ppm";
+    const char *android_ppm = (argc > 2) ? argv[2] : "boot-ui-android.ppm";
+    const char *gen_ppm = (argc > 3) ? argv[3] : "boot-ui-generations.ppm";
     const UINT32 W = 3048U;
     const UINT32 H = 2032U;
     HOST_FB hfb;
@@ -166,25 +170,31 @@ int main(int argc, char **argv)
     gfx.commit_fn = host_commit_rect;
     gfx.fill_fn = host_fill_rect;
 
-    /* Render Main Menu preview (3s countdown active, NixOS default highlighted). */
+    /* 1. Main view: NixOS Hero selected, 3s countdown active. */
     ui.view = SHENG_VIEW_MAIN;
     ui.selected = 0;
     ui.countdown_active = TRUE;
     ui.countdown_secs = 3U;
+    ui.countdown_total_secs = 3U;
     ui.touch_available = TRUE;
     ui.nested_mode = FALSE;
     sheng_ui_build_cards(&ui, &cat);
-    sheng_gfx_fill_screen(&gfx, SHENG_COL_BG);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(main_ppm, &hfb);
 
-    /* Render Generations Subpage preview (gen #41 highlighted, explicit Back card). */
+    /* 2. Main view: Android Hero selected (partial dirty-rect update test!). */
+    ui.countdown_active = FALSE;
+    ui.selected = 1;
+    sheng_ui_draw_pill(&gfx, &ui);
+    sheng_ui_draw_card(&gfx, &ui, 0);
+    sheng_ui_draw_card(&gfx, &ui, 1);
+    rc |= write_ppm(android_ppm, &hfb);
+
+    /* 3. Generations subpage: Generation 41 selected, Generation 42 marked ACTIVE. */
     ui.view = SHENG_VIEW_GENERATIONS;
     ui.gen_page = 0;
     ui.selected = 1;
-    ui.countdown_active = FALSE;
     sheng_ui_build_cards(&ui, &cat);
-    sheng_gfx_fill_screen(&gfx, SHENG_COL_BG);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(gen_ppm, &hfb);
 
