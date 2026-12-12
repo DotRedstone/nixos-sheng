@@ -1,0 +1,269 @@
+#!/usr/bin/env python3
+
+"""Run the device preflight against synthetic artifacts and transports."""
+
+import hashlib
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from shlex import quote
+
+
+SCRIPT = Path(__file__).with_name("sheng-device-preflight.py")
+COMMIT = "1" * 40
+KERNEL = f"/nix/store/{'2' * 32}-linux-7.3.0"
+PAYLOAD_ID = "7.3.0-3333333333333333"
+PAYLOAD = f"EFI/NixOS/sheng-{PAYLOAD_ID}"
+BOOT_NAME = "sheng-u-boot-android-direct-v4-boot_b.img"
+PARTUUID = "22222222-2222-4222-8222-222222222222"
+SECRET = "FAKE_PRIVATE_SERIAL"
+IMAGE = b"synthetic boot image\n"
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+FAKE = '''
+import json, os, shlex, sys
+
+name = os.path.basename(sys.argv[0])
+args = sys.argv[1:]
+assert args[:2] == ["-s", "FAKE_PRIVATE_SERIAL"]
+assert "ANDROID_SERIAL" not in os.environ
+with open(os.environ["FAKE_CALLS"], "a") as log:
+    print(json.dumps([name, *args[2:]]), file=log)
+if name == "adb" and args[2:4] == ["shell", "-T"]:
+    command = shlex.split(args[4])
+    assert len(args) == 5
+    if command[:2] == ["bash", "-c"]:
+        assert command[3:] == ["boot-b-prefix", "21"]
+        source = command[2]
+        assert 'dev=/dev/disk/by-partlabel/boot_b' in source
+        assert 'test -b "$dev"' in source
+        assert 'blockdev --getsize64 "$dev"' in source
+        assert 'head -c "$1" -- "$dev" | sha256sum' in source
+        command = ["boot-b-prefix"]
+    elif command == ["sh", "-s", "--", "--boot-identity"]:
+        source = sys.stdin.read()
+        assert source.index("--boot-identity") < source.index("mktemp")
+    elif command[0] == "awk":
+        assert command[-1].startswith("/boot/loader/entries/nixos-sheng-")
+        command = ["generation-option" if "mobile-nixos" in command[1] else "entry-fields"]
+else:
+    command = args[2:]
+with open(os.environ["FAKE_RESPONSES"]) as source:
+    responses = json.load(source)
+key = " ".join([name, *command])
+stdout, stderr, status = responses[key]
+sys.stdout.write(stdout)
+sys.stderr.write(stderr)
+sys.exit(status)
+'''
+
+
+class PreflightTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.directory = Path(directory.name)
+        fake = self.directory / "tool"
+        fake.write_text(f"#!{sys.executable}\n{FAKE}")
+        fake.chmod(0o755)
+        for name in ("adb", "fastboot"):
+            (self.directory / name).symlink_to(fake)
+        self.calls = self.directory / "calls"
+        self.response_file = self.directory / "responses.json"
+        self.responses = {}
+        self.env = {**os.environ, "PATH": str(self.directory) + os.pathsep + os.environ["PATH"],
+                    "ANDROID_SERIAL": "another-device", "FAKE_CALLS": str(self.calls),
+                    "FAKE_RESPONSES": str(self.response_file)}
+
+    def response(self, command, stdout="", stderr="", status=0):
+        self.responses[command] = (stdout, stderr, status)
+
+    def sample(self, *args, status=0):
+        self.response_file.write_text(json.dumps(self.responses))
+        result = subprocess.run([sys.executable, "-B", str(SCRIPT), *map(str, args)],
+                                text=True, capture_output=True, env=self.env)
+        self.assertEqual(result.returncode, status, (result.stdout, result.stderr))
+        for value in (SECRET, "FAKE_PRIVATE_ACCOUNT", "private-cmdline", PARTUUID):
+            self.assertNotIn(value, result.stdout + result.stderr)
+        return json.loads(result.stdout)
+
+    def android_fixture(self):
+        self.response("adb get-state", "device\r\n")
+        self.response("adb getprop ro.product.device", "sheng\n")
+        self.response("adb getprop ro.boot.slot_suffix", "_a\n")
+        self.response("adb getprop sys.boot_completed", "1\n")
+
+    def linux_fixture(self):
+        entry = "nixos-sheng-generation-42.conf"
+        self.response("adb get-state", "device\n")
+        self.response("adb sh -s -- --boot-identity", "device=sheng\nefi_runtime=yes\n"
+                      "kernel_release=7.3.0\nslot=b\nrequested_generation=42\n"
+                      "cmdline=private-cmdline FAKE_PRIVATE_ACCOUNT\n")
+        self.response("adb findmnt -knro MAJ:MIN,FSTYPE --mountpoint /", "8:1 ext4\n")
+        self.response("adb lsblk -dnro PARTUUID /dev/block/8:1", PARTUUID + "\n")
+        self.response("adb lsblk -snro TRAN /dev/block/8:1", "\nusb\n")
+        self.response("adb test /dev/block/8:1 -ef /dev/disk/by-partlabel/linux", status=1)
+        self.response("adb boot-b-prefix", sha(IMAGE) + "  -\n")
+        self.response("adb findmnt -knro TARGET,FSTYPE", "/ ext4\n/boot autofs\n/boot vfat\n")
+        paths = ["EFI/BOOT/BOOTAA64.EFI", "loader/loader.conf", f"loader/entries/{entry}"]
+        paths += [f"{PAYLOAD}/{name}" for name in ("linux", "initrd", "sm8550-xiaomi-sheng.dtb", "kernel.store-path")]
+        self.response("adb cat /boot/manifest.sha256", "".join(f"{'3' * 64}  {path}\n" for path in paths))
+        self.response("adb sheng-efi status", "ESP: /dev/mock vfat\n"
+                      + "".join(f"{path}: OK\n" for path in paths)
+                      + f"Entries:\n  {entry}\nDefault:\n  {entry}\n"
+                      + "Last boot marked successful:\nFAKE_PRIVATE_ACCOUNT\n")
+        self.response("adb entry-fields", f"linux /{PAYLOAD}/linux\ninitrd /{PAYLOAD}/initrd\n"
+                      f"devicetree /{PAYLOAD}/sm8550-xiaomi-sheng.dtb\n")
+        self.response("adb cat /boot/" + PAYLOAD + "/kernel.store-path", KERNEL + "\n")
+        self.response("adb generation-option", "mobile-nixos.generation=/nix/var/nix/profiles/system-42-link\n")
+        for system in ("/run/booted-system", "/run/current-system", "/nix/var/nix/profiles/system-42-link"):
+            self.response(f"adb readlink -e {system}/kernel", KERNEL + "/Image\n")
+        image = self.directory / "candidate.img"
+        image.write_bytes(IMAGE)
+        return image
+
+    def artifact_fixture(self):
+        boot_dir = self.directory / "boot"
+        esp_dir = self.directory / "esp"
+        boot_dir.mkdir()
+        (boot_dir / BOOT_NAME).write_bytes(IMAGE)
+        (boot_dir / (BOOT_NAME + ".sha256")).write_text(f"{sha(IMAGE)}  {BOOT_NAME}\n")
+        (boot_dir / (BOOT_NAME + ".source-revision")).write_text(COMMIT + "\n")
+        esp = esp_dir / "sheng-uboot-efi-esp/esp"
+        entry = f"nixos-sheng-{PAYLOAD_ID}.conf"
+        files = {"EFI/BOOT/BOOTAA64.EFI": "efi", "loader/loader.conf": f"default {entry}\n",
+                 "loader/entries.srel": "type1\n", f"{PAYLOAD}/kernel.store-path": KERNEL + "\n",
+                 f"loader/entries/{entry}": f"linux /{PAYLOAD}/linux\ninitrd /{PAYLOAD}/initrd\n"
+                 f"devicetree /{PAYLOAD}/sm8550-xiaomi-sheng.dtb\noptions private-cmdline\n"}
+        files.update({f"{PAYLOAD}/{name}": name for name in ("initrd", "linux", "sm8550-xiaomi-sheng.dtb")})
+        for path, contents in files.items():
+            target = esp / path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(contents)
+        manifest = "".join(f"{sha(data.encode())}  {path}\n" for path, data in files.items())
+        (esp / "manifest.sha256").write_text(manifest)
+        (esp_dir / "sheng-uboot-efi-esp.manifest.sha256").write_text(
+            f"{sha(manifest.encode())}  out/sheng-uboot-efi-esp/esp/manifest.sha256\n")
+        (esp_dir / "sheng-uboot-efi-esp.source-revision").write_text(COMMIT + "\n")
+        rootfs = self.directory / "nixos-sheng-fake.img"
+        rootfs.write_bytes(b"rootfs")
+        (self.directory / "rootfs.source-revision").write_text(COMMIT + "\n")
+        (self.directory / "rootfs.kernel.store-path").write_text(KERNEL + "\n")
+        (self.directory / "rootfs.sha256").write_text(f"{sha(b'rootfs')}  {rootfs.name}\n")
+        return ["artifacts", "--commit", COMMIT, "--boot-dir", boot_dir, "--esp-dir", esp_dir, "--rootfs", rootfs], esp
+
+    def test_artifact_verifier_and_rootfs_pair(self):
+        args, _ = self.artifact_fixture()
+        evidence = self.sample(*args)
+        self.assertEqual(evidence["verified_commit"], COMMIT)
+        self.assertEqual(evidence["boot_b_sha256"], sha(IMAGE))
+        self.assertEqual(evidence["esp_payload_sha256"]["linux"], sha(b"linux"))
+        (self.directory / "rootfs.kernel.store-path").write_text("different kernel\n")
+        self.assertIn("kernel closure differs", self.sample(*args, status=1)["issues"][0])
+
+    def test_artifact_payload_tamper_and_unsafe_manifest(self):
+        args, esp = self.artifact_fixture()
+        (esp / PAYLOAD / "linux").write_bytes(b"corruption")
+        self.assertIn("ESP payload SHA-256 mismatch", self.sample(*args, status=1)["issues"][0])
+        with (esp / "manifest.sha256").open("a") as manifest:
+            manifest.write(f"{'2' * 64}  EFI/../../FAKE_PRIVATE_ACCOUNT\n")
+        self.assertIn("manifest path", self.sample(*args, status=1)["issues"][0])
+
+    def test_android_and_abl_report_distinct_slots(self):
+        self.android_fixture()
+        android = self.sample("android", "--adb-serial", SECRET, "--path", "uboot-direct-a")
+        self.assertEqual(android["android_reported_slot"], "a")
+        self.assertEqual(android["boot_completed"], "1")
+        self.assertNotIn("abl_active_slot", android)
+        for key, value in (("is-userspace", "no"), ("product", "sheng"), ("current-slot", "b"),
+                           ("slot-successful:b", "yes"), ("slot-unbootable:b", "no"),
+                           ("slot-retry-count:b", "6"), ("partition-size:boot_b", "0xc000000")):
+            self.response(f"fastboot getvar {key}", stderr=f"(bootloader) {key}: {value}\n")
+        abl = self.sample("abl", "--fastboot-serial", SECRET, "--point", "after")
+        self.assertEqual(abl["abl_active_slot"], "b")
+        self.assertNotIn("android_reported_slot", abl)
+
+    def test_transport_errors_are_private_and_gate_device_queries(self):
+        self.response("adb get-state", stderr=f"error: device {SECRET} unauthorized\n", status=1)
+        self.assertIn("unauthorized", self.sample("android", "--adb-serial", SECRET,
+                      "--path", "native-a", status=1)["issues"][0])
+        self.response("fastboot getvar is-userspace", stderr="is-userspace: yes\n")
+        self.assertIn("fastbootd", self.sample("abl", "--fastboot-serial", SECRET,
+                      "--point", "before", status=1)["issues"][0])
+        self.assertEqual([json.loads(line) for line in self.calls.read_text().splitlines()],
+                         [["adb", "get-state"], ["fastboot", "getvar", "is-userspace"]])
+
+    def test_linux_matches_usb_boot_prefix_and_generation(self):
+        image = self.linux_fixture()
+        evidence = self.sample("linux", "--adb-serial", SECRET, "--boot-b", image, "--esp",
+                               "--expected-usb-partuuid", PARTUUID)
+        self.assertEqual(evidence["boot_b_prefix"]["readback_sha256"], sha(IMAGE))
+        self.assertEqual(evidence["root"]["transport"], "usb")
+        self.assertTrue(evidence["root"]["expected_partuuid_match"])
+        self.assertEqual(evidence["requested_generation"], "42")
+        self.assertTrue(evidence["esp"]["kernel_matches"]["esp_default_generation"])
+        self.assertEqual(evidence["esp"]["payload_sha256"]["linux"], "3" * 64)
+
+    def test_linux_reports_mismatch_and_never_triggers_esp_automount(self):
+        image = self.linux_fixture()
+        self.response("adb boot-b-prefix", "0" * 64 + "  -\n")
+        self.response("adb findmnt -knro TARGET,FSTYPE", "/ ext4\n/boot autofs\n")
+        self.response("adb lsblk -snro TRAN /dev/block/8:1", "ufs\n")
+        evidence = self.sample("linux", "--adb-serial", SECRET, "--boot-b", image, "--esp",
+                               "--expected-usb-partuuid", PARTUUID, status=1)
+        self.assertEqual(len(evidence["issues"]), 3)
+        self.assertNotIn("sheng-efi", self.calls.read_text())
+        self.assertNotIn("manifest.sha256", self.calls.read_text())
+
+    def test_boot_b_size_cap_precedes_readback_and_closures_can_differ(self):
+        image = self.linux_fixture()
+        with image.open("r+b") as output:
+            output.truncate(192 * 1024 * 1024 + 1)
+        self.response("adb readlink -e /run/current-system/kernel", f"/nix/store/{'4' * 32}-linux-7.3.0/Image\n")
+        evidence = self.sample("linux", "--adb-serial", SECRET, "--boot-b", image, "--esp", status=1)
+        self.assertFalse(evidence["esp"]["kernel_matches"]["current"])
+        self.assertIn("192 MiB", evidence["issues"][0])
+        self.assertNotIn("boot-b-prefix", self.calls.read_text())
+
+    def test_missing_explicit_target_and_missing_tool(self):
+        result = subprocess.run([sys.executable, str(SCRIPT), "abl", "--point", "before"],
+                                text=True, capture_output=True, env=self.env)
+        self.assertEqual(result.returncode, 2)
+        self.assertFalse(self.calls.exists())
+        self.env["PATH"] = str(self.directory / "no-tools")
+        evidence = self.sample("abl", "--fastboot-serial", SECRET, "--point", "before", status=1)
+        self.assertIn("tool unavailable", evidence["issues"][0])
+
+    def test_baseline_boot_identity_uses_only_selected_boot_fields(self):
+        # 用合成的 proc/sys 内容运行真实 shell 分支，避免依赖本机启动方式。
+        fixtures = {"/proc/device-tree/compatible": b"xiaomi,sheng\0qcom,sm8550\0",
+                    "/proc/cmdline": b"serialno=FAKE_PRIVATE_SERIAL androidboot.slot_suffix=_b "
+                    b"mobile-nixos.generation=/nix/var/nix/profiles/system-17-link\n",
+                    "/proc/bootconfig": b'androidboot.slot_suffix = "_a"\n'}
+        script = SCRIPT.with_name("collect-hardware-baseline.sh").read_text()
+        for index, (path, contents) in enumerate(fixtures.items()):
+            fixture = self.directory / f"proc-{index}"
+            fixture.write_bytes(contents)
+            script = script.replace(path, quote(str(fixture)))
+        script = script.replace("/sys/firmware/efi", quote(str(self.directory)))
+        result = subprocess.run(["sh", "-s", "--", "--boot-identity"], input=script,
+                                text=True, capture_output=True, env=self.env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("device=sheng\n", result.stdout)
+        self.assertIn("efi_runtime=yes\n", result.stdout)
+        self.assertIn("requested_generation=17\n", result.stdout)
+        self.assertIn("slot=b\n", result.stdout)
+        self.assertIn("slot=a\n", result.stdout)
+        self.assertNotIn(SECRET, result.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

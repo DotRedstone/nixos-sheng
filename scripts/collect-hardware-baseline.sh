@@ -4,6 +4,33 @@
 
 set -u
 
+if [ "${1:-}" = --boot-identity ] && [ "$#" -eq 1 ]; then
+	# 仅采集可公开的启动字段；在创建临时目录前退出。
+	if [ -r /proc/device-tree/compatible ] &&
+		tr '\000' '\n' < /proc/device-tree/compatible | grep -Fxq 'xiaomi,sheng'; then
+		printf 'device=sheng\n'
+	fi
+	if [ -d /sys/firmware/efi ]; then
+		printf 'efi_runtime=yes\n'
+	else
+		printf 'efi_runtime=no\n'
+	fi
+	printf 'kernel_release=%s\n' "$(uname -r)"
+	# bootconfig 和 cmdline 可能同时存在。冲突时由调用方报告歧义。
+	awk -v RS=' ' '
+		/^androidboot\.slot_suffix=_[ab][[:space:]]*$/ {
+			sub(/^.*=_/, ""); sub(/[[:space:]]*$/, ""); print "slot=" $0
+		}
+		/^mobile-nixos\.generation=\/nix\/var\/nix\/profiles\/system-[0-9]+-link[[:space:]]*$/ {
+			sub(/^.*system-/, ""); sub(/-link.*$/, ""); print "requested_generation=" $0
+		}
+	' /proc/cmdline 2>/dev/null
+	awk '$1 == "androidboot.slot_suffix" && $2 == "=" && $3 ~ /^"_[ab]"$/ {
+		print "slot=" substr($3, 3, 1)
+	}' /proc/bootconfig 2>/dev/null
+	exit 0
+fi
+
 INTERVAL="${1:-10}"
 case "$INTERVAL" in
 	''|*[!0-9]*)
