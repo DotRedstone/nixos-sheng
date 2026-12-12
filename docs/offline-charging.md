@@ -15,9 +15,9 @@ default cannot override charger mode.
 
 - The first frame is painted before the panel is unblanked, preventing a brief
   flash of boot-console text.
-- A rounded horizontal battery and antialiased Inter percentage are drawn
-  directly to `/dev/fb0`, with a black background and mint, amber or red fill.
-  Both are 50% larger on the native tablet display than the previous layout.
+- A rounded horizontal battery, lightning bolt and antialiased Inter percentage
+  are drawn directly to `/dev/fb0` on black. The lavender fill and curved divider
+  match the boot menu. Low battery uses amber or red.
 - A gentle highlight travels through the actual filled region while the bolt
   breathes, in a 3.2-second loop capped at 10 fps. Only the battery interior is
   repainted. Full, unknown and unplugged states are static; blanking stops all
@@ -71,7 +71,7 @@ This feature changes both initramfs stage-1 and NixOS stage-2. Build and flash
 the matching `boot_b` image, then activate or flash the matching rootfs/system
 generation. A device-side `nixos-rebuild` alone cannot update stage-1.
 
-The larger battery and charging animation only change stage-2. On a device with the charger
+The curved battery and charging animation only change stage-2. On a device with the charger
 boot support already installed, activate the updated system generation; no
 additional boot flash is needed. Switching to the previous system generation
 restores the previous renderer.
@@ -109,7 +109,7 @@ on the device using temporary files; they do not replace visible panel checks.
 1. Boot normally while connected to power and confirm the desktop still starts.
 2. Shut the tablet down fully, then insert a charger without pressing power.
 3. Confirm that the generation menu and desktop do not appear.
-4. Confirm the larger rounded battery and percentage are sharp, with moving
+4. Confirm the curved battery and percentage are sharp, with moving
    light and no text flicker. It should blank after eight seconds, return after
    a short power-key press and remain static at full charge.
 5. Hold power for two seconds and confirm the normal graphical system starts.
