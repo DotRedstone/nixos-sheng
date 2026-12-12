@@ -17,11 +17,18 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 ### 可选 EFI 图形菜单
 
 单独构建 `nix build ./nixos#packages.x86_64-linux.shengBootUi -o out/sheng-boot-ui`，
-产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏以淡紫色标出选中系统；音量键切换焦点，
-电源键确认。触摸原控件并在其范围内抬起时执行，拖到另一控件后抬起会取消本次操作。
-Generations 页的 Default 标记指向菜单解析出的默认项，焦点可移到其他世代。
+产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏显示本次启动的系统，倒计时位于启动按钮内。
+触摸 Switch to Android 或 Switch to NixOS 会切换系统并暂停自动启动；
+在启动按钮上抬起时才执行交接。音量键移动焦点，电源键确认。
+拖到另一控件后抬起会取消本次操作。
 
-主机预览通过 `nixos/packages/sheng-efi-apps/tools/preview_boot_ui.c` 使用 EFI 同一套绘制代码。
+Generations 页将所选条目的版本与 BLS 文件名放在启动按钮旁。选择另一条目后，
+通过 Start this entry 启动该世代。Default 标记指向菜单解析出的默认项。
+在 Boot tools 中可返回 U-Boot 菜单或重启；嵌套启动时只提供重启和返回。
+
+包构建会运行主机预览及模拟输入检查。预览器
+`nixos/packages/sheng-efi-apps/tools/preview_boot_ui.c` 与 EFI 共用绘制代码，
+可在三个输出文件名后指定宽、高及 `--long-catalog`，检查窄屏和分页。
 实机验收应从已有菜单显式打开该 EFI 应用，检查触点映射、实体键和系统交接；
 回退时从原入口打开 systemd-boot，或恢复 ESP 上此前的 `EFI/sheng/sheng-boot-ui.efi`。
 
