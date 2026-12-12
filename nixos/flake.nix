@@ -194,6 +194,18 @@
         in buildPkgs.callPackage ./packages/sheng-uboot-android-direct-v4-bootimg.nix {
           directProbe = ubootAndroidDirectProbeFor buildSystem;
         };
+      ubootUiPreviewFor = buildSystem:
+        let buildPkgs = import nixpkgs { system = buildSystem; };
+        in buildPkgs.callPackage ./packages/sheng-uboot-android-direct-v4-bootimg.nix {
+          bootUiPreview = true;
+          directProbe = buildPkgs.callPackage ./packages/sheng-uboot-android-bootimg.nix {
+            androidDirectProbe = true;
+            bootUiPreview = true;
+            buildUBoot = if buildSystem == system then buildPkgs.buildUBoot else
+              buildPkgs.pkgsCross.aarch64-multiplatform.buildUBoot;
+            inherit shengUbootSrc;
+          };
+        };
       ubootFastbootProbeFor = buildSystem:
         let buildPkgs = import nixpkgs { system = buildSystem; };
         in buildPkgs.callPackage ./packages/sheng-uboot-android-bootimg.nix {
@@ -331,6 +343,7 @@
         shengUbootAndroidDirectProbeBootimg = pkgs.sheng-uboot-android-direct-probe-bootimg;
         # Persistent v4 boot_b wrapper for the backed-up B-slot experiment.
         shengUbootAndroidDirectV4ProbeBootimg = pkgs.sheng-uboot-android-direct-v4-probe-bootimg;
+        shengUbootUiPreviewBootimg = ubootUiPreviewFor system;
         # USB-only RAM probe: U-Boot must re-enumerate as fastboot before
         # storage, display, or an EFI payload is brought into the experiment.
         shengUbootFastbootProbeBootimg = pkgs.sheng-uboot-fastboot-probe-bootimg;
@@ -370,6 +383,7 @@
       packages.x86_64-linux.shengUbootAndroidBootimg = ubootAndroidBootimgFor "x86_64-linux";
       packages.x86_64-linux.shengUbootAndroidDirectProbeBootimg = ubootAndroidDirectProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg = ubootAndroidDirectV4ProbeFor "x86_64-linux";
+      packages.x86_64-linux.shengUbootUiPreviewBootimg = ubootUiPreviewFor "x86_64-linux";
       packages.x86_64-linux.shengUbootFastbootProbeBootimg = ubootFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootRawFastbootProbeBootimg = ubootRawFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";

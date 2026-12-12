@@ -9,6 +9,7 @@
 {
   autoFastboot ? false,
   androidDirectProbe ? false,
+  bootUiPreview ? false,
   # Keep the raw form as a separate ABL-entry experiment.  The normal
   # candidate stays gzip, matching the known-good Mobile NixOS boot image.
   rawPayload ? false,
@@ -22,9 +23,10 @@
   runCommand,
   shengUbootSrc,
 }:
+assert !bootUiPreview || androidDirectProbe;
 let
   firmware = (buildUBoot {
-    pname = if androidDirectProbe then
+    pname = if bootUiPreview then "sheng-uboot-ui-preview-firmware" else if androidDirectProbe then
       "sheng-uboot-android-direct-probe-firmware" else if autoFastboot then
       if upstreamAndroidLayout then "sheng-uboot-upstream-fastboot-probe-firmware" else
       if rawPayload then "sheng-uboot-raw-fastboot-probe-firmware" else "sheng-uboot-fastboot-probe-firmware"
@@ -80,7 +82,18 @@ let
       scripts/kconfig/merge_config.sh -m .config board/qualcomm/qcom-phone.config
       cp ${./sheng-uboot.env} board/qualcomm/sheng.env
       ${lib.optionalString androidDirectProbe ''
-        cp ${./sheng-uboot-android-direct.env} board/qualcomm/sheng-android-direct.env
+        ${if bootUiPreview then ''
+          # 每个变量仅保留一个定义；其余命令沿用直启候选的环境。
+          awk '
+            FNR == NR {
+              if (/^[[:alnum:]_]+=/) override[substr($0, 1, index($0, "=") - 1)] = 1
+              next
+            }
+            /^[^ \t]/ { skip = substr($0, 1, index($0, "=") - 1) in override }
+            !skip
+          ' ${./sheng-uboot-ui-preview.env} ${./sheng-uboot-android-direct.env} > board/qualcomm/sheng-android-direct.env
+          cat ${./sheng-uboot-ui-preview.env} >> board/qualcomm/sheng-android-direct.env
+        '' else "cp ${./sheng-uboot-android-direct.env} board/qualcomm/sheng-android-direct.env"}
       ''}
       ${lib.optionalString autoFastboot ''
         cat > board/qualcomm/sheng-ram-fastboot.env <<'ENV'
@@ -222,7 +235,7 @@ let
     printf 'unused' | gzip -n > "$out/ramdisk.gz"
   '';
 in
-runCommand (if androidDirectProbe then
+runCommand (if bootUiPreview then "sheng-u-boot-ui-preview-preflight.img" else if androidDirectProbe then
   "sheng-u-boot-android-direct-probe.img" else if autoFastboot then
   if upstreamAndroidLayout then "sheng-u-boot-upstream-fastboot-probe.img" else
   if rawPayload then "sheng-u-boot-raw-fastboot-probe.img" else "sheng-u-boot-fastboot-probe.img"
@@ -283,7 +296,7 @@ else
   ''}
   ${lib.optionalString (!autoFastboot) ''
     strings ${firmwareImage} | grep -Fq 'boot_linux=setenv sheng_oneshot_target;'
-    strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=for bootdev in 0 1 2 3 4 5 6 7; do'
+    strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=${if bootUiPreview then "if run sheng_load_legacy; then" else "for bootdev in 0 1 2 3 4 5 6 7; do"}'
     strings ${firmwareImage} | grep -Fq 'efi_handle_oneshot=if test "''${sheng_charger_boot}" = 1; then setenv sheng_oneshot_target; exit; fi;'
     strings ${firmwareImage} | grep -Fq 'if bootefi bootmgr; then run efi_handle_oneshot;'
   ''}
