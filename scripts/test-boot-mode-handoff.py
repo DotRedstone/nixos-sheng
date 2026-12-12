@@ -3,6 +3,7 @@
 from pathlib import Path
 import importlib.util
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -10,7 +11,7 @@ import tempfile
 from unittest.mock import patch
 
 guard, generator, detector = map(Path, sys.argv[1:4])
-menu = Path(sys.argv[4])
+menu, minimal_console = map(Path, sys.argv[4:6])
 spec = importlib.util.spec_from_file_location("charging", detector)
 charging = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(charging)
@@ -23,6 +24,30 @@ with tempfile.TemporaryDirectory() as temporary:
     cmdline = root / "cmdline"
     bootconfig = root / "bootconfig"
     bootconfig.write_text("")
+    shell = shutil.which("bash")
+    open_path = os.open
+    painter = root / "painter"
+    painter.write_text(f'''#!{shell}
+case "$1" in
+  --stop) printf '%s' stop > "$2" ;;
+  --details) printf '%s\\n' details > "$2.disabled" ;;
+  *) exit 1 ;;
+esac
+''')
+    painter.chmod(0o700)
+
+    def run_minimal_console(run):
+        control = run / "sheng-boot-ui"
+        post_boot = minimal_console.read_text().replace("@painter@", shlex.quote(str(painter)))
+        post_boot = post_boot.replace("@control@", shlex.quote(str(control)))
+        # NixOS stage-2 init runs postBootCommands before the generator with
+        # coreutils and util-linux, without grep on PATH. No tool is needed
+        # for this hook beyond the painter invoked by its absolute path.
+        subprocess.run([shell, "-e", "-c", post_boot], env={"PATH": ""}, check=True)
+        return control
+
+    def open_test_tty(path, *args):
+        return open_path(os.devnull if path == "/dev/tty2" else path, *args)
 
     def generate(run, reason="bootinfo.pureason=0x10"):
         cmdline.write_text(reason)
@@ -68,11 +93,23 @@ end
         stage1(run)
         moved = root / "stage2-run"
         run.rename(moved)
+        control = run_minimal_console(moved)
+        assert Path(f"{control}.disabled").exists() == normal, "minimal boot console vetoed charging"
         assert generate(moved) == (not normal)
         marker.unlink(missing_ok=True)  # basic.target cleanup
         assert generate(moved) == (not normal), "daemon-reload reversed stage-1 decision"
         charging.BOOT_MODE_PATH = str(moved / "sheng-boot-ui.mode")
-        assert charging.charger_selected() == (not normal)
+        assert charging.main([str(detector), "is-charger"]) == int(normal)
+        charging.BOOT_CONTROL = str(control)
+        if not normal:
+            with (
+                patch.object(charging.os, "open", open_test_tty),
+                patch.object(charging.fcntl, "ioctl"),
+                patch.object(charging.signal, "signal"),
+                patch.object(charging, "monitor_loop", return_value=0) as loop,
+            ):
+                assert charging.monitor() == 0
+                loop.assert_called_once()
         shutil.rmtree(moved)
 
     # Run the real SwitchRoot selection method: a saved manual choice must

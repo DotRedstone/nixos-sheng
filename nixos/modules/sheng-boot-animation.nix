@@ -24,12 +24,10 @@ in
   systemd.services."getty@tty2".enable = false;
   systemd.services."kmsconvt@tty2".enable = false;
 
-  boot.postBootCommands = lib.mkAfter (lib.optionalString (!hasDisplayManager) ''
-    if ! grep -qx charger ${control}.mode 2>/dev/null; then
-      ${painter} --stop ${control} || true
-      ${painter} --details ${control} || true
-    fi
-  '');
+  boot.postBootCommands = lib.mkAfter (lib.optionalString (!hasDisplayManager) (
+    builtins.replaceStrings [ "@painter@" "@control@" ] [ painter control ]
+      (builtins.readFile ../scripts/sheng-minimal-boot-console.sh)
+  ));
 
   systemd.services.sheng-boot-splash = {
     description = "Sheng rounded boot animation";

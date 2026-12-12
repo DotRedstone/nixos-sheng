@@ -137,6 +137,16 @@ def charger_selected():
     return read_text(BOOT_MODE_PATH) == "charger"
 
 
+def charger_display_allowed():
+    if not charger_selected():
+        print("Offline charging: display handoff skipped because charger mode is not selected.", flush=True)
+        return False
+    if os.path.exists(BOOT_CONTROL + ".disabled"):
+        print("Offline charging: display handoff skipped because boot diagnostics are active.", flush=True)
+        return False
+    return True
+
+
 @contextlib.contextmanager
 def charging_display_owner():
     """Share the native loop's POSIX writer lock and graphics VT for our life."""
@@ -146,7 +156,7 @@ def charging_display_owner():
         fcntl.lockf(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         # Diagnostics may have won the lock after monitor()'s initial check.
         # Recheck under ownership before switching away from its console.
-        if not charger_selected() or os.path.exists(BOOT_CONTROL + ".disabled"):
+        if not charger_display_allowed():
             yield None
             return
         tty = os.open("/dev/tty2", os.O_RDWR | os.O_CLOEXEC)
@@ -633,7 +643,7 @@ def monitor_loop(tty):
 
 
 def monitor():
-    if not charger_selected() or os.path.exists(BOOT_CONTROL + ".disabled"):
+    if not charger_display_allowed():
         return 0
 
     def stop(_signum, _frame):

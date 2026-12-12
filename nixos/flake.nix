@@ -446,7 +446,8 @@
             ${./patches/stage-1-early-charge-guard.rb} \
             ${./scripts/sheng-offline-charging-generator.sh} \
             ${./scripts/sheng-offline-charging.py} \
-            ${./patches/stage-1-headless-generation-menu.rb}
+            ${./patches/stage-1-headless-generation-menu.rb} \
+            ${./scripts/sheng-minimal-boot-console.sh}
           grep -F 'before = [ "shutdown.target" "systemd-reboot.service" ];' \
             ${./modules/sheng-offline-charging.nix}
           python3 \

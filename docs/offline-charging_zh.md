@@ -48,6 +48,10 @@ generator 重跑、正常重启标记清理、切换系统配置均不应改变�
 动画及诊断服务互斥。失去 VT2 或切入诊断后监控退出。minimal 的早期文本控制台切换
 只在正常启动执行，不能打断充电画面。
 
+minimal 的早期控制台脚本在 systemd 启动前读取 stage-1 的模式文件。该阶段的
+`PATH` 不包含 `grep`，因此检查由 shell 内建命令完成。若充电服务启动时诊断标记
+已存在，服务会保留日志 VT，并在 journal 中记录退出原因。
+
 ## 部署
 
 本功能同时修改 initramfs stage-1 和 NixOS stage-2。需要构建并刷入匹配的
@@ -56,6 +60,10 @@ generator 重跑、正常重启标记清理、切换系统配置均不应改变�
 
 电池放大与充电动画只涉及 stage-2。已经安装关机充电启动支持的设备，激活新版系统
 世代即可，无须再次刷 boot；切换回上一系统世代即可恢复原界面。
+
+minimal 的早期控制台模式检查及充电服务退出日志也仅涉及 stage-2。已有模式交接
+支持的 U-Boot/EFI 设备只需激活新版系统世代，并让 ESP 条目指向该世代；回退时选用
+仍保留的上一世代及其 ESP 条目即可。
 
 离机预览可运行 `scripts/preview-offline-charging.py OUTPUT.png`，需要 Pillow，
 并将 `SHENG_CHARGING_FONT` 指向 `Inter.ttc`。通过 `--capacity`、`--width` 和

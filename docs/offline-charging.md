@@ -59,7 +59,9 @@ the decision. A valid pending generation selection explicitly requests normal bo
 Battery and NixOS animation share a POSIX writer lock. The charging monitor stops
 with its target and conflicts with the desktop, splash and diagnostic services.
 It exits on losing VT2 or entering diagnostics. Minimal's early text-console
-transition applies only to normal boots. Validate both profiles, USB-connected
+transition checks the stage-1 mode using shell builtins before systemd starts,
+when `grep` is unavailable on `PATH`. The monitor logs a skipped display handoff
+if a diagnostic marker is already present. Validate both profiles, USB-connected
 reboots, manual generation selection, long-press boot and diagnostic transitions.
 After `systemctl daemon-reload`, the mode must remain unchanged and charging and
 desktop services must not both be active. Offline regression checks do not replace
@@ -73,6 +75,11 @@ The larger battery and charging animation only change stage-2. On a device with 
 boot support already installed, activate the updated system generation; no
 additional boot flash is needed. Switching to the previous system generation
 restores the previous renderer.
+
+The minimal console guard and monitor exit message also only change stage-2.
+On U-Boot/EFI installations with the existing mode handoff, activate the updated
+system generation and boot its ESP entry. Select the retained previous generation
+and its ESP entry to roll back.
 
 For an off-device PNG preview, run `scripts/preview-offline-charging.py OUTPUT.png`
 with Pillow available and `SHENG_CHARGING_FONT` pointing to `Inter.ttc`.
