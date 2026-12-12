@@ -10,7 +10,7 @@
  * - Supports both 3-button navigation (Vol+/Vol-/Power) and EFI_ABSOLUTE_POINTER_PROTOCOL
  *   touchscreen tap hit-testing.
  * - Boots NixOS generations via non-persistent LoaderEntryOneShot + LoadImage/StartImage
- *   of /EFI/BOOT/BOOTAA64.EFI; hands off Android A / U-Boot Menu via Phase 1 0010
+ *   of /EFI/BOOT/BOOTAA64.EFI; hands off Android A via Phase 1 0010
  *   ShengOneShotTarget (with nested /SHENG/NEXT.ENV + EfiResetCold fallback).
  */
 #include "efi_min.h"
@@ -367,6 +367,8 @@ static EFI_STATUS handoff_nixos_entry(
     VOID *fallback_buf = NULL;
     UINTN fallback_size = 0;
     EFI_STATUS status;
+    static const CHAR16 timeout_name[] = L"LoaderConfigTimeoutOneShot";
+    static const CHAR16 hidden_menu[] = L"menu-disabled";
 
     if (!self_image || !self_image->DeviceHandle || !bs->LoadImage || !bs->StartImage) {
         return EFI_UNSUPPORTED;
@@ -390,7 +392,13 @@ static EFI_STATUS handoff_nixos_entry(
     }
 
     if (!EFI_ERROR(status) && child_handle != NULL) {
+        (VOID)set_volatile_var(st->RuntimeServices, timeout_name, &EFI_LOADER_GUID,
+                              EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                              sizeof(hidden_menu), hidden_menu);
         status = bs->StartImage(child_handle, NULL, NULL);
+        if (st->RuntimeServices && st->RuntimeServices->SetVariable) {
+            (VOID)st->RuntimeServices->SetVariable((CHAR16 *)timeout_name, &EFI_LOADER_GUID, 0, 0, NULL);
+        }
     }
 
     /* Always clear LoaderEntryOneShot on any return path so no stale one-shot remains. */
@@ -405,7 +413,7 @@ static EFI_STATUS handoff_nixos_entry(
     return status;
 }
 
-/* [Handoff 2: Phase 1 0010 U-Boot OneShotTarget ("android-a" / "menu")] */
+/* [Handoff 2: Phase 1 0010 U-Boot OneShotTarget ("android-a")] */
 static EFI_STATUS handoff_uboot_oneshot(
     EFI_SYSTEM_TABLE *st,
     EFI_HANDLE image_handle,
@@ -597,30 +605,16 @@ static BOOLEAN execute_card(
     card = &ui->cards[card_idx];
 
     switch (card->action) {
-    case SHENG_CARD_BOOT_DEFAULT_NIXOS: {
-        const char *entry_name = NULL;
-        if (card->entry_idx >= 0 && (UINT32)card->entry_idx < cat->nixos_count) {
-            entry_name = cat->nixos_entries[card->entry_idx].filename;
-        }
-        set_status_msg(ui, "Launching NixOS via systemd-boot...", FALSE);
-        sheng_ui_draw_footer(gfx, ui);
-        status = handoff_nixos_entry(st, image_handle, self_image, entry_name);
-        set_status_msg(ui, "Failed to launch /EFI/BOOT/BOOTAA64.EFI", TRUE);
-        sheng_ui_draw_full(gfx, ui);
-        (VOID)status;
-        return FALSE;
-    }
-
-    case SHENG_CARD_FULL_CATALOG:
+    case SHENG_CARD_BOOT_DEFAULT_NIXOS:
     case SHENG_CARD_BOOT_NIXOS_ENTRY: {
         const char *entry_name = NULL;
         if (card->entry_idx >= 0 && (UINT32)card->entry_idx < cat->nixos_count) {
             entry_name = cat->nixos_entries[card->entry_idx].filename;
         }
-        set_status_msg(ui, "Opening systemd-boot...", FALSE);
+        set_status_msg(ui, "Starting NixOS...", FALSE);
         sheng_ui_draw_footer(gfx, ui);
         status = handoff_nixos_entry(st, image_handle, self_image, entry_name);
-        set_status_msg(ui, "Failed to open systemd-boot", TRUE);
+        set_status_msg(ui, "NixOS could not start", TRUE);
         sheng_ui_draw_full(gfx, ui);
         (VOID)status;
         return FALSE;
@@ -679,23 +673,6 @@ static BOOLEAN execute_card(
         break;
     case SHENG_CARD_BACK_TO_MAIN:
         break;
-
-    case SHENG_CARD_UBOOT_MENU:
-        if (ui->nested_mode) {
-            set_status_msg(ui, "U-Boot Menu is unavailable in nested EFI mode", TRUE);
-            sheng_ui_draw_footer(gfx, ui);
-            return FALSE;
-        }
-        set_status_msg(ui, "Returning to U-Boot menu...", FALSE);
-        sheng_ui_draw_footer(gfx, ui);
-        status = handoff_uboot_oneshot(st, image_handle, "menu", 4U, gfx->surface.pixels);
-        if (!EFI_ERROR(status)) {
-            *exit_status = EFI_SUCCESS;
-            return TRUE;
-        }
-        set_status_msg(ui, "Failed to set ShengOneShotTarget=menu", TRUE);
-        sheng_ui_draw_footer(gfx, ui);
-        return FALSE;
 
     case SHENG_CARD_REBOOT:
         set_status_msg(ui, "Rebooting device...", FALSE);

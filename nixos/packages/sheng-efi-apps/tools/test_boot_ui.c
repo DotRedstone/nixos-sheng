@@ -11,7 +11,9 @@ extern void __real_sheng_ui_build_cards(SHENG_UI_STATE *, const SHENG_BLS_CATALO
 static SHENG_UI_STATE *menu;
 static UINT32 fixture_count = 9;
 static BOOLEAN partial_catalog;
+static BOOLEAN menu_suppressed;
 static unsigned loader_clears;
+static unsigned quiet_handoffs;
 static unsigned full_frames, blits, resets, ticks;
 static char last_target[96];
 static EFI_LOADED_IMAGE_PROTOCOL image;
@@ -124,7 +126,11 @@ static EFI_STATUS locate(const EFI_GUID *guid, void *unused, void **out)
 
 static EFI_STATUS handle(EFI_HANDLE h, const EFI_GUID *guid, void **out)
 {
-    (void)h;
+    static UINT8 path_end[] = {0x7f, 0xff, 4, 0};
+    if (h == image.DeviceHandle && !memcmp(guid, &EFI_DEVICE_PATH_PROTOCOL_GUID, sizeof(*guid))) {
+        *out = path_end;
+        return EFI_SUCCESS;
+    }
     if (memcmp(guid, &EFI_LOADED_IMAGE_PROTOCOL_GUID, sizeof(*guid))) return EFI_NOT_FOUND;
     *out = &image;
     return EFI_SUCCESS;
@@ -145,19 +151,30 @@ static EFI_STATUS release(void *p)
 
 static EFI_STATUS load(BOOLEAN policy, EFI_HANDLE parent, void *dp, void *buf, UINTN n, EFI_HANDLE *child)
 {
-    (void)policy; (void)parent; (void)dp; (void)buf; (void)n; (void)child;
-    return EFI_NOT_FOUND;
+    (void)policy; (void)parent; (void)dp; (void)buf; (void)n;
+    *child = &image;
+    return EFI_SUCCESS;
 }
 
 static EFI_STATUS start(EFI_HANDLE h, UINTN *size, CHAR16 **data)
 {
     (void)h; (void)size; (void)data;
+    assert(menu_suppressed);
+    quiet_handoffs++;
     return EFI_NOT_FOUND;
 }
 
 static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN n, const void *data)
 {
     (void)guid; (void)attr;
+    if (name[0] == 'L' && name[6] == 'C') {
+        assert(!memcmp(name, L"LoaderConfigTimeoutOneShot", sizeof(L"LoaderConfigTimeoutOneShot")));
+        if (n) {
+            assert(n == sizeof(L"menu-disabled") && !memcmp(data, L"menu-disabled", n));
+        }
+        menu_suppressed = n != 0;
+        return EFI_SUCCESS;
+    }
     if (!n) {
         if (name[0] == 'L') loader_clears++;
         return EFI_SUCCESS;
@@ -210,7 +227,7 @@ static const STEP touch_flow[] = {
     {PRESS,GEN,0}, {LIFT,GEN,0}, {ENTRY_SENT,GEN,0},
     {PRESS,GEN,5}, {LIFT,GEN,5}, {ENTRY,GEN,0},
     {PRESS,GEN,7}, {LIFT,GEN,7}, {PRESS,MAIN,3}, {LIFT,MAIN,3},
-    {PRESS,TOOLS,1}, {LIFT,TOOLS,1}, {PRESS,TOOLS,2}, {LIFT,TOOLS,2},
+    {PRESS,TOOLS,0}, {LIFT,TOOLS,0}, {PRESS,TOOLS,1}, {LIFT,TOOLS,1},
     {PRESS,MAIN,1}, {PRESSED,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
 };
 static const STEP keys_flow[] = {
@@ -219,12 +236,14 @@ static const STEP keys_flow[] = {
     {PRESS,MAIN,0}, {DOWN,MAIN,1}, {PRESSED,MAIN,-1}, {LIFT,MAIN,0}, {NO_HANDOFF,MAIN,0},
     {CONFIRM,MAIN,2}, {DOWN,GEN,0}, {CONFIRM,GEN,1}, {ENTRY,GEN,5}, {FOCUS,GEN,0},
     {BACK,GEN,0}, {DOWN,MAIN,2}, {CONFIRM,MAIN,3}, {BACK,TOOLS,0},
-    {CONFIRM,MAIN,3}, {CONFIRM,TOOLS,0}, {END,TOOLS,0}
+    {CONFIRM,MAIN,3}, {CONFIRM,TOOLS,0}, {BACK,TOOLS,0},
+    {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
 };
 static const STEP timeout_flow[] = {
     {INITIAL,MAIN,0}, {TICK,MAIN,3}, {PRESS,MAIN,-1}, {LIFT,MAIN,-1}, {TICK,MAIN,2},
     {TICK,MAIN,1}, {DEFAULT_SENT,MAIN,0}, {UP,MAIN,0}, {CONFIRM,MAIN,3},
-    {CONFIRM,TOOLS,0}, {END,TOOLS,0}
+    {CONFIRM,TOOLS,0}, {BACK,TOOLS,0},
+    {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
 };
 
 SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wait, SHENG_INPUT_EVENT *ev)
@@ -271,9 +290,12 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
         case PRESSED: assert(menu->pressed_card == s.index); continue;
         case ENTRY: assert(menu->gen_entry == (UINT32)s.index); continue;
         case NO_HANDOFF: assert(!last_target[0] && full_frames == 1); continue;
-        case DELEGATED: assert(loader_clears >= (unsigned)s.index && !last_target[0]); continue;
-        case DEFAULT_SENT: assert(!strcmp(last_target,"generation-6.conf")); continue;
-        case ENTRY_SENT: assert(!strcmp(last_target,"generation-7.conf")); continue;
+        case DELEGATED: assert(loader_clears >= (unsigned)s.index && !last_target[0]);
+            assert(quiet_handoffs && !menu_suppressed); continue;
+        case DEFAULT_SENT: assert(!strcmp(last_target,"generation-6.conf"));
+            assert(quiet_handoffs && !menu_suppressed); continue;
+        case ENTRY_SENT: assert(!strcmp(last_target,"generation-7.conf"));
+            assert(quiet_handoffs && !menu_suppressed); continue;
         case DOWN: case UP: case CONFIRM: case BACK:
             assert(menu->selected == (UINT32)s.index);
             ev->type = SHENG_INPUT_KEY;
@@ -307,6 +329,8 @@ static void exercise(const STEP *steps, const char *target, unsigned expected_re
     EFI_SYSTEM_TABLE st = {.BootServices=&bs, .RuntimeServices=&rt};
     image.DeviceHandle = &image;
     full_frames = blits = resets = ticks = step = loader_clears = 0;
+    quiet_handoffs = 0;
+    menu_suppressed = FALSE;
     last_target[0] = '\0';
     script = steps;
     assert(efi_main(&image, &st) == EFI_SUCCESS);
@@ -439,16 +463,15 @@ int main(void)
     assert(ui.card_count == 2 && ui.cards[0].action == SHENG_CARD_REBOOT);
     blank_deadline();
     exercise(touch_flow, "android-a", 1);
-    exercise(keys_flow, "menu", 0);
-    exercise(timeout_flow, "menu", 0);
+    exercise(keys_flow, "android-a", 1);
+    exercise(timeout_flow, "android-a", 1);
     const UINT32 counts[] = {1,5,6,9,48};
     for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++) pagination(counts[i]);
     partial_catalog = TRUE;
     const STEP fallback[] = {
         {TICK,MAIN,3}, {TICK,MAIN,2}, {TICK,MAIN,1}, {DELEGATED,MAIN,2},
         {PRESS,MAIN,3}, {LIFT,MAIN,3},
-        {PRESS,TOOLS,BY_ACTION+SHENG_CARD_FULL_CATALOG}, {LIFT,TOOLS,BY_ACTION+SHENG_CARD_FULL_CATALOG},
-        {DELEGATED,TOOLS,4}, {BACK,TOOLS,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
+        {BACK,TOOLS,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
     };
     exercise(fallback, "android-a", 0);
     puts("Passed boot menu input, handoff selection, paging and hit geometry checks");

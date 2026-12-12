@@ -117,11 +117,7 @@ VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
                 add(ui, SHENG_CARD_NEXT_GEN_PAGE, -1,
                     box(ui, x+pager_w+(ui->narrow ? 145 : 110), 505, pager_w, 73));
         } else {
-            if (!ui->nested_mode) add(ui, SHENG_CARD_UBOOT_MENU, -1, box(ui, x, 145, width, 100));
-            add(ui, SHENG_CARD_REBOOT, -1, box(ui, x, 263, width, 100));
-            if (cat->nixos_total > cat->nixos_count || cat->other_total || EFI_ERROR(cat->scan_status)) {
-                add(ui, SHENG_CARD_FULL_CATALOG, -1, box(ui, x, 381, width, 100));
-            }
+            add(ui, SHENG_CARD_REBOOT, -1, box(ui, x, 145, width, 100));
         }
         add(ui, SHENG_CARD_BACK_TO_MAIN, -1, box(ui, 1000-x-(ui->narrow ? 275 : 148), 40,
                                                  ui->narrow ? 275 : 148, 74));
@@ -427,9 +423,7 @@ static VOID paint_button(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 i, I
     case SHENG_CARD_OPEN_GENERATIONS: label = "Generations"; icon = SHENG_ICON_GENERATIONS; break;
     case SHENG_CARD_OPEN_TOOLS: label = "Tools"; break;
     case SHENG_CARD_BACK_TO_MAIN: label = "Back"; icon = SHENG_ICON_BACK; break;
-    case SHENG_CARD_UBOOT_MENU: label = "U-Boot menu"; break;
     case SHENG_CARD_REBOOT: label = "Restart"; break;
-    case SHENG_CARD_FULL_CATALOG: label = "systemd-boot"; break;
     case SHENG_CARD_NEXT_GEN_PAGE:
     case SHENG_CARD_PREV_GEN_PAGE: {
         INT32 size = (INT32)smaller((UINT32)r.h/2, (UINT32)r.w/2);
