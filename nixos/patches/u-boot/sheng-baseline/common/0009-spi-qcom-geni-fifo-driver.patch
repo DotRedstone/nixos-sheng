@@ -16,9 +16,9 @@ drivers/dma/qcom/gpi.c:
   connects gpi_dma1 to apps_smmu (qcom-hyp-smmu) before DMA starts.
 - Supports SPI modes 0..3, MSB/LSB-first, hardware CS0..3, FRAGMENTATION
   for multi-transfer CS holding, and frequencies up to 19.2 MHz.
-- Implements DM_FLAG_OS_PREPARE removal so ExitBootServices cleanly
-  STOP/RESET/DE_ALLOCs GPI channels and EV ring (or aborts FIFO), leaving
-  SE4 and gpi_dma1 idle for Linux handoff.
+- Owns GPI rings from SPI claim to release, with DM_FLAG_OS_PREPARE as
+  a backstop. An unconfirmed GPI control command stops boot before any
+  DMA memory is reclaimed or handed to the next OS.
 
 --- a/drivers/spi/Kconfig
 +++ b/drivers/spi/Kconfig
@@ -50,7 +50,7 @@ drivers/dma/qcom/gpi.c:
  obj-$(CONFIG_ROCKCHIP_SFC) += rockchip_sfc.o
 --- /dev/null
 +++ b/drivers/spi/spi-geni-qcom.c
-@@ -0,0 +1,1744 @@
+@@ -0,0 +1,1641 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Qualcomm GENI QUPv3 SPI controller driver (FIFO + polling GPI DMA)
@@ -65,6 +65,7 @@ drivers/dma/qcom/gpi.c:
 +#include <dm.h>
 +#include <dm/device_compat.h>
 +#include <errno.h>
++#include <hang.h>
 +#include <linux/bitfield.h>
 +#include <linux/bitops.h>
 +#include <linux/delay.h>
@@ -296,7 +297,8 @@ drivers/dma/qcom/gpi.c:
 +#define QUP_NOTIF_EV_TYPE			0x31
 +#define STALE_EV_TYPE				0xff
 +
-+#define MSM_GPI_TCE_UNEXP_ERR			16
++#define MSM_GPI_TCE_SUCCESS			1
++#define MSM_GPI_TCE_EOT				2
 +
 +#define GENI_SPI_DEFAULT_SCLK_HZ		19200000UL
 +#define GENI_SPI_MAX_SPEED_HZ			19200000U
@@ -363,10 +365,6 @@ drivers/dma/qcom/gpi.c:
 +	u32 protocol;
 +	struct gpi_ring ev_ring;
 +	struct gpi_ring ch_ring[2];
-+	bool ev_allocated;
-+	bool ch_allocated[2];
-+	bool ch_started[2];
-+	bool irqs_configured;
 +};
 +
 +struct geni_spi_priv {
@@ -388,7 +386,6 @@ drivers/dma/qcom/gpi.c:
 +	bool gpi_mode;
 +	bool clocks_enabled;
 +	bool broken;
-+	int gpi_init_err;
 +	struct geni_gpi_state gpi;
 +};
 +
@@ -502,7 +499,6 @@ drivers/dma/qcom/gpi.c:
 +		writel(0, gpi->ee_base + GPII_n_CNTXT_SCRATCH_0_OFFS(n));
 +		writel(0, gpi->ee_base + GPII_n_CNTXT_SCRATCH_1_OFFS(n));
 +		writel(1, gpi->ee_base + GPII_n_CNTXT_INTSET_OFFS(n));
-+		gpi->irqs_configured = true;
 +	} else {
 +		writel(0, gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_MSK_OFFS(n));
 +		writel(0, gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_MSK_OFFS(n));
@@ -511,13 +507,12 @@ drivers/dma/qcom/gpi.c:
 +		writel(0, gpi->ee_base + GPII_n_CNTXT_GLOB_IRQ_EN_OFFS(n));
 +		writel(0, gpi->ee_base + GPII_n_CNTXT_GPII_IRQ_EN_OFFS(n));
 +		writel(0, gpi->ee_base + GPII_n_CNTXT_INTSET_OFFS(n));
-+		gpi->irqs_configured = false;
 +	}
 +	mb();
 +}
 +
-+static int gpi_send_ev_cmd(struct geni_gpi_state *gpi, u32 opcode,
-+			   u32 expected_state, bool check_state)
++static void gpi_send_ev_cmd(struct geni_gpi_state *gpi, u32 opcode,
++			    u32 expected_state)
 +{
 +	u32 n = gpi->gpii_id;
 +	phys_addr_t ev_cntxt = gpi->ee_base + GPII_n_EV_CH_k_CNTXT_0_OFFS(n, 0);
@@ -530,34 +525,38 @@ drivers/dma/qcom/gpi.c:
 +		u32 type = readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n));
 +
 +		if (type & (GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB |
-+			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL))
++			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL)) {
 +			gpi_clear_err_irqs(gpi, type);
++			break;
++		}
 +
 +		if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_EV_CTRL) {
 +			u32 ev_irq = readl(gpi->ee_base + GPII_n_CNTXT_SRC_EV_CH_IRQ_OFFS(n));
 +			u32 state;
 +
 +			writel(ev_irq, gpi->ee_base + GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS(n));
++			if (!(ev_irq & BIT(0)))
++				continue;
 +			state = FIELD_GET(GPII_n_EV_k_CNTXT_0_CHSTATE,
 +					  readl(ev_cntxt + CNTXT_0_CONFIG));
-+			if (!check_state || state == expected_state)
-+				return 0;
-+			log_err("geni-spi: GPII%u EV cmd %#x unexpected state %u (exp %u)\n",
-+				n, opcode, state, expected_state);
-+			return -EIO;
++			/* Linux gpi.c uses the DE_ALLOC IRQ; CNTXT0 may keep its state. */
++			if (opcode == GPII_n_EV_CH_CMD_DE_ALLOC || state == expected_state)
++				return;
++			break;
 +		}
 +		udelay(5);
 +	}
 +
-+	log_err("geni-spi: GPII%u EV cmd %#x timed out (TYPE_IRQ=%#010x EV_CNTXT0=%#010x)\n",
++	log_err("geni-spi: GPII%u EV cmd %#x unconfirmed (TYPE_IRQ=%#010x EV_CNTXT0=%#010x)\n",
 +		n, opcode,
 +		readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n)),
 +		readl(ev_cntxt + CNTXT_0_CONFIG));
-+	return -ETIMEDOUT;
++	/* A late command can still leave hardware referencing our DMA memory. */
++	hang();
 +}
 +
-+static int gpi_send_ch_cmd(struct geni_gpi_state *gpi, u32 chid, u32 opcode,
-+			   u32 expected_state, bool check_state)
++static void gpi_send_ch_cmd(struct geni_gpi_state *gpi, u32 chid, u32 opcode,
++			    u32 expected_state)
 +{
 +	u32 n = gpi->gpii_id;
 +	phys_addr_t ch_cntxt = gpi->ee_base + GPII_n_CH_k_CNTXT_0_OFFS(n, chid);
@@ -570,8 +569,10 @@ drivers/dma/qcom/gpi.c:
 +		u32 type = readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n));
 +
 +		if (type & (GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB |
-+			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL))
++			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL)) {
 +			gpi_clear_err_irqs(gpi, type);
++			break;
++		}
 +
 +		if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_CH_CTRL) {
 +			u32 ch_irq = readl(gpi->ee_base + GPII_n_CNTXT_SRC_GPII_CH_IRQ_OFFS(n));
@@ -586,20 +587,19 @@ drivers/dma/qcom/gpi.c:
 +			if (opcode == GPII_n_CH_CMD_STOP &&
 +			    state == CH_STATE_STOP_IN_PROC)
 +				continue;
-+			if (!check_state || state == expected_state)
-+				return 0;
-+			log_err("geni-spi: GPII%u CH%u cmd %#x unexpected state %u (exp %u)\n",
-+				n, chid, opcode, state, expected_state);
-+			return -EIO;
++			if (opcode == GPII_n_CH_CMD_DE_ALLOC || state == expected_state)
++				return;
++			break;
 +		}
 +		udelay(5);
 +	}
 +
-+	log_err("geni-spi: GPII%u CH%u cmd %#x timed out (TYPE_IRQ=%#010x CH_CNTXT0=%#010x)\n",
++	log_err("geni-spi: GPII%u CH%u cmd %#x unconfirmed (TYPE_IRQ=%#010x CH_CNTXT0=%#010x)\n",
 +		n, chid, opcode,
 +		readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n)),
 +		readl(ch_cntxt + CNTXT_0_CONFIG));
-+	return -ETIMEDOUT;
++	/* EFI can give the OS these heap pages, even if we retain them here. */
++	hang();
 +}
 +
 +static void gpi_program_ev_context(struct geni_gpi_state *gpi)
@@ -658,130 +658,37 @@ drivers/dma/qcom/gpi.c:
 +static void geni_gpi_teardown(struct geni_spi_priv *priv)
 +{
 +	struct geni_gpi_state *gpi = &priv->gpi;
-+	bool all_ch_stopped = true;
++	struct qcom_gpi_dma_priv *dpriv;
 +	int chid;
 +
-+	if (!gpi->dma_dev || !gpi->ee_base)
++	if (!gpi->ee_base)
 +		return;
 +
-+	for (chid = 0; chid < 2; chid++) {
-+		bool ch_stopped = true;
-+
-+		if (gpi->ch_started[chid]) {
-+			if (gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_STOP,
-+					    CH_STATE_STOPPED, true))
-+				ch_stopped = false;
-+			else
-+				gpi->ch_started[chid] = false;
-+		}
-+		if (gpi->ch_allocated[chid]) {
-+			if (ch_stopped &&
-+			    gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_RESET,
-+					    CH_STATE_ALLOCATED, true))
-+				ch_stopped = false;
-+			if (ch_stopped) {
-+				if (gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_DE_ALLOC,
-+						    CH_STATE_NOT_ALLOCATED, false))
-+					ch_stopped = false;
-+				else
-+					gpi->ch_allocated[chid] = false;
-+			}
-+		}
-+		if (ch_stopped) {
-+			gpi_ring_free(&gpi->ch_ring[chid]);
-+		} else {
-+			all_ch_stopped = false;
-+			log_err("geni-spi: GPII%u CH%u teardown incomplete; retaining ring memory\n",
-+				gpi->gpii_id, chid);
-+		}
-+	}
-+
-+	if (gpi->ev_allocated) {
-+		bool ev_stopped = false;
-+
-+		if (all_ch_stopped &&
-+		    !gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_DE_ALLOC,
-+				     EV_STATE_NOT_ALLOCATED, false)) {
-+			gpi->ev_allocated = false;
-+			ev_stopped = true;
-+		}
-+		if (ev_stopped)
-+			gpi_ring_free(&gpi->ev_ring);
-+		else
-+			log_err("geni-spi: GPII%u EV teardown incomplete; retaining EV ring memory\n",
-+				gpi->gpii_id);
-+	} else if (all_ch_stopped) {
-+		gpi_ring_free(&gpi->ev_ring);
-+	}
-+
-+	if (gpi->irqs_configured)
++	/* Hardware commands either complete or stop execution before we get here. */
++	if (priv->gpi_mode) {
++		/* SPI uses paired channels. Stop both before resetting either. */
++		for (chid = 0; chid < 2; chid++)
++			gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_STOP,
++					CH_STATE_STOPPED);
++		for (chid = 0; chid < 2; chid++)
++			gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_RESET,
++					CH_STATE_ALLOCATED);
++		for (chid = 0; chid < 2; chid++)
++			gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_DE_ALLOC,
++					CH_STATE_NOT_ALLOCATED);
++		gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_DE_ALLOC, EV_STATE_NOT_ALLOCATED);
 +		gpi_config_interrupts(gpi, false);
-+
-+	if (gpi->dma_dev && all_ch_stopped && !gpi->ev_allocated) {
-+		struct qcom_gpi_dma_priv *dpriv = dev_get_priv(gpi->dma_dev);
-+
-+		if (dpriv)
-+			dpriv->used_mask &= ~BIT(gpi->gpii_id);
 +	}
++
++	/* All command acknowledgements precede memory and instance release. */
++	for (chid = 0; chid < 2; chid++)
++		gpi_ring_free(&gpi->ch_ring[chid]);
++	gpi_ring_free(&gpi->ev_ring);
++	dpriv = dev_get_priv(gpi->dma_dev);
++	dpriv->used_mask &= ~BIT(gpi->gpii_id);
++	memset(gpi, 0, sizeof(*gpi));
 +	priv->gpi_mode = false;
-+}
-+
-+static int geni_gpi_terminate_and_restart(struct geni_spi_priv *priv,
-+					  bool *dma_quiesced)
-+{
-+	struct geni_gpi_state *gpi = &priv->gpi;
-+	int chid, ret;
-+
-+	*dma_quiesced = false;
-+
-+	for (chid = 0; chid < 2; chid++) {
-+		ret = gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_STOP,
-+				      CH_STATE_STOPPED, true);
-+		if (ret)
-+			return ret;
-+		gpi->ch_started[chid] = false;
-+	}
-+
-+	for (chid = 0; chid < 2; chid++) {
-+		ret = gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_RESET,
-+				      CH_STATE_ALLOCATED, true);
-+		if (ret)
-+			return ret;
-+		memset(gpi->ch_ring[chid].base, 0, gpi->ch_ring[chid].len);
-+		geni_dma_flush(gpi->ch_ring[chid].base, gpi->ch_ring[chid].len);
-+		gpi_program_ch_context(gpi, chid);
-+	}
-+
-+	*dma_quiesced = true;
-+
-+	/* Consume any stale events already placed into ev_ring. */
-+	{
-+		u32 n = gpi->gpii_id;
-+		phys_addr_t ev_rp_reg = gpi->ee_base + GPII_n_EV_CH_k_CNTXT_0_OFFS(n, 0) +
-+					CNTXT_4_RING_RP_LSB;
-+		phys_addr_t ev_db_reg = gpi->ee_base + GPII_n_EV_CH_k_DOORBELL_0_OFFS(n, 0);
-+		u32 hw_rp_off = (readl(ev_rp_reg) - lower_32_bits(gpi->ev_ring.phys_addr)) &
-+				(gpi->ev_ring.len - 1);
-+
-+		while (gpi->ev_ring.rp_off != hw_rp_off) {
-+			gpi->ev_ring.rp_off = (gpi->ev_ring.rp_off + gpi->ev_ring.el_size) &
-+					      (gpi->ev_ring.len - 1);
-+			gpi->ev_ring.wp_off = (gpi->ev_ring.wp_off + gpi->ev_ring.el_size) &
-+					      (gpi->ev_ring.len - 1);
-+		}
-+		writel(lower_32_bits(gpi->ev_ring.phys_addr + gpi->ev_ring.wp_off), ev_db_reg);
-+		writel(BIT(0), gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_CLR_OFFS(n));
-+	}
-+
-+	for (chid = 0; chid < 2; chid++) {
-+		ret = gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_START,
-+				      CH_STATE_STARTED, true);
-+		if (ret)
-+			return ret;
-+		gpi->ch_started[chid] = true;
-+	}
-+
-+	return 0;
++	priv->cs_asserted = false;
 +}
 +
 +static int geni_gpi_init(struct udevice *dev, struct geni_spi_priv *priv)
@@ -839,31 +746,18 @@ drivers/dma/qcom/gpi.c:
 +	gpi_config_interrupts(gpi, true);
 +
 +	/* Allocate and configure Event Ring (ER 0). */
-+	ret = gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_ALLOCATE,
-+			      EV_STATE_ALLOCATED, true);
-+	if (ret)
-+		goto err_teardown;
-+	gpi->ev_allocated = true;
++	gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_ALLOCATE, EV_STATE_ALLOCATED);
 +	gpi_program_ev_context(gpi);
 +
 +	/* Allocate and configure TX (CH 0) and RX (CH 1) rings. */
 +	for (chid = 0; chid < 2; chid++) {
-+		ret = gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_ALLOCATE,
-+				      CH_STATE_ALLOCATED, true);
-+		if (ret)
-+			goto err_teardown;
-+		gpi->ch_allocated[chid] = true;
++		gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_ALLOCATE, CH_STATE_ALLOCATED);
 +		gpi_program_ch_context(gpi, chid);
 +	}
 +
 +	/* Start TX (CH 0) and RX (CH 1) channels. */
-+	for (chid = 0; chid < 2; chid++) {
-+		ret = gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_START,
-+				      CH_STATE_STARTED, true);
-+		if (ret)
-+			goto err_teardown;
-+		gpi->ch_started[chid] = true;
-+	}
++	for (chid = 0; chid < 2; chid++)
++		gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_START, CH_STATE_STARTED);
 +
 +	priv->gpi_mode = true;
 +	return 0;
@@ -898,7 +792,7 @@ drivers/dma/qcom/gpi.c:
 +	phys_addr_t ev_db_reg = gpi->ee_base + GPII_n_EV_CH_k_DOORBELL_0_OFFS(n, 0);
 +	phys_addr_t tx_db_reg = gpi->ee_base + GPII_n_CH_k_DOORBELL_0_OFFS(n, GPI_TX_CHAN);
 +	phys_addr_t rx_db_reg = gpi->ee_base + GPII_n_CH_k_DOORBELL_0_OFFS(n, GPI_RX_CHAN);
-+	bool tx_done = false, rx_done = false;
++	u32 pending = BIT(GPI_TX_CHAN) | (need_rx ? BIT(GPI_RX_CHAN) : 0);
 +	int xfer_err = 0;
 +	ulong start, timeout_ms;
 +	uint eff_hz = priv->speed_hz ? priv->speed_hz : 1000000U;
@@ -1014,13 +908,17 @@ drivers/dma/qcom/gpi.c:
 +			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL)) {
 +			gpi_clear_err_irqs(gpi, type);
 +			xfer_err = -EIO;
++			break;
 +		}
 +
 +		if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_IEOB)
 +			writel(BIT(0), gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_CLR_OFFS(n));
 +
-+		hw_rp_off = (readl(ev_rp_reg) - lower_32_bits(gpi->ev_ring.phys_addr)) &
-+			    (gpi->ev_ring.len - 1);
++		hw_rp_off = readl(ev_rp_reg) - lower_32_bits(gpi->ev_ring.phys_addr);
++		if (hw_rp_off >= gpi->ev_ring.len || hw_rp_off % gpi->ev_ring.el_size) {
++			xfer_err = -EIO;
++			break;
++		}
 +		while (gpi->ev_ring.rp_off != hw_rp_off) {
 +			union gpi_event *ev = (union gpi_event *)((u8 *)gpi->ev_ring.base +
 +								  gpi->ev_ring.rp_off);
@@ -1030,31 +928,31 @@ drivers/dma/qcom/gpi.c:
 +			ev_type = ev->xfer_compl.type;
 +			chid = ev->xfer_compl.chid;
 +
-+			if (ev_type == XFER_COMPLETE_EV_TYPE && chid < 2) {
-+				struct gpi_ring *ch = &gpi->ch_ring[chid];
-+				u32 done_off = (u32)(ev->xfer_compl.ptr - ch->phys_addr);
++			if (ev_type == XFER_COMPLETE_EV_TYPE || ev_type == IMMEDIATE_DATA_EV_TYPE) {
++				struct gpi_ring *ch;
++				u32 last_tre;
++				u8 code;
++				bool matches;
 +
-+				ch->rp_off = (done_off + ch->el_size) & (ch->len - 1);
-+				if (ev->xfer_compl.code == MSM_GPI_TCE_UNEXP_ERR) {
-+					dev_err(bus, "GPI ch%u xfer error (code=%u status=%#x)\n",
-+						chid, ev->xfer_compl.code, ev->xfer_compl.status);
++				if (chid >= 2 || !(pending & BIT(chid))) {
 +					xfer_err = -EIO;
++					break;
 +				}
-+				if (chid == GPI_TX_CHAN)
-+					tx_done = true;
-+				else
-+					rx_done = true;
-+			} else if (ev_type == IMMEDIATE_DATA_EV_TYPE && chid < 2) {
-+				struct gpi_ring *ch = &gpi->ch_ring[chid];
-+
-+				ch->rp_off = (((u32)ev->imed_data.tre_index + 1U) * ch->el_size) &
-+					     (ch->len - 1);
-+				if (ev->imed_data.code == MSM_GPI_TCE_UNEXP_ERR)
++				ch = &gpi->ch_ring[chid];
++				last_tre = (ch->wp_off - ch->el_size) & (ch->len - 1);
++				if (ev_type == XFER_COMPLETE_EV_TYPE) {
++					matches = ev->xfer_compl.ptr == ch->phys_addr + last_tre;
++					code = ev->xfer_compl.code;
++				} else {
++					matches = chid == GPI_TX_CHAN && len <= 8 &&
++						  ev->imed_data.tre_index == last_tre / ch->el_size;
++					code = ev->imed_data.code;
++				}
++				if (!matches || (code != MSM_GPI_TCE_SUCCESS && code != MSM_GPI_TCE_EOT)) {
 +					xfer_err = -EIO;
-+				if (chid == GPI_TX_CHAN)
-+					tx_done = true;
-+				else
-+					rx_done = true;
++					break;
++				}
++				pending &= ~BIT(chid);
 +			}
 +
 +			gpi->ev_ring.rp_off = (gpi->ev_ring.rp_off + gpi->ev_ring.el_size) &
@@ -1064,46 +962,36 @@ drivers/dma/qcom/gpi.c:
 +			recycled = true;
 +		}
 +
++		if (xfer_err)
++			break;
 +		if (recycled) {
 +			writel(lower_32_bits(gpi->ev_ring.phys_addr + gpi->ev_ring.wp_off),
 +			       ev_db_reg);
 +			writel(BIT(0), gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_CLR_OFFS(n));
 +		}
 +
-+		if (tx_done && (!need_rx || rx_done))
++		if (!pending)
 +			break;
 +
 +		udelay(1);
 +	}
 +
-+	if (!tx_done || (need_rx && !rx_done)) {
-+		bool dma_quiesced = false;
-+
-+		dev_err(bus, "GPI SPI timeout (len=%u tx_done=%u rx_done=%u TYPE_IRQ=%#010x ERR=%#010x)\n",
-+			len, tx_done, rx_done,
++	if (xfer_err || pending) {
++		if (!xfer_err)
++			xfer_err = -ETIMEDOUT;
++		dev_err(bus, "GPI SPI failed (err=%d len=%u pending=%#x TYPE_IRQ=%#010x ERR=%#010x)\n",
++			xfer_err, len, pending,
 +			readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n)),
 +			readl(gpi->ee_base + GPII_n_ERROR_LOG_OFFS(n)));
-+		if (geni_gpi_terminate_and_restart(priv, &dma_quiesced))
-+			priv->broken = true;
-+		/*
-+		 * Only free DMA bounce buffers if hardware STOP+RESET succeeded;
-+		 * retaining a few KiB is safer than letting active DMA corrupt heap.
-+		 */
-+		if (dma_quiesced) {
-+			free(tx_bounce);
-+			free(rx_bounce);
-+		} else {
-+			dev_err(bus, "GPII%u not quiesced; retaining DMA bounce buffers\n", n);
++		geni_gpi_teardown(priv);
++		priv->broken = true;
++	} else {
++		if (need_rx) {
++			geni_dma_invalidate(rx_bounce, ALIGN(len, ARCH_DMA_MINALIGN));
++			memcpy(din, rx_bounce, len);
 +		}
-+		return -ETIMEDOUT;
++		priv->cs_asserted = frag;
 +	}
-+
-+	if (need_rx && !xfer_err) {
-+		geni_dma_invalidate(rx_bounce, ALIGN(len, ARCH_DMA_MINALIGN));
-+		memcpy(din, rx_bounce, len);
-+	}
-+
-+	priv->cs_asserted = frag;
 +	free(tx_bounce);
 +	free(rx_bounce);
 +	return xfer_err;
@@ -1375,7 +1263,7 @@ drivers/dma/qcom/gpi.c:
 +	priv->clk_div = div;
 +	priv->speed_hz = (uint)(sclk / ((ulong)priv->oversampling * div));
 +
-+	if (!priv->gpi_mode) {
++	if (!priv->fifo_disabled) {
 +		writel(0, priv->base + SE_GENI_CLK_SEL);
 +		writel((div << CLK_DIV_SHFT) | SER_CLK_EN,
 +		       priv->base + GENI_SER_M_CLK_CFG);
@@ -1390,7 +1278,7 @@ drivers/dma/qcom/gpi.c:
 +	uint changed = priv->mode ^ mode;
 +
 +	priv->mode = mode;
-+	if (priv->gpi_mode)
++	if (priv->fifo_disabled)
 +		return 0;
 +
 +	writel((mode & SPI_LOOP) ? LOOPBACK_ENABLE : 0,
@@ -1414,9 +1302,20 @@ drivers/dma/qcom/gpi.c:
 +
 +	if (cs < 0 || (uint)cs >= GENI_SPI_MAX_CS)
 +		return -EINVAL;
++	if (priv->broken)
++		return -EIO;
++	if (priv->fifo_disabled) {
++		int ret;
++
++		if (priv->gpi_mode)
++			return cs == priv->last_cs ? 0 : -EBUSY;
++		ret = geni_gpi_init(bus, priv);
++		if (ret)
++			return ret;
++	}
 +
 +	priv->last_cs = (u8)cs;
-+	if (!priv->gpi_mode) {
++	if (!priv->fifo_disabled) {
 +		writel(priv->last_cs, priv->base + SE_SPI_DEMUX_SEL);
 +		writel((priv->mode & SPI_CS_HIGH) ? BIT(priv->last_cs) : 0,
 +		       priv->base + SE_SPI_DEMUX_OUTPUT_INV);
@@ -1430,6 +1329,10 @@ drivers/dma/qcom/gpi.c:
 +	struct udevice *bus = dev_get_parent(dev);
 +	struct geni_spi_priv *priv = dev_get_priv(bus);
 +
++	if (priv->fifo_disabled) {
++		geni_gpi_teardown(priv);
++		return 0;
++	}
 +	if (priv->cs_asserted)
 +		return geni_spi_cs_deassert(priv);
 +
@@ -1520,7 +1423,9 @@ drivers/dma/qcom/gpi.c:
 +	bool err = false;
 +
 +	if (priv->broken)
-+		return priv->gpi_init_err ? priv->gpi_init_err : -EIO;
++		return -EIO;
++	if (priv->fifo_disabled && !priv->gpi_mode)
++		return -EACCES;
 +
 +	if (!bitlen) {
 +		if ((flags & SPI_XFER_END) && priv->cs_asserted)
@@ -1684,18 +1589,10 @@ drivers/dma/qcom/gpi.c:
 +
 +	priv->fifo_disabled = !!(readl(priv->base + GENI_IF_DISABLE_RO) &
 +				 FIFO_IF_DISABLE);
-+	if (priv->fifo_disabled) {
++	if (priv->fifo_disabled)
 +		geni_spi_se_init_gpi(priv);
-+		ret = geni_gpi_init(dev, priv);
-+		if (ret) {
-+			dev_err(dev, "FIFO disabled by TZ and GPI DMA init failed: %d\n",
-+				ret);
-+			priv->gpi_init_err = ret;
-+			priv->broken = true;
-+		}
-+	} else {
++	else
 +		geni_spi_se_init_fifo(priv);
-+	}
 +
 +	geni_spi_set_speed(dev, 1000000);
 +	return 0;
@@ -1708,7 +1605,7 @@ drivers/dma/qcom/gpi.c:
 +	if (!priv->clocks_enabled)
 +		return 0;
 +
-+	if (priv->gpi_mode) {
++	if (priv->fifo_disabled) {
 +		geni_gpi_teardown(priv);
 +	} else {
 +		if (priv->cs_asserted)

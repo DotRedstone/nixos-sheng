@@ -15,8 +15,8 @@ such as sheng-boot-ui.efi:
   * Skips all touch initialization when sheng_charger_boot=1 so
     off-mode charger boots remain fast and unaffected.
   * Stops polling, cancels the periodic EFI timer, and releases SPI4
-    and gpio25 on EVT_SIGNAL_EXIT_BOOT_SERVICES before DM_FLAG_OS_PREPARE
-    tears down gpi_dma1, ensuring clean Linux NVT-ts-spi handoff.
+    and gpio25 on EVT_SIGNAL_EXIT_BOOT_SERVICES. Releasing SPI4 drains
+    GPI DMA before the OS can reclaim the memory.
 - Uses 19.2 MHz GPI DMA 63 KiB chunks matching linux-sheng
   drivers/input/touchscreen/nt36532e/ (Cascade auto-copy, 3-byte HW CRC
   bank, RESET_STATE_INIT/REK handshake, FW info readback, 0x117740
@@ -172,7 +172,7 @@ such as sheng-boot-ui.efi:
 +#endif /* _SHENG_NT36532E_H */
 --- /dev/null
 +++ b/drivers/input/sheng_nt36532e.c
-@@ -0,0 +1,1037 @@
+@@ -0,0 +1,1038 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Novatek NT36532E Cascade SPI4 SRAM firmware loader and touch reader
@@ -756,7 +756,6 @@ such as sheng-boot-ui.efi:
 +		mdelay(5);
 +	}
 +
-+	nvt_normalize_super_bounds(&ctx->info);
 +	return -EIO;
 +}
 +
@@ -860,8 +859,11 @@ such as sheng-boot-ui.efi:
 +		ret = dm_gpio_lookup_name("soc25", &ctx->irq_gpio);
 +		if (!ret)
 +			ret = dm_gpio_request(&ctx->irq_gpio, "sheng-nvt-irq");
-+		if (!ret)
++		if (!ret) {
 +			ret = dm_gpio_set_dir_flags(&ctx->irq_gpio, GPIOD_IS_IN);
++			if (ret)
++				dm_gpio_free(NULL, &ctx->irq_gpio);
++		}
 +	}
 +
 +	ctx->has_irq_gpio = (ret == 0);
@@ -1067,8 +1069,7 @@ such as sheng-boot-ui.efi:
 +
 +	ret = nvt_get_fw_info(ctx);
 +	if (ret)
-+		log_warning("sheng-nvt: nvt_get_fw_info failed (%d), using default %ux%u\n",
-+			    ret, ctx->info.super_max_x, ctx->info.super_max_y);
++		goto err_free_xfer;
 +
 +	nvt_setup_irq_gpio(ctx);
 +	ctx->info.total_ms = get_timer(t_total);
@@ -1212,7 +1213,7 @@ such as sheng-boot-ui.efi:
 +}
 --- /dev/null
 +++ b/lib/efi_loader/efi_sheng_touch.c
-@@ -0,0 +1,352 @@
+@@ -0,0 +1,353 @@
 +// SPDX-License-Identifier: GPL-2.0
 +/*
 + * Standard UEFI 2.10 EFI_ABSOLUTE_POINTER_PROTOCOL implementation for
@@ -1365,6 +1366,7 @@ such as sheng-boot-ui.efi:
 +				if (touch_timer_event)
 +					efi_set_timer(touch_timer_event,
 +						      EFI_TIMER_STOP, 0);
++				sheng_nvt_shutdown();
 +				touch_queue_clear();
 +				prev_pressed = false;
 +				if (touch_proto.wait_for_input)
@@ -1592,7 +1594,7 @@ such as sheng-boot-ui.efi:
  {
  	char dev_part[16];
  	loff_t actwrite = 0;
-@@ -549,35 +551,112 @@
+@@ -549,35 +551,114 @@
  		return ret;
  	}
  
@@ -1637,7 +1639,7 @@ such as sheng-boot-ui.efi:
 +	struct sheng_nvt_info info = { 0 };
 +	struct sheng_nvt_sample sample;
 +	struct udevice *bus = NULL;
-+	unsigned int false_triggers = 0;
++	unsigned int false_triggers = 0, poll_errors = 0;
 +	unsigned int i;
 +	int ret;
 +
@@ -1678,7 +1680,9 @@ such as sheng-boot-ui.efi:
 +	for (i = 0; i < 10; i++) {
 +		int pret = sheng_nvt_poll(&sample);
 +
-+		if (!pret && (sample.pressed || sample.finger_cnt > 0))
++		if (pret)
++			poll_errors++;
++		else if (sample.pressed || sample.finger_cnt > 0)
 +			false_triggers++;
 +		probe_printf(log, "poll[%u]: ret=%d irq=%d pressed=%u fingers=%u xy=(%u,%u) fw_st=%02x%02x%02x%02x%02x%02x s0=%02x%02x%02x%02x\n",
 +			     i, pret, sample.irq_level, sample.pressed,
@@ -1696,9 +1700,9 @@ such as sheng-boot-ui.efi:
 +	if (!uclass_get_device_by_seq(UCLASS_SPI, SHENG_TOUCH_SPI_BUS, &bus) && bus)
 +		sheng_touch_dump_gpi_regs(log, bus, "post-shutdown ");
 +
-+	probe_printf(log, "\n=== Summary: fw_ok=YES total_ms=%lu false_triggers=%u/10 ===\n",
-+		     info.total_ms, false_triggers);
-+	return (false_triggers == 0) ? 0 : -EIO;
++	probe_printf(log, "\n=== Summary: fw_ok=YES total_ms=%lu false_triggers=%u/10 poll_errors=%u/10 ===\n",
++		     info.total_ms, false_triggers, poll_errors);
++	return (false_triggers || poll_errors) ? -EIO : 0;
 +}
 +#else
 +static int sheng_touch_run_fw_test(struct probe_log *log)
@@ -1710,7 +1714,7 @@ such as sheng-boot-ui.efi:
  
  static int do_sheng_touch_probe(struct cmd_tbl *cmdtp, int flag,
  				int argc, char *const argv[])
-@@ -584,6 +658,7 @@
+@@ -584,6 +660,7 @@
  	bool do_spi_soft_reset = false;
  	bool save_log = false;
  	bool auto_log = false;
@@ -1718,7 +1722,7 @@ such as sheng-boot-ui.efi:
  	struct probe_log *log = NULL;
  	bool matched = false;
  	int i, ret;
-@@ -596,6 +671,8 @@
+@@ -596,6 +673,8 @@
  		} else if (!strcmp(argv[i], "--auto-log")) {
  			auto_log = true;
  			save_log = true;
@@ -1727,7 +1731,7 @@ such as sheng-boot-ui.efi:
  		} else {
  			ulong parsed = simple_strtoul(argv[i], NULL, 0);
  
-@@ -615,6 +692,15 @@
+@@ -615,6 +694,15 @@
  			return CMD_RET_FAILURE;
  		}
  	}
@@ -1743,7 +1747,7 @@ such as sheng-boot-ui.efi:
  
  	if (auto_log) {
  		bool match_1m = false, match_19m = false, match_rst = false;
-@@ -644,7 +731,7 @@
+@@ -644,7 +733,7 @@
  			     (!match_1m && !match_19m) ? (match_rst ? "MATCH" : "NO") : "SKIP",
  			     ret_rst);
  
@@ -1752,7 +1756,7 @@ such as sheng-boot-ui.efi:
  		free(log);
  		return (match_1m || match_19m || match_rst) ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
  	}
-@@ -652,18 +739,19 @@
+@@ -652,18 +741,19 @@
  	ret = sheng_touch_run_pass(log, NULL, speed, do_spi_soft_reset,
  				   true, &matched);
  	if (save_log) {
