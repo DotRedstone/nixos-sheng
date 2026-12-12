@@ -31,8 +31,9 @@ See the [RC build and device acceptance guide](docs/uboot-dualboot-rc_zh.md) for
 and [multiboot roadmap](docs/uboot-multiboot-roadmap_zh.md).
 
 The experimental GNOME Live profile supports a dedicated `linux-live`
-partition and an ARM64 USB disk image. Build steps and device acceptance
-criteria are in the [Sheng Live guide](docs/sheng-live_zh.md).
+partition and an ARM64 USB disk image. Both include a read-only installation
+plan viewer and storage snapshot tool. See the build and device acceptance
+criteria in the [Sheng Live guide](docs/sheng-live_zh.md).
 
 If this project helps you, or if you simply want to see NixOS become more real
 on mobile devices, please consider giving the repository a star. It helps other

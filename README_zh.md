@@ -23,7 +23,8 @@ Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目�
 [U-Boot / EFI 实验记录](docs/uboot-efi-experiment_zh.md)，后续多系统范围见
 [路线图](docs/uboot-multiboot-roadmap_zh.md)。
 
-实验性图形 Live 提供独立的 `linux-live` 分区镜像和 ARM64 USB 整盘镜像。
+实验性图形 Live 提供独立的 `linux-live` 分区镜像和 ARM64 USB 整盘镜像，
+两者均包含只读安装计划预览和磁盘快照工具。
 构建步骤与实机验收见 [Sheng Live 指南](docs/sheng-live_zh.md)。
 
 如果这个项目帮到了你，或者你只是想看到 NixOS 在移动设备上变得更真实，
