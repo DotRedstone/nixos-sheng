@@ -9,6 +9,7 @@ with freestanding AArch64 C11 (-mgeneral-regs-only, no FP/NEON).
 import sys
 from pathlib import Path
 
+from boot_sculptures import header as art_header
 from fontTools.ttLib import TTCollection
 from PIL import Image, ImageDraw, ImageFont
 
@@ -31,6 +32,8 @@ def find_ttc_index(ttc_path: Path, family: str, style: str) -> int:
 # [Inter Font Baking]
 def bake_fonts(ttc_path: Path):
     specs = [
+        ("POSTER", "Inter Display Medium", "Medium", 224),
+        ("MEDIUM_DISPLAY", "Inter Display Medium", "Medium", 70),
         ("DISPLAY", "Inter Display Medium", "Medium", 104),
         ("TITLE",   "Inter SemiBold",       "SemiBold", 50),
         ("BODY",    "Inter Medium",         "Medium", 38),
@@ -57,6 +60,9 @@ def bake_fonts(ttc_path: Path):
         cap_height = max(1, ascent - cap_top)
 
         for ch in chars:
+            if bank_name == "POSTER" and ch not in "NixOSAndroidBase0123456789.H":
+                glyphs.append((0, 0, 0, 0, 0, 0))
+                continue
             advance = max(1, int(round(font.getlength(ch))))
             mask, offset = font.getmask2(ch, mode="L")
             gw, gh = mask.size
@@ -88,39 +94,6 @@ def bake_fonts(ttc_path: Path):
         banks.append((bank_name, px_size, ascent, line_height, cap_top, cap_height, glyph_start))
 
     return banks, glyphs, alpha_bytes
-
-
-# 两个系统分别用软件包与平板表示。坐标使用同一 100 单位画板。
-def bake_system_icons(size=168, ss=4):
-    hi = size * ss
-    icons = {}
-    for name in ("PACKAGE", "TABLET"):
-        canvas = Image.new("L", (hi, hi), 0)
-        draw = ImageDraw.Draw(canvas)
-
-        def points(coords):
-            return [(round(x * hi / 100), round(y * hi / 100)) for x, y in coords]
-
-        def line(coords, width, color):
-            draw_thick_polyline(draw, points(coords), round(width * hi / 100), color)
-
-        if name == "PACKAGE":
-            # 三个折面以镂空接缝分开，缩小时仍可辨认。
-            draw.polygon(points([(50, 6), (94, 30), (94, 70), (50, 95),
-                                 (6, 70), (6, 30)]), fill=255)
-            line([(4, 29), (50, 54), (96, 29)], 5, 0)
-            line([(50, 54), (50, 97)], 5, 0)
-            line([(29, 18), (73, 42), (73, 55)], 5, 0)
-        else:
-            draw.rounded_rectangle(points([(3, 15), (97, 85)]),
-                                   radius=hi // 9, fill=255)
-            draw.rounded_rectangle(points([(10, 22), (90, 74)]),
-                                   radius=hi // 18, fill=0)
-            line([(42, 79), (58, 79)], 2.5, 0)
-            draw.rounded_rectangle(points([(16, 28), (36, 68)]),
-                                   radius=hi // 30, fill=255)
-        icons[name] = canvas.resize((size, size), Image.Resampling.LANCZOS).tobytes()
-    return icons
 
 
 # [4x Supersampled Utility Icons]
@@ -222,7 +195,6 @@ def main():
     out_path = Path(sys.argv[2])
 
     banks, glyphs, font_alpha = bake_fonts(ttc_path)
-    system_icons = bake_system_icons()
     dock_size, dock_icons = bake_dock_icons(48, ss=4)
 
     out = []
@@ -235,7 +207,6 @@ def main():
     out.append("")
     out.append("#define SHENG_FONT_GLYPH_COUNT 96U")
     out.append("#define SHENG_FONT_MIDDOT_IDX  95U")
-    out.append("#define SHENG_LOGO_SIZE        168U")
     out.append(f"#define SHENG_DOCK_ICON_SIZE   {dock_size}U")
     out.append("")
     out.append("typedef enum {")
@@ -276,17 +247,18 @@ def main():
     out.append(format_c_bytes(bytes(font_alpha)))
     out.append("};")
     out.append("")
-    for icon_name, raw in {**system_icons, **dock_icons}.items():
+    for icon_name, raw in dock_icons.items():
         out.append(f"static const UINT8 SHENG_ICON_{icon_name}[{len(raw)}] = {{")
         out.append(format_c_bytes(raw))
         out.append("};")
         out.append("")
+    out.extend(art_header())
     out.append("#endif /* SHENG_UI_ASSETS_H */")
     out.append("")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(out), encoding="utf-8")
-    print(f"Baked {len(banks)} Inter banks and {len(system_icons) + len(dock_icons)} icons")
+    print(f"Baked {len(banks)} Inter banks and {len(dock_icons)} icons and two projected sculptures")
 
 
 if __name__ == "__main__":

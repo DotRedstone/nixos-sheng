@@ -20,22 +20,18 @@ static inline SHENG_COLOR sheng_rgb(UINT8 r, UINT8 g, UINT8 b)
 }
 
 /* 深色主题的 Material 色彩角色。 */
-#define MD_SURFACE                sheng_rgb(0x17, 0x15, 0x1d)
-#define MD_CONTAINER              sheng_rgb(0x29, 0x26, 0x31)
-#define MD_CONTAINER_HIGH         sheng_rgb(0x36, 0x32, 0x3f)
-#define MD_ON_SURFACE             sheng_rgb(0xf1, 0xed, 0xf5)
-#define MD_ON_VARIANT             sheng_rgb(0xcc, 0xc5, 0xd2)
-#define MD_PRIMARY                sheng_rgb(0xd4, 0xba, 0xff)
-#define MD_ON_PRIMARY             sheng_rgb(0x35, 0x14, 0x5c)
-#define MD_PRIMARY_CONTAINER      sheng_rgb(0x4b, 0x30, 0x65)
-#define MD_ON_PRIMARY_CONTAINER   sheng_rgb(0xef, 0xdc, 0xff)
-#define MD_SECONDARY              sheng_rgb(0xe2, 0xbb, 0xce)
-#define MD_ON_SECONDARY           sheng_rgb(0x43, 0x23, 0x36)
-#define MD_TERTIARY               sheng_rgb(0xff, 0xb9, 0x93)
-#define MD_OUTLINE                sheng_rgb(0x93, 0x8b, 0x9c)
-#define MD_PRESSED                sheng_rgb(0xbc, 0xa2, 0xdb)
-#define MD_ERROR_CONTAINER        sheng_rgb(0x64, 0x26, 0x34)
-#define MD_ON_ERROR_CONTAINER     sheng_rgb(0xff, 0xda, 0xdf)
+#define MD_SURFACE              sheng_rgb(0x15, 0x1d, 0x1b)
+#define MD_CONTAINER            sheng_rgb(0x26, 0x32, 0x2d)
+#define MD_CONTAINER_HIGH       sheng_rgb(0x34, 0x41, 0x39)
+#define MD_ON_SURFACE           sheng_rgb(0xea, 0xf0, 0xe5)
+#define MD_ON_VARIANT           sheng_rgb(0xbd, 0xc9, 0xbc)
+#define MD_PRIMARY              sheng_rgb(0xd2, 0xef, 0xa7)
+#define MD_ON_PRIMARY           sheng_rgb(0x20, 0x33, 0x1f)
+#define MD_TERTIARY             sheng_rgb(0xff, 0xbf, 0x99)
+#define MD_ON_TERTIARY          sheng_rgb(0x41, 0x27, 0x1f)
+#define MD_OUTLINE              sheng_rgb(0x54, 0x64, 0x5a)
+#define MD_ERROR_CONTAINER      sheng_rgb(0x61, 0x32, 0x2e)
+#define MD_ON_ERROR_CONTAINER   sheng_rgb(0xff, 0xdd, 0xd4)
 
 /* [Local Composition Surface (reusable dirty-region buffer)] */
 typedef struct {
@@ -145,5 +141,8 @@ VOID sheng_surf_draw_inter(
     INT32 tracking,
     SHENG_COLOR fg,
     INT32 max_width);
+
+UINT32 sheng_art_scratch_pixels(UINT32 width);
+VOID sheng_art_draw(SHENG_GFX *gfx, const SHENG_RECT *r, BOOLEAN android);
 
 #endif /* SHENG_GFX_H */

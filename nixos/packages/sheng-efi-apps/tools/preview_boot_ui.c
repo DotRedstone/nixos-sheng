@@ -127,13 +127,32 @@ static void populate_sample_catalog(SHENG_BLS_CATALOG *cat)
     sheng_bls_finalize(cat);
 }
 
+/* 覆盖 BLS 标题接近字段上限且须跨页选择的恢复场景。 */
+static void populate_long_catalog(SHENG_BLS_CATALOG *cat)
+{
+    sheng_bls_catalog_init(cat);
+    for (UINT32 i = 0; i < SHENG_BLS_MAX_ENTRIES; i++) {
+        SHENG_BLS_ENTRY *e = &cat->nixos_entries[i];
+        e->has_gen_num = TRUE;
+        e->gen_num = SHENG_BLS_MAX_ENTRIES - i;
+        snprintf(e->filename, sizeof(e->filename), "nixos-generation-%u.conf", (unsigned)e->gen_num);
+        snprintf(e->title, sizeof(e->title), "NixOS Generation %u", (unsigned)e->gen_num);
+        strcpy(e->version, "7.3.0");
+    }
+    strcpy(cat->nixos_entries[1].title,
+           "NixOS recovery generation with an alternate display configuration and the previous kernel");
+    cat->nixos_count = SHENG_BLS_MAX_ENTRIES;
+    sheng_bls_finalize(cat);
+}
+
 int main(int argc, char **argv)
 {
     const char *main_ppm = (argc > 1) ? argv[1] : "boot-ui-main.ppm";
     const char *android_ppm = (argc > 2) ? argv[2] : "boot-ui-android.ppm";
     const char *gen_ppm = (argc > 3) ? argv[3] : "boot-ui-generations.ppm";
-    const UINT32 W = 3048U;
-    const UINT32 H = 2032U;
+    const UINT32 W = argc > 4 ? (UINT32)strtoul(argv[4], NULL, 10) : 3048U;
+    const UINT32 H = argc > 5 ? (UINT32)strtoul(argv[5], NULL, 10) : 2032U;
+    if (!W || W > 8192 || !H || H > 8192) return 1;
     HOST_FB hfb;
     SHENG_BLS_CATALOG cat;
     SHENG_UI_STATE ui;
@@ -148,7 +167,11 @@ int main(int argc, char **argv)
         return 1;
     }
 
-    populate_sample_catalog(&cat);
+    if (argc > 6 && strcmp(argv[6], "--long-catalog") == 0) {
+        populate_long_catalog(&cat);
+    } else {
+        populate_sample_catalog(&cat);
+    }
     memset(&ui, 0, sizeof(ui));
     sheng_ui_compute_layout(&ui, W, H);
     scratch_px = sheng_ui_required_scratch_pixels(&ui);
@@ -167,28 +190,26 @@ int main(int argc, char **argv)
     gfx.commit_fn = host_commit_rect;
     gfx.fill_fn = host_fill_rect;
 
-    /* 1. Main view: NixOS Hero selected, 3s countdown active. */
+    /* 默认系统与运行中的倒计时。 */
     ui.view = SHENG_VIEW_MAIN;
     ui.selected = 0;
     ui.countdown_active = TRUE;
     ui.countdown_secs = 3U;
-    ui.countdown_total_secs = 3U;
-    ui.touch_available = TRUE;
     ui.nested_mode = FALSE;
     sheng_ui_build_cards(&ui, &cat);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(main_ppm, &hfb);
 
-    /* 2. Main view: Android Hero selected (partial dirty-rect update test!). */
+    /* 切换系统后，焦点移到新的启动动作。 */
     ui.countdown_active = FALSE;
-    ui.selected = 1;
+    ui.android = TRUE;
+    ui.selected = 0;
     ui.keyboard_focus = TRUE;
-    sheng_ui_draw_pill(&gfx, &ui);
-    sheng_ui_draw_card(&gfx, &ui, 0);
-    sheng_ui_draw_card(&gfx, &ui, 1);
+    sheng_ui_build_cards(&ui, &cat);
+    sheng_ui_draw_stage(&gfx, &ui);
     rc |= write_ppm(android_ppm, &hfb);
 
-    /* 与全量合成逐像素比较，覆盖旧焦点擦除及倒计时进度条清除。 */
+    /* 与全量合成逐像素比较，覆盖旧焦点擦除、倒计时和图形切换。 */
     size_t frame_bytes = (size_t)W * H * sizeof(*hfb.fb);
     SHENG_COLOR *partial = malloc(frame_bytes);
     if (!partial) {
@@ -206,7 +227,8 @@ int main(int argc, char **argv)
     /* 3. Generations subpage: Generation 41 selected, Generation 42 marked as the default. */
     ui.view = SHENG_VIEW_GENERATIONS;
     ui.gen_page = 0;
-    ui.selected = 1;
+    ui.gen_entry = 1;
+    ui.selected = 0;
     sheng_ui_build_cards(&ui, &cat);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(gen_ppm, &hfb);

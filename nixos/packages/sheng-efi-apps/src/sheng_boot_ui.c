@@ -641,30 +641,34 @@ static BOOLEAN execute_card(
         (VOID)status;
         return FALSE;
 
+    case SHENG_CARD_SWITCH_SYSTEM:
+        ui->android = !ui->android;
+        ui->selected = 0;
+        sheng_ui_build_cards(ui, cat);
+        sheng_ui_draw_stage(gfx, ui);
+        return FALSE;
+
+    case SHENG_CARD_SELECT_ENTRY:
+        ui->gen_entry = (UINT32)card->entry_idx;
+        ui->selected = 0;
+        sheng_ui_build_cards(ui, cat);
+        sheng_ui_draw_stage(gfx, ui);
+        return FALSE;
+
     case SHENG_CARD_OPEN_GENERATIONS:
         ui->view = SHENG_VIEW_GENERATIONS;
-        ui->gen_page = 0;
-        ui->selected = 0;
-        set_status_msg(ui, "", FALSE);
-        sheng_ui_build_cards(ui, cat);
-        sheng_ui_draw_full(gfx, ui);
-        return FALSE;
-
+        ui->gen_entry = cat->default_nixos_idx >= 0 ? (UINT32)cat->default_nixos_idx : 0;
+        ui->gen_page = ui->gen_entry / ui->per_page;
+        break;
     case SHENG_CARD_NEXT_GEN_PAGE:
-        ui->gen_page++;
-        ui->selected = 0;
-        set_status_msg(ui, "", FALSE);
-        sheng_ui_build_cards(ui, cat);
-        sheng_ui_draw_full(gfx, ui);
-        return FALSE;
-
+        ui->gen_page = (ui->gen_page + 1U) % ui->gen_total_pages;
+        ui->gen_entry = ui->gen_page * ui->per_page;
+        break;
+    case SHENG_CARD_OPEN_TOOLS:
+        ui->view = SHENG_VIEW_TOOLS;
+        break;
     case SHENG_CARD_BACK_TO_MAIN:
-        ui->view = SHENG_VIEW_MAIN;
-        ui->selected = 2U; /* Keep focus on "NixOS Generations" card. */
-        set_status_msg(ui, "", FALSE);
-        sheng_ui_build_cards(ui, cat);
-        sheng_ui_draw_full(gfx, ui);
-        return FALSE;
+        break;
 
     case SHENG_CARD_UBOOT_MENU:
         if (ui->nested_mode) {
@@ -694,6 +698,15 @@ static BOOLEAN execute_card(
         return FALSE;
     }
 
+    if (card->action == SHENG_CARD_BACK_TO_MAIN) {
+        ui->selected = ui->view == SHENG_VIEW_GENERATIONS ? 2U : 3U;
+        ui->view = SHENG_VIEW_MAIN;
+    } else {
+        ui->selected = 0;
+    }
+    set_status_msg(ui, "", FALSE);
+    sheng_ui_build_cards(ui, cat);
+    sheng_ui_draw_full(gfx, ui);
     return FALSE;
 }
 
@@ -795,8 +808,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     ui.selected = 0;
     ui.countdown_active = TRUE;
     ui.countdown_secs = catalog.timeout_secs;
-    ui.countdown_total_secs = catalog.timeout_secs;
-    ui.touch_available = (input.touch != NULL) ? TRUE : FALSE;
     ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
     sheng_ui_build_cards(&ui, &catalog);
 
@@ -835,14 +846,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                     ui.countdown_active = FALSE;
                     ui.countdown_secs = 0;
                     touch_down_card = -1;
-                    sheng_ui_draw_pill(&gfx, &ui);
+                    sheng_ui_draw_card(&gfx, &ui, 0);
                     if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                      0U, &exit_status)) {
                         return exit_status;
                     }
                 } else {
                     ui.countdown_secs--;
-                    sheng_ui_draw_pill(&gfx, &ui);
+                    sheng_ui_draw_card(&gfx, &ui, 0);
                 }
             }
             continue;
@@ -857,7 +868,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
             if (ui.countdown_active) {
                 ui.countdown_active = FALSE;
                 if (ui.view == SHENG_VIEW_MAIN) {
-                    sheng_ui_draw_pill(&gfx, &ui);
+                    sheng_ui_draw_card(&gfx, &ui, 0);
                 }
             }
             if (ui.status_msg[0] != '\0') {
@@ -878,11 +889,10 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                                  ui.selected, &exit_status)) {
                     return exit_status;
                 }
-            } else if (ev.action == SHENG_ACTION_BACK && ui.view == SHENG_VIEW_GENERATIONS) {
-                ui.view = SHENG_VIEW_MAIN;
-                ui.selected = 2U;
-                sheng_ui_build_cards(&ui, &catalog);
-                sheng_ui_draw_full(&gfx, &ui);
+            } else if (ev.action == SHENG_ACTION_BACK && ui.view != SHENG_VIEW_MAIN) {
+                /* 返回是两个子页的最后一个热区，两种输入共用同一返回路径。 */
+                (VOID)execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
+                                   ui.card_count - 1U, &exit_status);
             }
         } else if (ev.type == SHENG_INPUT_TOUCH_DOWN && ev.touch_mapped) {
             INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
@@ -892,7 +902,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                 if (ui.countdown_active) {
                     ui.countdown_active = FALSE;
                     if (ui.view == SHENG_VIEW_MAIN) {
-                        sheng_ui_draw_pill(&gfx, &ui);
+                        sheng_ui_draw_card(&gfx, &ui, 0);
                     }
                 }
                 if (ui.status_msg[0] != '\0') {
