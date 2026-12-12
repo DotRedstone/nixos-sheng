@@ -16,29 +16,30 @@ on:
   workflow_dispatch:
     inputs:
       tag_name:
-        description: "Tag name for the release (e.g., v0.3.0)"
+        description: "Tag name for the release"
         required: true
-        default: "v0.3.0"
       release_name:
-        description: "Release name"
-        required: true
-        default: "NixOS Sheng v0.3.0 (kernel 7.1.8)"
+        description: "Optional title; defaults to the tag and built kernel version"
+        required: false
       kernel_run_id:
-        description: "Run ID for the kernel build (leave empty for latest)"
+        description: "Boot run ID (optional, for the selected commit)"
         required: false
       minimal_rootfs_run_id:
-        description: "Run ID for the minimal rootfs build"
-        required: true
+        description: "Minimal rootfs run ID (optional, for the selected commit)"
+        required: false
       gnome_rootfs_run_id:
-        description: "Run ID for the GNOME rootfs build"
-        required: true
+        description: "GNOME rootfs run ID (optional, for the selected commit)"
+        required: false
+
+concurrency:
+  group: publish-release-${{ inputs.tag_name || github.ref_name }}
 
 jobs:
   release:
     name: Publish Combined Release
     runs-on: ubuntu-latest
     permissions:
-      contents: write
+      contents: read
       actions: read
     steps:
       - name: Checkout
@@ -47,247 +48,172 @@ jobs:
       - name: Install release packaging tools
         run: |
           sudo apt update
-          sudo apt install -y e2fsprogs unzip zip p7zip-full
+          sudo apt install -y e2fsprogs zip p7zip-full
 
-      - name: Determine Release Info
-        id: release_info
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag_name }}
-          INPUT_NAME: ${{ inputs.release_name }}
-          INPUT_KERNEL_RUN: ${{ inputs.kernel_run_id }}
-          INPUT_MINIMAL_ROOTFS_RUN: ${{ inputs.minimal_rootfs_run_id }}
-          INPUT_GNOME_ROOTFS_RUN: ${{ inputs.gnome_rootfs_run_id }}
-          REF_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          case "$INPUT_TAG$INPUT_NAME" in
-            *$'\n'*) echo "Release tag and name must be single-line values" >&2; exit 1 ;;
-          esac
-
-          {
-            if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-              printf 'tag=%s\n' "$INPUT_TAG"
-              printf 'name=%s\n' "$INPUT_NAME"
-              printf 'kernel_run=%s\n' "$INPUT_KERNEL_RUN"
-              printf 'minimal_rootfs_run=%s\n' "$INPUT_MINIMAL_ROOTFS_RUN"
-              printf 'gnome_rootfs_run=%s\n' "$INPUT_GNOME_ROOTFS_RUN"
-            else
-              printf 'tag=%s\n' "$REF_NAME"
-              printf 'name=NixOS Sheng %s (kernel 7.1.8)\n' "$REF_NAME"
-              printf 'kernel_run=\n'
-              printf 'minimal_rootfs_run=\n'
-              printf 'gnome_rootfs_run=\n'
-            fi
-          } >> "$GITHUB_OUTPUT"
-
-      - name: Download artifacts using gh CLI
+      - name: Verify and package matching artifacts
         id: artifacts
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+          INPUT_KERNEL_RUN: ${{ inputs.kernel_run_id }}
+          INPUT_MINIMAL_RUN: ${{ inputs.minimal_rootfs_run_id }}
+          INPUT_GNOME_RUN: ${{ inputs.gnome_rootfs_run_id }}
         run: |
           set -euo pipefail
-          mkdir -p release-artifacts
-          : > release-artifacts/rootfs-runs.env
-          expected_sha="${{ github.sha }}"
-          requested_kernel_run="${{ steps.release_info.outputs.kernel_run }}"
-          if [ -n "$requested_kernel_run" ]; then
-            expected_sha="$(gh run view "$requested_kernel_run" --json headSha -q .headSha)"
-          fi
-          [[ "$expected_sha" =~ ^[0-9a-f]{40}$ ]] || {
-            echo "Invalid release commit SHA: $expected_sha" >&2
-            exit 1
-          }
-          echo "Expected artifact SHA: $expected_sha"
-          printf 'head_sha=%s\n' "$expected_sha" >> "$GITHUB_OUTPUT"
+          shopt -s nullglob
 
-          # License, notices, and release metadata must come from the same
-          # reviewed commit as every binary artifact, even when a manual run
-          # selects an older successful build.
-          git fetch --no-tags origin "$expected_sha"
-          git checkout --detach "$expected_sha"
+          die() { echo "$*" >&2; exit 1; }
 
-          find_run_with_artifact() {
-            workflow="$1"
-            artifact="$2"
-            while read -r run_id; do
-              if gh api "repos/${{ github.repository }}/actions/runs/$run_id/artifacts" \
-                --jq '.artifacts[].name' | grep -Fxq "$artifact"; then
-                echo "$run_id"
+          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]] ||
+            die "Invalid release tag: $RELEASE_TAG"
+          expected_sha="$(git rev-parse HEAD)"
+          test "$expected_sha" = "$GITHUB_SHA" || die "Checkout differs from the workflow SHA"
+
+          find_run() {
+            local workflow=$1 artifact=$2 runs run_id matches
+            runs="$(gh run list --workflow "$workflow" --commit "$expected_sha" \
+              --status success --limit 30 --json databaseId --jq '.[].databaseId')" || return
+            for run_id in $runs; do
+              matches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" \
+                --jq ".artifacts[] | select(.name == \"$artifact\" and .expired == false) | .name")" || return
+              if [[ $matches == "$artifact" ]]; then
+                printf '%s\n' "$run_id"
                 return 0
               fi
-            done < <(
-              gh run list --workflow="$workflow" --status=success --limit=30 \
-                --json databaseId,headSha \
-                --jq ".[] | select(.headSha == \"$expected_sha\") | .databaseId"
-            )
+            done
             return 1
           }
 
-          KERNEL_RUN="${{ steps.release_info.outputs.kernel_run }}"
-          if [ -z "$KERNEL_RUN" ]; then
-            KERNEL_RUN="$(find_run_with_artifact kernel.yml sheng-mobile-nixos-boot)"
-          fi
-          kernel_sha="$(gh run view "$KERNEL_RUN" --json headSha -q .headSha)"
-          test "$kernel_sha" = "$expected_sha" || {
-            echo "Kernel run $KERNEL_RUN belongs to $kernel_sha, expected $expected_sha"
-            exit 1
+          download_artifact() {
+            local workflow=$1 artifact=$2 run_id=$3 destination=$4
+            if [[ -z $run_id ]]; then
+              run_id="$(find_run "$workflow" "$artifact")" ||
+                die "No successful $workflow run with $artifact for $expected_sha"
+            fi
+            [[ $run_id =~ ^[1-9][0-9]*$ ]] || die "Invalid run ID: $run_id"
+            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" |
+              jq -e --arg sha "$expected_sha" --arg workflow ".github/workflows/$workflow" \
+                '.head_sha == $sha and .conclusion == "success" and (.path | split("@")[0]) == $workflow' \
+                >/dev/null || die "Run $run_id must be a successful $workflow run for $expected_sha"
+            echo "Downloading $artifact from run $run_id" >&2
+            gh run download "$run_id" --name "$artifact" --dir "$destination" >&2 || return
+            printf '%s\n' "$run_id"
           }
-          echo "Downloading kernel from run $KERNEL_RUN"
-          gh run download "$KERNEL_RUN" --dir release-artifacts/boot
 
+          mkdir release-artifacts
+          boot_dir=release-artifacts/boot
+          boot_run="$(download_artifact kernel.yml sheng-mobile-nixos-boot "$INPUT_KERNEL_RUN" "$boot_dir")"
+          kernel_version="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' \
+            nixos/hardware/xiaomi-sheng/kernel/default.nix)"
+          [[ $kernel_version =~ ^[A-Za-z0-9._+-]+$ ]] || die "Invalid kernel version in source"
+          boot_kernel="$(cat "$boot_dir/kernel.store-path")"
+          [[ $boot_kernel =~ ^/nix/store/[0-9a-z]{32}-linux-([A-Za-z0-9._+-]+)$ && ${BASH_REMATCH[1]} == "$kernel_version" ]] ||
+            die "Boot kernel identity does not match $kernel_version"
+          test "$(cat "$boot_dir/source-revision")" = "$expected_sha" || die "Boot artifact SHA mismatch"
+          test -s "$boot_dir/boot_sheng_nixos.img" || die "Missing Mobile NixOS boot image"
+          (
+            cd "$boot_dir"
+            sha256sum -- boot.sha256 boot_sheng_nixos.img kernel.store-path \
+              "sheng-linux-$kernel_version-modules.tar.gz" source-revision | LC_ALL=C sort |
+              cmp - <(LC_ALL=C sort sha256sums.txt)
+          ) || die "Boot artifact checksum manifest mismatch"
+
+          prefix="nixos-sheng-${RELEASE_TAG}-kernel-${kernel_version}"
+          mkdir release-upload
+          mv "$boot_dir/boot_sheng_nixos.img" "release-upload/${prefix}-boot.img"
+          printf 'source_revision=%s\nkernel_version=%s\nkernel_store_path=%s\nboot_run=%s\n' \
+            "$expected_sha" "$kernel_version" "$boot_kernel" "$boot_run" > release-upload/build-provenance.txt
+
+          # Download and package one rootfs at a time to limit scratch usage.
           for flavor in minimal gnome; do
-            if [ "$flavor" = "minimal" ]; then
-              ROOTFS_RUN="${{ steps.release_info.outputs.minimal_rootfs_run }}"
-              artifact="nixos-sheng-rootfs-mobileRootfsImage"
+            if [[ $flavor == minimal ]]; then
+              artifact=nixos-sheng-rootfs-mobileRootfsImage
+              requested_run=$INPUT_MINIMAL_RUN
             else
-              ROOTFS_RUN="${{ steps.release_info.outputs.gnome_rootfs_run }}"
-              artifact="nixos-sheng-rootfs-mobileRootfsImageGnome"
+              artifact=nixos-sheng-rootfs-mobileRootfsImageGnome
+              requested_run=$INPUT_GNOME_RUN
             fi
-            if [ -z "$ROOTFS_RUN" ]; then
-              ROOTFS_RUN="$(find_run_with_artifact nixos-rootfs.yml "$artifact")"
-            fi
-            test -n "$ROOTFS_RUN" || {
-              echo "A $flavor rootfs run ID is required"
-              exit 1
-            }
-            rootfs_sha="$(gh run view "$ROOTFS_RUN" --json headSha -q .headSha)"
-            test "$rootfs_sha" = "$expected_sha" || {
-              echo "$flavor rootfs run $ROOTFS_RUN belongs to $rootfs_sha, expected $expected_sha"
-              exit 1
-            }
-            echo "Downloading $flavor rootfs from run $ROOTFS_RUN"
-            case "$flavor" in
-              minimal)
-                echo "MINIMAL_ROOTFS_RUN=$ROOTFS_RUN" >> release-artifacts/rootfs-runs.env
-                ;;
-              gnome)
-                echo "GNOME_ROOTFS_RUN=$ROOTFS_RUN" >> release-artifacts/rootfs-runs.env
-                ;;
-            esac
-          done
+            directory="release-artifacts/rootfs-$flavor"
+            run_id="$(download_artifact nixos-rootfs.yml "$artifact" "$requested_run" "$directory")"
+            test "$(cat "$directory/rootfs.source-revision")" = "$expected_sha" ||
+              die "$flavor artifact SHA mismatch"
+            test "$(cat "$directory/rootfs.kernel.store-path")" = "$boot_kernel" ||
+              die "$flavor rootfs kernel closure differs from boot"
+            images=("$directory"/*.img)
+            [[ ${#images[@]} == 1 && ${images[0]##*/} == nixos-sheng-"$flavor"-*.img && -s ${images[0]} ]] ||
+              die "Expected exactly one $flavor rootfs image"
+            (cd "$directory" && sha256sum -- "${images[0]##*/}" | cmp - rootfs.sha256) ||
+              die "$flavor rootfs image checksum mismatch"
+            printf '%s_rootfs_run=%s\n' "$flavor" "$run_id" >> release-upload/build-provenance.txt
 
-      - name: Prepare directly flashable files
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_NAME: ${{ steps.release_info.outputs.name }}
-          RELEASE_SHA: ${{ steps.artifacts.outputs.head_sha }}
-        run: |
-          set -euo pipefail
-
-          tag="${{ steps.release_info.outputs.tag }}"
-          kernel_version="$(
-            sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' \
-              nixos/hardware/xiaomi-sheng/kernel/default.nix | head -1
-          )"
-          test -n "$kernel_version"
-          prefix="nixos-sheng-${tag}-kernel-${kernel_version}"
-          mkdir -p release-upload
-
-          boot_img="$(find release-artifacts/boot -type f -name '*.img' -print -quit)"
-          if [ -z "$boot_img" ]; then
-            echo "No boot image found in the selected kernel run"
-            exit 1
-          fi
-          cp "$boot_img" "release-upload/${prefix}-boot.img"
-
-          # Shrink each ext4 filesystem to its used size so it is convenient to
-          # download. Stage-1 expands it to the linux partition on first boot.
-          #
-          # Rootfs images are published as split ZIP archives instead of raw
-          # .img.part-* files. This is friendlier for Windows users: Bandizip,
-          # 7-Zip, and similar tools can open the final .zip volume and extract
-          # the directly flashable .img.
-          max_zip_part_size="1900m"
-          . release-artifacts/rootfs-runs.env
-          for flavor in minimal gnome; do
-            if [ "$flavor" = "minimal" ]; then
-              ROOTFS_RUN="$MINIMAL_ROOTFS_RUN"
-            else
-              ROOTFS_RUN="$GNOME_ROOTFS_RUN"
-            fi
-            rootfs_dir="release-artifacts/rootfs-$flavor"
-            rm -rf "$rootfs_dir"
-            mkdir -p "$rootfs_dir"
-            echo "Downloading $flavor rootfs from run $ROOTFS_RUN"
-            gh run download "$ROOTFS_RUN" --dir "$rootfs_dir"
-            rootfs_img="$(find "$rootfs_dir" -type f -name '*.img' -print -quit)"
-            test -n "$rootfs_img" || {
-              echo "No $flavor rootfs image found"
-              exit 1
-            }
+            # Stage-1 grows this filesystem to fill linux on first boot.
             output="release-upload/${prefix}-rootfs-${flavor}.img"
-            mv "$rootfs_img" "$output"
-            rm -rf "$rootfs_dir"
-            set +e
-            e2fsck -fy "$output"
-            fsck_status=$?
-            set -e
-            if [ "$fsck_status" -gt 1 ]; then
-              echo "e2fsck failed for $flavor rootfs with status $fsck_status"
-              exit "$fsck_status"
-            fi
+            mv "${images[0]}" "$output"
+            bash scripts/sheng-rootfs-image.sh geometry "$output"
+            e2fsck -fn "$output"
             resize2fs -M "$output"
-            block_count="$(dumpe2fs -h "$output" 2>/dev/null | awk -F: '/Block count:/ { gsub(/ /, "", $2); print $2 }')"
-            block_size="$(dumpe2fs -h "$output" 2>/dev/null | awk -F: '/Block size:/ { gsub(/ /, "", $2); print $2 }')"
-            truncate -s "$((block_count * block_size))" "$output"
-
+            bash scripts/sheng-rootfs-image.sh geometry "$output"
+            e2fsck -fn "$output"
             (
               cd release-upload
               image_name="$(basename "$output")"
               archive_name="${image_name%.img}.zip"
-              echo "Creating split ZIP archive for $image_name"
-              zip -9 -s "$max_zip_part_size" "$archive_name" "$image_name"
-              # Validate the actual multi-volume archive before publishing.
-              # Info-ZIP unzip does not support split archives, and its ZIP64
-              # parser may reject a valid archive reconstructed by `zip -s 0`.
-              # 7-Zip reads the .zNN volumes directly, so test and extract the
-              # same archive users receive before comparing the flashable image.
+              zip -9 -s 1900m "$archive_name" "$image_name"
               7z t "$archive_name"
-              mkdir extracted
-              7z x -y -oextracted "$archive_name" >/dev/null
-              cmp "$image_name" "extracted/$image_name"
-              rm -rf extracted
+              7z x -so "$archive_name" "$image_name" | cmp "$image_name" -
               rm "$image_name"
             )
           done
 
           cp LICENSE THIRD_PARTY_NOTICES.md release-upload/
+          cat release-upload/build-provenance.txt
+          (cd release-upload && sha256sum -- * > ../sha256sums.txt)
+          mv sha256sums.txt release-upload/
+          printf 'kernel_version=%s\nhead_sha=%s\n' "$kernel_version" "$expected_sha" >> "$GITHUB_OUTPUT"
 
-          cd release-upload
-          sha256sum -- ./* > sha256sums.txt
-          cd ..
-
-          notes_file="docs/releases/${tag}.md"
+      - name: Prepare release notes
+        env:
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+          KERNEL_VERSION: ${{ steps.artifacts.outputs.kernel_version }}
+          RELEASE_SHA: ${{ steps.artifacts.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          notes_file="docs/releases/${RELEASE_TAG}.md"
           if [ -f "$notes_file" ]; then
             cp "$notes_file" release-body.md
           else
             cat > release-body.md <<EOF
-          This release contains the boot image, minimal rootfs, optional GNOME
-          rootfs, checksums, license, and third-party notices for Xiaomi Pad 6S
-          Pro 12.4 (sheng).
+          Mobile NixOS images for Xiaomi Pad 6S Pro 12.4 (sheng), Linux $KERNEL_VERSION.
+          Use the matching boot image in \`boot_b\` and either rootfs in \`linux\`.
+          Check that the extracted image fits the existing partition. Stage-1
+          expands ext4 on first boot. Keep Android on slot A and preserve userdata.
+          See the [flashing and rollback guide](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_SHA/docs/install-dualboot.md)
+          and the [hardware status and known issues](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_SHA/README.md#status).
           EOF
           fi
 
-          cat >> release-body.md <<EOF
-
-          ## Build provenance
-
-          All release artifacts were built from commit \`$RELEASE_SHA\`.
-          The boot image, minimal rootfs, and GNOME rootfs workflow runs were
-          required to report that exact commit before publication.
-          EOF
+          printf "\n## Build provenance\n\nSource commit: \`%s\`. See \`build-provenance.txt\` and \`sha256sums.txt\`.\n" \
+            "$RELEASE_SHA" >> release-body.md
 
       - name: Create Combined Release
-        uses: softprops/action-gh-release@v2
-        with:
-          # The repository's default Actions token is intentionally read-only.
-          # A repository secret with release-only use supplies the write scope.
-          token: ${{ secrets.RELEASE_TOKEN }}
-          tag_name: ${{ steps.release_info.outputs.tag }}
-          target_commitish: ${{ steps.artifacts.outputs.head_sha }}
-          name: ${{ steps.release_info.outputs.name }}
-          files: release-upload/*
-          draft: false
-          prerelease: false
-          body_path: release-body.md
+        env:
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+          RELEASE_NAME: ${{ inputs.release_name }}
+          KERNEL_VERSION: ${{ steps.artifacts.outputs.kernel_version }}
+          RELEASE_SHA: ${{ steps.artifacts.outputs.head_sha }}
+        run: |
+          set -euo pipefail
+          # GitHub ignores --target when a tag already exists. Check both
+          # lightweight and annotated tags before attaching any files.
+          tag_refs="$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
+          if [[ -n $tag_refs ]]; then
+            tag_commit="$(awk 'NR == 1 { commit=$1 } $2 ~ /\^\{\}$/ { commit=$1 } END { print commit }' <<< "$tag_refs")"
+            test "$tag_commit" = "$RELEASE_SHA" || {
+              echo "Tag $RELEASE_TAG points to $tag_commit, expected $RELEASE_SHA" >&2
+              exit 1
+            }
+          fi
+          gh release create "$RELEASE_TAG" release-upload/* --target "$RELEASE_SHA" \
+            --title "${RELEASE_NAME:-NixOS Sheng $RELEASE_TAG (kernel $KERNEL_VERSION)}" \
+            --notes-file release-body.md

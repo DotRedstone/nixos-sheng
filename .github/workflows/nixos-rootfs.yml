@@ -97,8 +97,12 @@ jobs:
           EOF
 
       - name: Validate installed stage-2 configuration
+        id: stage2
+        env:
+          ROOTFS_FLAKE_ATTR: ${{ inputs.rootfs_flake_attr }}
         run: |
-          case "${{ github.event.inputs.rootfs_flake_attr }}" in
+          set -euo pipefail
+          case "$ROOTFS_FLAKE_ATTR" in
             mobileRootfsImageGnome)
               configuration="sheng"
               ;;
@@ -106,20 +110,28 @@ jobs:
               configuration="sheng-minimal"
               ;;
             *)
-              echo "Unsupported rootfs output: ${{ github.event.inputs.rootfs_flake_attr }}"
+              echo "Unsupported rootfs output: $ROOTFS_FLAKE_ATTR" >&2
               exit 1
               ;;
           esac
 
-          nix --extra-experimental-features "nix-command flakes" \
-            build "./nixos#nixosConfigurations.${configuration}.config.system.build.toplevel" \
-            --no-link \
-            --fallback
+          config="./nixos#nixosConfigurations.${configuration}.config"
+          system_path=$(nix build "$config.system.build.toplevel" \
+            --no-link --print-out-paths --no-write-lock-file --fallback)
+          kernel_path=$(nix eval --no-write-lock-file --raw \
+            "$config.mobile.boot.stage-1.kernel.package.outPath")
+          test "$kernel_path" = "$(nix eval --no-write-lock-file --raw \
+            "$config.boot.kernelPackages.kernel.outPath")"
+          kernel_version=$(nix eval --no-write-lock-file --raw \
+            "$config.mobile.boot.stage-1.kernel.package.modDirVersion")
+          printf 'system=%s\nkernel=%s\nkernel_version=%s\n' \
+            "$system_path" "$kernel_path" "$kernel_version" >> "$GITHUB_OUTPUT"
 
       - name: Build image
         env:
           IMAGE_SIZE: ${{ inputs.image_size }}
           ROOTFS_FLAKE_ATTR: ${{ inputs.rootfs_flake_attr }}
+          NIX_BUILD_FLAGS: --fallback --no-write-lock-file
         run: ./build-nixos-rootfs.sh
 
       - name: Verify rootfs integrity features
@@ -141,6 +153,10 @@ jobs:
           done
 
       - name: Verify hardware payloads in rootfs
+        env:
+          SYSTEM_PATH: ${{ steps.stage2.outputs.system }}
+          KERNEL_PATH: ${{ steps.stage2.outputs.kernel }}
+          KERNEL_VERSION: ${{ steps.stage2.outputs.kernel_version }}
         run: |
           set -euo pipefail
 
@@ -154,6 +170,8 @@ jobs:
           trap cleanup EXIT
           sudo mount -o loop,ro,noload "$image" "$mount_dir"
           sudo bash scripts/sheng-rootfs-image.sh ownership "$mount_dir"
+          test "$(readlink "$mount_dir/nix/var/nix/profiles/system-1-link")" = "$SYSTEM_PATH"
+          test -d "$mount_dir$SYSTEM_PATH"
 
           for firmware in \
             lib/firmware/novatek/novatek_nt36532_n81a_fw_csot.bin \
@@ -182,27 +200,23 @@ jobs:
           EOF
           )
 
+          modules_dir="$mount_dir/lib/modules/$KERNEL_VERSION"
+          test -s "$modules_dir/modules.dep"
           for module in hid-nanosic-wn8030.ko nt36532e_ts.ko; do
-            find -L "$mount_dir/lib/modules" -type f -name "$module*" -size +0c \
-              -print -quit | grep -q . || {
-              echo "ERROR: rootfs is missing $module" >&2
+            file=$(find "$modules_dir" -type f -name "$module*" -size +0c -print -quit)
+            if [[ -z $file ]] || ! cmp "$file" "$KERNEL_PATH/lib/modules/$KERNEL_VERSION/${file#"$modules_dir/"}"; then
+              echo "ERROR: rootfs $module does not match the packaged kernel" >&2
               exit 1
-            }
+            fi
           done
 
       - name: Record rootfs provenance
+        env:
+          KERNEL_PATH: ${{ steps.stage2.outputs.kernel }}
         run: |
           set -euo pipefail
-          case "${{ inputs.rootfs_flake_attr }}" in
-            mobileRootfsImageGnome) configuration=sheng ;;
-            mobileRootfsImage) configuration=sheng-minimal ;;
-            *) exit 1 ;;
-          esac
           printf '%s\n' "$GITHUB_SHA" > out/rootfs.source-revision
-          nix eval --no-write-lock-file --raw \
-            "./nixos#nixosConfigurations.${configuration}.config.boot.kernelPackages.kernel.outPath" \
-            > out/rootfs.kernel.store-path
-          echo >> out/rootfs.kernel.store-path
+          printf '%s\n' "$KERNEL_PATH" > out/rootfs.kernel.store-path
           (cd out && sha256sum nixos-sheng-*.img > rootfs.sha256)
 
       - name: Upload artifact
@@ -218,7 +232,7 @@ jobs:
           retention-days: 14
 
       - name: Create release
-        if: ${{ !github.event.inputs.skip_release }}
+        if: ${{ !inputs.skip_release }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: nixos-rootfs-${{ github.run_number }}

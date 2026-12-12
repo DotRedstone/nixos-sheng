@@ -54,8 +54,10 @@ actual_boot_hash=$(sha256sum "$boot_img")
 
 read -r recorded_manifest_hash recorded_manifest_name < "$esp_sum"
 [[ $recorded_manifest_hash =~ ^[0-9a-f]{64}$ ]] || die "invalid ESP manifest SHA-256 record"
-[[ $recorded_manifest_name == out/sheng-uboot-efi-esp/esp/manifest.sha256 ]] ||
-  die "unexpected ESP manifest SHA-256 filename"
+case "$recorded_manifest_name" in
+  sheng-uboot-efi-esp/esp/manifest.sha256 | out/sheng-uboot-efi-esp/esp/manifest.sha256) ;;
+  *) die "unexpected ESP manifest SHA-256 filename" ;;
+esac
 actual_manifest_hash=$(sha256sum "$esp_manifest")
 [[ ${actual_manifest_hash%% *} == "$recorded_manifest_hash" ]] || die "ESP manifest SHA-256 mismatch"
 
