@@ -41,12 +41,18 @@ PREFERRED_POWER_KEY_PATH = (
 )
 
 BG = (0, 0, 0)
-TRACK = (24, 31, 30)
-OUTLINE = (229, 236, 233)
-ACCENT = (130, 214, 184)
-FULL = (130, 214, 184)
+TRACK = (41, 38, 55)
+OUTLINE = (246, 241, 252)
+ACCENT = (207, 189, 242)
+FULL = ACCENT
 LOW = (238, 186, 96)
 CRITICAL = (232, 105, 105)
+TERMINAL = (98, 89, 118)
+PERCENT = (193, 180, 212)
+BOLT_DARK = (52, 39, 71)
+BATTERY_BODY = (90, 101, 262, 170)
+
+
 def read_text(path):
     try:
         with open(path, "r", encoding="ascii") as handle:
@@ -231,7 +237,7 @@ def charge_color(capacity):
 def build_framebuffer_commands(width, height, capacity):
     # Pillow and the font are only loaded for the screen, never by the boot
     # generator's charger detection path.
-    from PIL import Image, ImageDraw, ImageFont
+    from PIL import Image, ImageChops, ImageDraw, ImageFont
 
     if capacity is not None:
         capacity = max(0, min(100, capacity))
@@ -245,48 +251,53 @@ def build_framebuffer_commands(width, height, capacity):
     def box(bounds):
         return tuple(round(value * factor) for value in bounds)
 
-    def rounded(bounds, radius, color):
-        draw.rounded_rectangle(box(bounds), radius=round(radius * factor), fill=color)
+    body_left, top, right, bottom = BATTERY_BODY
+    body = Image.new("L", canvas.size)
+    ImageDraw.Draw(body).rounded_rectangle(box(BATTERY_BODY), radius=round(27 * factor), fill=255)
+    canvas.paste(TRACK, (0, 0), body)
+    draw.rounded_rectangle(box((265, 124, 272, 148)), radius=round(3 * factor), fill=TERMINAL)
 
-    # A quiet horizontal battery above the numeric reading. The inner fill is
-    # clipped to one rounded mask, keeping its level accurate even near zero.
-    rounded((94, 67, 260, 145), 18, (72, 86, 81))
-    rounded((97, 70, 257, 142), 15, BG)
-    rounded((264, 93, 270, 119), 3, (72, 86, 81))
-    rounded((103, 76, 251, 136), 10, TRACK)
+    fill = None
     if capacity:
-        mask = Image.new("L", canvas.size)
-        md = ImageDraw.Draw(mask)
-        md.rounded_rectangle(box((103, 76, 251, 136)), radius=round(10 * factor), fill=255)
+        fill = body
         if capacity < 100:
-            md.rectangle(box((103 + 148 * capacity / 100, 75, 252, 137)), fill=0)
-        canvas.paste(charge_color(capacity), (0, 0), mask)
-    # The bolt has its own dark backing so it stays legible across the fill edge.
-    rounded((163, 84, 195, 128), 10, TRACK)
-    draw.polygon(
-        [(round(x * factor), round(y * factor)) for x, y in
-         ((182, 91), (170, 108), (178, 108), (175, 121), (188, 103), (180, 103))],
-        fill=OUTLINE,
-    )
+            # The curve stays centred on the measured level. Near empty and
+            # full, reduce its amplitude so the visible fill remains monotonic.
+            edge = body_left + (right - body_left) * capacity / 100
+            amplitude = min(10, (edge - body_left) / 2, (right - edge) / 2)
+            curve = [box((edge + amplitude * math.cos(math.pi * y / (bottom - top)), top + y))
+                     for y in range(bottom - top + 1)]
+            fill = Image.new("L", canvas.size)
+            ImageDraw.Draw(fill).polygon([box((body_left, top)), *curve, box((body_left, bottom))], fill=255)
+            fill = ImageChops.multiply(fill, body)
+        canvas.paste(charge_color(capacity), (0, 0), fill)
+
+    # Contrast follows the charge boundary through the bolt itself.
+    bolt = Image.new("L", canvas.size)
+    ImageDraw.Draw(bolt).polygon([box(point) for point in
+                                 ((178, 120), (167, 138), (174, 138), (173, 150), (185, 131), (177, 131))], fill=255)
+    canvas.paste(OUTLINE, (0, 0), bolt)
+    if fill is not None:
+        canvas.paste(BOLT_DARK, (0, 0), ImageChops.multiply(bolt, fill))
 
     font_path = os.environ.get("SHENG_CHARGING_FONT", FONT_PATH)
-    number_font = ImageFont.truetype(font_path, round(72 * factor))
-    percent_font = ImageFont.truetype(font_path, round(27 * factor))
+    number_font = ImageFont.truetype(font_path, max(1, round(50 * factor)))
+    percent_font = ImageFont.truetype(font_path, max(1, round(21 * factor)))
     label = "--" if capacity is None else str(capacity)
     number_width = draw.textlength(label, font=number_font)
     percent_width = draw.textlength("%", font=percent_font)
     gap = round(6 * factor)
     left = (canvas.width - number_width - gap - percent_width) / 2
-    baseline = round(249 * factor)
+    baseline = round(242 * factor)
     draw.text((left, baseline), label, font=number_font, fill=OUTLINE, anchor="ls")
     draw.text((left + number_width + gap, baseline - round(5 * factor)), "%",
-              font=percent_font, fill=(135, 151, 144), anchor="ls")
+              font=percent_font, fill=PERCENT, anchor="ls")
 
     canvas = canvas.resize((size, size), Image.Resampling.LANCZOS)
     # Bound edge colors and merge equal vertical runs to stay within SFB1's
     # 10,000-rectangle limit while retaining antialiased curves and type.
     palette_colors = [BG]
-    for color in (TRACK, OUTLINE, ACCENT, LOW, CRITICAL, (72, 86, 81), (135, 151, 144)):
+    for color in (TRACK, OUTLINE, ACCENT, LOW, CRITICAL, TERMINAL, PERCENT, BOLT_DARK):
         palette_colors.extend(tuple(round(c * level / 8) for c in color)
                               for level in range(1, 9))
     palette = Image.new("P", (1, 1))
@@ -333,26 +344,30 @@ def build_animation_commands(width, height, capacity, frame):
     ox, oy = (width - size) // 2, (height - size) // 2
     phase = (frame % ANIMATION_FRAMES) / ANIMATION_FRAMES
     fill_color = charge_color(capacity)
+    body_left, top, right, bottom = BATTERY_BODY
     operations = []
     for offset in range(4, len(data), RECTANGLE.size):
         x, y, w, h, r, g, b, _ = RECTANGLE.unpack_from(data, offset)
         # Keep the percentage, silhouette, rounded antialiasing and true fill
         # boundary fixed. Interior bands carry a soft, periodic highlight.
-        inside = (x >= ox + 102 * factor and x + w <= ox + 253 * factor
-                  and y >= oy + 75 * factor and y + h <= oy + 138 * factor)
+        inside = (x >= ox + (body_left - 1) * factor and x + w <= ox + (right + 1) * factor
+                  and y >= oy + (top - 1) * factor and y + h <= oy + (bottom + 1) * factor)
         if not inside:
             continue
         if (r, g, b) == fill_color:
             step = max(1, round(2 * factor))
             for left in range(x, x + w, step):
                 band_width = min(step, x + w - left)
-                position = ((left + band_width / 2 - ox) / factor - 103) / 148
+                position = ((left + band_width / 2 - ox) / factor - body_left) / (right - body_left)
                 light = ((1 + math.cos(2 * math.pi * (phase - position))) / 2) ** 8
                 tint = tuple(round(c + (255 - c) * .24 * light) for c in fill_color)
                 add_rect(operations, left, y, band_width, h, tint)
-        elif (r, g, b) == OUTLINE:
+        elif (r, g, b) in (OUTLINE, BOLT_DARK):
             breath = .76 + .24 * (1 - math.cos(2 * math.pi * phase)) / 2
-            add_rect(operations, x, y, w, h, tuple(round(c * breath) for c in OUTLINE))
+            backdrop = TRACK if (r, g, b) == OUTLINE else fill_color
+            tint = tuple(round(base + (channel - base) * breath)
+                         for base, channel in zip(backdrop, (r, g, b)))
+            add_rect(operations, x, y, w, h, tint)
     if len(operations) > 10000:
         raise ValueError("charging animation exceeds the native painter limit")
     return b"SFB1" + b"".join(RECTANGLE.pack(*op) for op in operations)

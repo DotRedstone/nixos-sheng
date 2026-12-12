@@ -129,16 +129,25 @@ def decode_commands(data):
     ]
 
 
-def charged_area(operations):
+def charged_area(operations, top, bottom):
     colors = {module.ACCENT, module.FULL, module.LOW, module.CRITICAL}
     return sum(
         width * height
-        for _, _, width, height, red, green, blue, _ in operations
-        if (red, green, blue) in colors
+        for _, y, width, height, red, green, blue, _ in operations
+        if top <= y < y + height <= bottom and (red, green, blue) in colors
     )
 
 
+def fill_edge(operations, row):
+    return max(x + width for x, y, width, height, r, g, b, _ in operations
+               if y <= row < y + height and (r, g, b) == module.ACCENT)
+
+
 for width, height in ((3048, 2032), (2032, 3048), (1280, 720), (480, 800)):
+    size = round(360 * min(width / 440, height / 440, 3))
+    origin_y = (height - size) // 2
+    _, top, _, bottom = module.BATTERY_BODY
+    battery_rows = (origin_y + round((top - 1) * size / 360), origin_y + round((bottom + 1) * size / 360))
     low = decode_commands(module.build_framebuffer_commands(width, height, 20))
     high = decode_commands(module.build_framebuffer_commands(width, height, 80))
     unknown = decode_commands(module.build_framebuffer_commands(width, height, None))
@@ -150,14 +159,17 @@ for width, height in ((3048, 2032), (2032, 3048), (1280, 720), (480, 800)):
             assert_true(x + rect_width <= width, "rectangle exceeds framebuffer width")
             assert_true(y + rect_height <= height, "rectangle exceeds framebuffer height")
     assert_true(
-        charged_area(high) > charged_area(low),
+        charged_area(high, *battery_rows) > charged_area(low, *battery_rows),
         "battery fill does not increase with capacity",
     )
-    assert_true(charged_area(extremes[0]) == 0, "empty battery has a colored fill")
-    assert_true(charged_area(extremes[1]) > 0, "one-percent battery fill disappeared")
+    assert_true(charged_area(extremes[0], *battery_rows) == 0, "empty battery has a colored fill")
+    assert_true(charged_area(extremes[1], *battery_rows) > 0, "one-percent battery fill disappeared")
     for capacity in (0, 100, None):
         assert_true(not module.build_animation_commands(width, height, capacity, 0),
                     "empty, full or unknown battery should be static")
+    upper = origin_y + round((top + (bottom - top) / 4) * size / 360)
+    lower = origin_y + round((bottom - (bottom - top) / 4) * size / 360)
+    assert_true(fill_edge(high, upper) > fill_edge(high, lower), "battery divider lost its curve")
     frame0 = module.build_animation_commands(width, height, 67, 0)
     assert_true(frame0 != module.build_animation_commands(width, height, 67, 12),
                 "charging animation is static")
@@ -263,7 +275,7 @@ if painter is not None:
             # Only the battery interior moves; text and the surrounding black
             # canvas must survive each partial native paint without flicker.
             size = round(360 * min(width / 440, height / 440, 3))
-            bottom = (height - size) // 2 + round(145 * size / 360)
+            bottom = (height - size) // 2 + round((module.BATTERY_BODY[3] + 1) * size / 360)
             assert_true(data[bottom * width * 4:] == base[bottom * width * 4:],
                         "charging animation changed the percentage or lower background")
             assert_true(data != base, "native charging animation did not change any pixels")
