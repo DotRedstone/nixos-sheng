@@ -14,6 +14,17 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 此前构建，不能外推至本候选。当前分支不得视为已发布版本，正式发布前须完成下列
 构建和实机验收，并解决或明确接受硬件回归。
 
+### 可选 EFI 图形菜单
+
+单独构建 `nix build ./nixos#packages.x86_64-linux.shengBootUi -o out/sheng-boot-ui`，
+产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏以淡紫色标出选中系统；音量键切换焦点，
+电源键确认。触摸原控件并在其范围内抬起时执行，拖到另一控件后抬起会取消本次操作。
+Generations 页的 Default 标记指向菜单解析出的默认项，焦点可移到其他世代。
+
+主机预览通过 `nixos/packages/sheng-efi-apps/tools/preview_boot_ui.c` 使用 EFI 同一套绘制代码。
+实机验收应从已有菜单显式打开该 EFI 应用，检查触点映射、实体键和系统交接；
+回退时从原入口打开 systemd-boot，或恢复 ESP 上此前的 `EFI/sheng/sheng-boot-ui.efi`。
+
 ## 内核与用户态兼容性
 
 | 项目 | 源码审计 | 候选处理及验收 |
