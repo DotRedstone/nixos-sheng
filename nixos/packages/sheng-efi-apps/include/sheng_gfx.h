@@ -20,16 +20,16 @@ static inline SHENG_COLOR sheng_rgb(UINT8 r, UINT8 g, UINT8 b)
 }
 
 /* 深色主题的 Material 色彩角色。 */
-#define MD_SURFACE              sheng_rgb(0x15, 0x1d, 0x1b)
-#define MD_CONTAINER            sheng_rgb(0x26, 0x32, 0x2d)
-#define MD_CONTAINER_HIGH       sheng_rgb(0x34, 0x41, 0x39)
-#define MD_ON_SURFACE           sheng_rgb(0xea, 0xf0, 0xe5)
-#define MD_ON_VARIANT           sheng_rgb(0xbd, 0xc9, 0xbc)
-#define MD_PRIMARY              sheng_rgb(0xd2, 0xef, 0xa7)
-#define MD_ON_PRIMARY           sheng_rgb(0x20, 0x33, 0x1f)
-#define MD_TERTIARY             sheng_rgb(0xff, 0xbf, 0x99)
-#define MD_ON_TERTIARY          sheng_rgb(0x41, 0x27, 0x1f)
-#define MD_OUTLINE              sheng_rgb(0x54, 0x64, 0x5a)
+#define MD_SURFACE              sheng_rgb(0x19, 0x18, 0x22)
+#define MD_CONTAINER            sheng_rgb(0x33, 0x31, 0x40)
+#define MD_CONTAINER_HIGH       sheng_rgb(0x50, 0x4a, 0x61)
+#define MD_ON_SURFACE           sheng_rgb(0xf0, 0xec, 0xf4)
+#define MD_ON_VARIANT           sheng_rgb(0xc9, 0xc2, 0xd2)
+#define MD_PRIMARY              sheng_rgb(0xd9, 0xcb, 0xfc)
+#define MD_ON_PRIMARY           sheng_rgb(0x30, 0x26, 0x45)
+#define MD_TERTIARY             sheng_rgb(0x64, 0x57, 0x79)
+#define MD_ON_TERTIARY          sheng_rgb(0xff, 0xf3, 0xf0)
+#define MD_OUTLINE              sheng_rgb(0x77, 0x6f, 0x82)
 #define MD_ERROR_CONTAINER      sheng_rgb(0x61, 0x32, 0x2e)
 #define MD_ON_ERROR_CONTAINER   sheng_rgb(0xff, 0xdd, 0xd4)
 
@@ -141,8 +141,5 @@ VOID sheng_surf_draw_inter(
     INT32 tracking,
     SHENG_COLOR fg,
     INT32 max_width);
-
-UINT32 sheng_art_scratch_pixels(UINT32 width);
-VOID sheng_art_draw(SHENG_GFX *gfx, const SHENG_RECT *r, BOOLEAN android);
 
 #endif /* SHENG_GFX_H */

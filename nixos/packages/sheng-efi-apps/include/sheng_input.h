@@ -56,6 +56,9 @@ typedef struct {
     UINT64                           last_touch_z;
     UINT32                           screen_w;
     UINT32                           screen_h;
+    /* 同一等待期限内跳过未命中的触点。 */
+    BOOLEAN (*accept_event)(VOID *context, const SHENG_INPUT_EVENT *event);
+    VOID *accept_context;
 } SHENG_INPUT_CONTEXT;
 
 /* [Timed Wait Outcome] */

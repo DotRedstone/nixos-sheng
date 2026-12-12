@@ -9,7 +9,6 @@ with freestanding AArch64 C11 (-mgeneral-regs-only, no FP/NEON).
 import sys
 from pathlib import Path
 
-from boot_sculptures import header as art_header
 from fontTools.ttLib import TTCollection
 from PIL import Image, ImageDraw, ImageFont
 
@@ -32,7 +31,7 @@ def find_ttc_index(ttc_path: Path, family: str, style: str) -> int:
 # [Inter Font Baking]
 def bake_fonts(ttc_path: Path):
     specs = [
-        ("POSTER", "Inter Display Medium", "Medium", 224),
+        ("POSTER", "Inter Display Medium", "Medium", 168),
         ("MEDIUM_DISPLAY", "Inter Display Medium", "Medium", 70),
         ("DISPLAY", "Inter Display Medium", "Medium", 104),
         ("TITLE",   "Inter SemiBold",       "SemiBold", 50),
@@ -60,7 +59,7 @@ def bake_fonts(ttc_path: Path):
         cap_height = max(1, ascent - cap_top)
 
         for ch in chars:
-            if bank_name == "POSTER" and ch not in "NixOSAndroidBase0123456789.H":
+            if bank_name == "POSTER" and ch not in "NixOSAndroid":
                 glyphs.append((0, 0, 0, 0, 0, 0))
                 continue
             advance = max(1, int(round(font.getlength(ch))))
@@ -134,35 +133,7 @@ def bake_dock_icons(size: int = 48, ss: int = 4):
     draw_thick_polyline(d, bot_layer, stroke)
     icons["GENERATIONS"] = c.resize((size, size), Image.Resampling.LANCZOS).tobytes()
 
-    # 2. U-Boot Menu (rounded terminal >_ icon)
-    c = Image.new("L", (hi, hi), 0)
-    d = ImageDraw.Draw(c)
-    pad = hi * 0.10
-    d.rounded_rectangle(
-        [pad, hi * 0.16, hi - pad, hi * 0.84],
-        radius=hi * 0.16,
-        outline=255,
-        width=stroke,
-    )
-    chev = [
-        (hi * 0.27, hi * 0.38),
-        (hi * 0.44, hi * 0.51),
-        (hi * 0.27, hi * 0.64),
-    ]
-    draw_thick_polyline(d, chev, stroke)
-    draw_thick_polyline(d, [(hi * 0.52, hi * 0.64), (hi * 0.73, hi * 0.64)], stroke)
-    icons["UBOOT"] = c.resize((size, size), Image.Resampling.LANCZOS).tobytes()
-
-    # 开口圆弧配直角箭头，在小尺寸下仍能读出重启动作。
-    c = Image.new("L", (hi, hi), 0)
-    d = ImageDraw.Draw(c)
-    m = hi * 0.16
-    d.arc([m, m, hi - m, hi - m], start=26, end=322, fill=255, width=stroke)
-    draw_thick_polyline(d, [(hi * 0.59, hi * 0.36), (hi * 0.82, hi * 0.36),
-                            (hi * 0.82, hi * 0.13)], stroke)
-    icons["REBOOT"] = c.resize((size, size), Image.Resampling.LANCZOS).tobytes()
-
-    # 4. Back arrow (clean left arrow)
+    # Back arrow
     c = Image.new("L", (hi, hi), 0)
     d = ImageDraw.Draw(c)
     draw_thick_polyline(
@@ -173,8 +144,8 @@ def bake_dock_icons(size: int = 48, ss: int = 4):
     draw_thick_polyline(d, [(hi * 0.22, hi * 0.50), (hi * 0.82, hi * 0.50)], stroke)
     icons["BACK"] = c.resize((size, size), Image.Resampling.LANCZOS).tobytes()
 
-    icons["FORWARD"] = Image.frombytes("L", (size, size), icons["BACK"]).transpose(
-        Image.Transpose.FLIP_LEFT_RIGHT).tobytes()
+    icons["FORWARD"] = c.transpose(Image.Transpose.FLIP_LEFT_RIGHT).resize(
+        (size, size), Image.Resampling.LANCZOS).tobytes()
     return size, icons
 
 
@@ -252,13 +223,12 @@ def main():
         out.append(format_c_bytes(raw))
         out.append("};")
         out.append("")
-    out.extend(art_header())
     out.append("#endif /* SHENG_UI_ASSETS_H */")
     out.append("")
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text("\n".join(out), encoding="utf-8")
-    print(f"Baked {len(banks)} Inter banks and {len(dock_icons)} icons and two projected sculptures")
+    print(f"Baked {len(banks)} Inter banks and {len(dock_icons)} icons")
 
 
 if __name__ == "__main__":

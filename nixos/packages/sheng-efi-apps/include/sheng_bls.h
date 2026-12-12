@@ -29,6 +29,7 @@ typedef struct {
     UINT32          nixos_count;
     INT32           default_nixos_idx;
     BOOLEAN         esp_ok;
+    BOOLEAN catalog_limited;
 } SHENG_BLS_CATALOG;
 
 /* [Pure Parsers (host-testable)] */

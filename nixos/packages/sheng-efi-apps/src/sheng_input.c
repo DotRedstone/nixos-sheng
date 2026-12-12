@@ -25,6 +25,8 @@ VOID sheng_input_init(SHENG_INPUT_CONTEXT *ctx, EFI_SYSTEM_TABLE *st)
     ctx->last_touch_z = 0;
     ctx->screen_w = 0;
     ctx->screen_h = 0;
+    ctx->accept_event = NULL;
+    ctx->accept_context = NULL;
 
     if (!ctx->bs || !ctx->bs->LocateHandleBuffer || !ctx->bs->HandleProtocol) {
         ctx->touch_probe_status = EFI_UNSUPPORTED;
@@ -246,6 +248,11 @@ BOOLEAN sheng_input_poll(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *out_event)
     return FALSE;
 }
 
+static BOOLEAN poll_accepted(SHENG_INPUT_CONTEXT *ctx, SHENG_INPUT_EVENT *ev)
+{
+    return sheng_input_poll(ctx, ev) && (!ctx->accept_event || ctx->accept_event(ctx->accept_context, ev));
+}
+
 /* [Timed Wait Across Key + Touch Events] */
 SHENG_WAIT_RESULT sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_ms, SHENG_INPUT_EVENT *out_event)
 {
@@ -260,7 +267,7 @@ SHENG_WAIT_RESULT sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_m
     }
 
     /* Return immediately if an event is already queued. */
-    if (sheng_input_poll(ctx, out_event)) {
+    if (poll_accepted(ctx, out_event)) {
         return SHENG_WAIT_EVENT;
     }
 
@@ -282,18 +289,24 @@ SHENG_WAIT_RESULT sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_m
                     events[event_count++] = ctx->touch->WaitForInput;
                 }
 
-                status = ctx->bs->WaitForEvent(event_count, events, &triggered_idx);
+                SHENG_WAIT_RESULT result = SHENG_WAIT_SPURIOUS;
+                for (;;) {
+                    status = ctx->bs->WaitForEvent(event_count, events, &triggered_idx);
+                    if (EFI_ERROR(status)) break;
+                    if (poll_accepted(ctx, out_event)) {
+                        result = SHENG_WAIT_EVENT;
+                        break;
+                    }
+                    if (triggered_idx == 0) {
+                        result = SHENG_WAIT_TIMEOUT;
+                        break;
+                    }
+                    /* 未映射触点和空白拖动共用原 timer，不推迟自动启动。 */
+                    if (!ctx->accept_event) break;
+                }
                 ctx->bs->SetTimer(timer, TimerCancel, 0);
                 ctx->bs->CloseEvent(timer);
-
-                if (EFI_ERROR(status)) {
-                    return SHENG_WAIT_SPURIOUS;
-                }
-                if (sheng_input_poll(ctx, out_event)) {
-                    return SHENG_WAIT_EVENT;
-                }
-                /* Only report timeout when events[0] (the timer) actually fired. */
-                return (triggered_idx == 0) ? SHENG_WAIT_TIMEOUT : SHENG_WAIT_SPURIOUS;
+                return result;
             }
             ctx->bs->CloseEvent(timer);
         }
@@ -305,7 +318,7 @@ SHENG_WAIT_RESULT sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_m
         while (elapsed < timeout_ms) {
             ctx->bs->Stall(10000);
             elapsed += 10;
-            if (sheng_input_poll(ctx, out_event)) {
+            if (poll_accepted(ctx, out_event)) {
                 return SHENG_WAIT_EVENT;
             }
         }

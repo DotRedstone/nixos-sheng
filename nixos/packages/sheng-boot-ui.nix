@@ -23,7 +23,6 @@ mkShengEfiApp {
     ./sheng-efi-apps/src/sheng_input.c
     ./sheng-efi-apps/src/sheng_bls.c
     ./sheng-efi-apps/src/sheng_gfx.c
-    ./sheng-efi-apps/src/sheng_art.c
     ./sheng-efi-apps/src/sheng_ui.c
     ./sheng-efi-apps/src/sheng_boot_ui.c
   ];
@@ -38,7 +37,7 @@ mkShengEfiApp {
     hostcc=${buildPackages.stdenv.cc}/bin/cc
     flags=(-std=c11 -O2 -Wall -Wextra -Werror -fshort-wchar -fno-builtin
            "-I$work/gen-include" "-I$srcdir/include")
-    painters=("$srcdir"/src/{sheng_ui,sheng_gfx,sheng_art,sheng_bls}.c)
+    painters=("$srcdir"/src/{sheng_ui,sheng_gfx,sheng_bls}.c)
     "$hostcc" "''${flags[@]}" "$srcdir/tools/preview_boot_ui.c" "''${painters[@]}" -o "$work/preview"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm" 640 360 --long-catalog
@@ -47,6 +46,8 @@ mkShengEfiApp {
       -Wl,--wrap=sheng_input_wait_ex,--wrap=sheng_ui_build_cards,--wrap=sheng_bls_load_from_esp \
       -o "$work/input-check"
     "$work/input-check"
+    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_bls_limit.c" "$srcdir/src/sheng_bls.c" -o "$work/bls-check"
+    "$work/bls-check"
 
     # Assert zero FP/NEON instructions in generated AArch64 disassembly.
     if cut -f2- "$work/disasm.txt" | grep -Eq '\b(v[0-9]+\.|q[0-9]+|d[0-9]+|s[0-9]+|fmov|fadd|fmul)\b'; then
@@ -62,7 +63,7 @@ assert "ShengOneShotTarget".encode("utf-16le") in data, "missing ShengOneShotTar
 assert "LoaderEntryOneShot".encode("utf-16le") in data, "missing LoaderEntryOneShot variable name"
 assert "\\EFI\\BOOT\\BOOTAA64.EFI".encode("utf-16le") in data, "missing BOOTAA64.EFI chainload path"
 assert b"sheng_next=android-a\n" in data, "missing nested NEXT.ENV Android A fallback payload"
-assert b"Start system" in data, "missing launch action"
+assert b"Android" in data and b"NixOS" in data, "missing launch action"
 assert b"Generations" in data, "missing generation menu"
 ' "$efi_out"
   '';

@@ -82,6 +82,19 @@ static int write_ppm(const char *path, const HOST_FB *hfb)
     return 0;
 }
 
+static int compare_full(HOST_FB *fb, SHENG_GFX *gfx, const SHENG_UI_STATE *ui)
+{
+    size_t bytes = (size_t)fb->width*fb->height*sizeof(*fb->fb);
+    SHENG_COLOR *partial = malloc(bytes);
+    if (!partial) return 1;
+    memcpy(partial, fb->fb, bytes);
+    sheng_ui_draw_full(gfx, ui);
+    int mismatch = memcmp(partial, fb->fb, bytes) != 0;
+    free(partial);
+    if (mismatch) fputs("Partial redraw differs from full composition\n", stderr);
+    return mismatch;
+}
+
 static void populate_sample_catalog(SHENG_BLS_CATALOG *cat)
 {
     static const char loader_conf[] =
@@ -200,34 +213,32 @@ int main(int argc, char **argv)
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(main_ppm, &hfb);
 
-    /* 切换系统后，焦点移到新的启动动作。 */
+    /* 用事件循环的局部路径分别复现倒计时、实体键焦点和触屏按压。 */
     ui.countdown_active = FALSE;
-    ui.android = TRUE;
-    ui.selected = 0;
+    sheng_ui_draw_timer(&gfx, &ui);
+    ui.selected = 1;
     ui.keyboard_focus = TRUE;
-    sheng_ui_build_cards(&ui, &cat);
-    sheng_ui_draw_stage(&gfx, &ui);
+    sheng_ui_draw_focus(&gfx, &ui, 1);
     rc |= write_ppm(android_ppm, &hfb);
+    rc |= compare_full(&hfb, &gfx, &ui);
 
-    /* 与全量合成逐像素比较，覆盖旧焦点擦除、倒计时和图形切换。 */
-    size_t frame_bytes = (size_t)W * H * sizeof(*hfb.fb);
-    SHENG_COLOR *partial = malloc(frame_bytes);
-    if (!partial) {
-        rc = 1;
-    } else {
-        memcpy(partial, hfb.fb, frame_bytes);
-        sheng_ui_draw_full(&gfx, &ui);
-        if (memcmp(partial, hfb.fb, frame_bytes) != 0) {
-            fputs("Partial redraw differs from full composition\n", stderr);
-            rc = 1;
-        }
-        free(partial);
-    }
+    ui.keyboard_focus = FALSE;
+    ui.pressed_card = 1;
+    sheng_ui_draw_card(&gfx, &ui, 1);
+    if (argc > 7) rc |= write_ppm(argv[7], &hfb);
+    rc |= compare_full(&hfb, &gfx, &ui);
+    ui.pressed_card = -1;
+    sheng_ui_draw_card(&gfx, &ui, 1);
+    rc |= compare_full(&hfb, &gfx, &ui);
 
     /* 3. Generations subpage: Generation 41 selected, Generation 42 marked as the default. */
     ui.view = SHENG_VIEW_GENERATIONS;
-    ui.gen_page = 0;
-    ui.gen_entry = 1;
+    UINT32 page = argc > 8 ? (UINT32)strtoul(argv[8], NULL, 10) : 1;
+    if (!page || page > ui.gen_total_pages) page = 1;
+    ui.gen_page = page-1;
+    ui.keyboard_focus = FALSE;
+    UINT32 first = ui.gen_page*ui.per_page;
+    ui.gen_entry = first+1 < cat.nixos_count ? first+1 : first;
     ui.selected = 0;
     sheng_ui_build_cards(&ui, &cat);
     sheng_ui_draw_full(&gfx, &ui);

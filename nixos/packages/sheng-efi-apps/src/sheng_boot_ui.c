@@ -611,15 +611,16 @@ static BOOLEAN execute_card(
         return FALSE;
     }
 
+    case SHENG_CARD_FULL_CATALOG:
     case SHENG_CARD_BOOT_NIXOS_ENTRY: {
         const char *entry_name = NULL;
         if (card->entry_idx >= 0 && (UINT32)card->entry_idx < cat->nixos_count) {
             entry_name = cat->nixos_entries[card->entry_idx].filename;
         }
-        set_status_msg(ui, "Launching selected NixOS generation...", FALSE);
+        set_status_msg(ui, "Opening systemd-boot...", FALSE);
         sheng_ui_draw_footer(gfx, ui);
         status = handoff_nixos_entry(st, image_handle, self_image, entry_name);
-        set_status_msg(ui, "Failed to launch selected NixOS generation", TRUE);
+        set_status_msg(ui, "Failed to open systemd-boot", TRUE);
         sheng_ui_draw_full(gfx, ui);
         (VOID)status;
         return FALSE;
@@ -641,29 +642,38 @@ static BOOLEAN execute_card(
         (VOID)status;
         return FALSE;
 
-    case SHENG_CARD_SWITCH_SYSTEM:
-        ui->android = !ui->android;
-        ui->selected = 0;
-        sheng_ui_build_cards(ui, cat);
-        sheng_ui_draw_stage(gfx, ui);
-        return FALSE;
-
     case SHENG_CARD_SELECT_ENTRY:
         ui->gen_entry = (UINT32)card->entry_idx;
-        ui->selected = 0;
         sheng_ui_build_cards(ui, cat);
         sheng_ui_draw_stage(gfx, ui);
         return FALSE;
 
     case SHENG_CARD_OPEN_GENERATIONS:
         ui->view = SHENG_VIEW_GENERATIONS;
-        ui->gen_entry = cat->default_nixos_idx >= 0 ? (UINT32)cat->default_nixos_idx : 0;
-        ui->gen_page = ui->gen_entry / ui->per_page;
+        if (!ui->gen_visited) {
+            ui->gen_entry = cat->default_nixos_idx >= 0 ? (UINT32)cat->default_nixos_idx : 0;
+            ui->gen_page = ui->gen_entry / ui->per_page;
+            ui->gen_visited = TRUE;
+        }
         break;
-    case SHENG_CARD_NEXT_GEN_PAGE:
-        ui->gen_page = (ui->gen_page + 1U) % ui->gen_total_pages;
-        ui->gen_entry = ui->gen_page * ui->per_page;
-        break;
+    case SHENG_CARD_PREV_GEN_PAGE:
+    case SHENG_CARD_NEXT_GEN_PAGE: {
+        SHENG_CARD_ACTION direction = card->action;
+        ui->page_offset[ui->gen_page] = (UINT8)(ui->gen_entry % ui->per_page);
+        if (direction == SHENG_CARD_PREV_GEN_PAGE && ui->gen_page > 0) ui->gen_page--;
+        if (direction == SHENG_CARD_NEXT_GEN_PAGE && ui->gen_page+1 < ui->gen_total_pages) ui->gen_page++;
+        ui->gen_entry = ui->gen_page*ui->per_page + ui->page_offset[ui->gen_page];
+        set_status_msg(ui, "", FALSE);
+        sheng_ui_build_cards(ui, cat);
+        /* 同方向可继续时保持焦点；到了端点，焦点回到反方向。 */
+        for (UINT32 i = 0; i < ui->card_count; i++) {
+            SHENG_CARD_ACTION a = ui->cards[i].action;
+            if (a == SHENG_CARD_PREV_GEN_PAGE || a == SHENG_CARD_NEXT_GEN_PAGE) ui->selected = i;
+            if (a == direction) break;
+        }
+        sheng_ui_draw_full(gfx, ui);
+        return FALSE;
+    }
     case SHENG_CARD_OPEN_TOOLS:
         ui->view = SHENG_VIEW_TOOLS;
         break;
@@ -710,21 +720,33 @@ static BOOLEAN execute_card(
     return FALSE;
 }
 
-/* 选择、按压和按键焦点分别更新；拖出原热区时撤销按压反馈。 */
-static VOID update_focus(SHENG_GFX *gfx, SHENG_UI_STATE *ui, UINT32 next,
-                         BOOLEAN keyboard, BOOLEAN pressed)
+/* 手指只改变其原始热区的按压层，保留方向键的独立焦点。 */
+static VOID touch_feedback(SHENG_GFX *gfx, SHENG_UI_STATE *ui, INT32 pressed)
 {
-    UINT32 prev = ui->selected;
-    if (prev == next && ui->pressed == pressed && ui->keyboard_focus == keyboard) {
-        return;
-    }
+    INT32 old = ui->pressed_card;
+    if (old == pressed) return;
+    ui->pressed_card = pressed;
+    if (old >= 0) sheng_ui_draw_card(gfx, ui, (UINT32)old);
+    if (pressed >= 0) sheng_ui_draw_card(gfx, ui, (UINT32)pressed);
+}
+
+static VOID key_focus(SHENG_GFX *gfx, SHENG_UI_STATE *ui, UINT32 next)
+{
+    UINT32 old = ui->selected;
+    BOOLEAN previous = ui->keyboard_focus;
     ui->selected = next;
-    ui->pressed = pressed;
-    ui->keyboard_focus = keyboard;
-    if (prev != next) {
-        sheng_ui_draw_card(gfx, ui, prev);
-    }
-    sheng_ui_draw_card(gfx, ui, next);
+    ui->keyboard_focus = TRUE;
+    if (old == next && previous) return;
+    if (old != next && previous) sheng_ui_draw_focus(gfx, ui, old);
+    sheng_ui_draw_focus(gfx, ui, next);
+}
+
+static BOOLEAN menu_event(VOID *context, const SHENG_INPUT_EVENT *ev)
+{
+    const SHENG_UI_STATE *ui = context;
+    if (!ui->countdown_active || ev->type == SHENG_INPUT_KEY) return TRUE;
+    return ev->type == SHENG_INPUT_TOUCH_DOWN && ev->touch_mapped &&
+           sheng_ui_hit_test(ui, ev->touch_x, ev->touch_y) >= 0;
 }
 
 /* [UEFI Application Entry Point] */
@@ -808,6 +830,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     ui.selected = 0;
     ui.countdown_active = TRUE;
     ui.countdown_secs = catalog.timeout_secs;
+    input.accept_event = menu_event;
+    input.accept_context = &ui;
     ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
     sheng_ui_build_cards(&ui, &catalog);
 
@@ -846,14 +870,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                     ui.countdown_active = FALSE;
                     ui.countdown_secs = 0;
                     touch_down_card = -1;
-                    sheng_ui_draw_card(&gfx, &ui, 0);
+                    sheng_ui_draw_timer(&gfx, &ui);
                     if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                      0U, &exit_status)) {
                         return exit_status;
                     }
                 } else {
                     ui.countdown_secs--;
-                    sheng_ui_draw_card(&gfx, &ui, 0);
+                    sheng_ui_draw_timer(&gfx, &ui);
                 }
             }
             continue;
@@ -868,7 +892,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
             if (ui.countdown_active) {
                 ui.countdown_active = FALSE;
                 if (ui.view == SHENG_VIEW_MAIN) {
-                    sheng_ui_draw_card(&gfx, &ui, 0);
+                    sheng_ui_draw_timer(&gfx, &ui);
                 }
             }
             if (ui.status_msg[0] != '\0') {
@@ -877,51 +901,51 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
             }
 
             touch_down_card = -1;
+            touch_feedback(&gfx, &ui, -1);
             UINT32 next = ui.selected;
             if (ev.action == SHENG_ACTION_UP) {
                 next = (next + ui.card_count - 1U) % ui.card_count;
             } else if (ev.action == SHENG_ACTION_DOWN) {
                 next = (next + 1U) % ui.card_count;
             }
-            update_focus(&gfx, &ui, next, TRUE, FALSE);
+            key_focus(&gfx, &ui, next);
             if (ev.action == SHENG_ACTION_CONFIRM) {
+                BOOLEAN pick = ui.cards[ui.selected].action == SHENG_CARD_SELECT_ENTRY;
                 if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                  ui.selected, &exit_status)) {
                     return exit_status;
                 }
+                if (pick) key_focus(&gfx, &ui, 0);
             } else if (ev.action == SHENG_ACTION_BACK && ui.view != SHENG_VIEW_MAIN) {
                 /* 返回是两个子页的最后一个热区，两种输入共用同一返回路径。 */
                 (VOID)execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                    ui.card_count - 1U, &exit_status);
             }
         } else if (ev.type == SHENG_INPUT_TOUCH_DOWN && ev.touch_mapped) {
-            INTN hit = sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y);
+            INTN hit = sheng_ui_hit_test(&ui, ev.touch_x, ev.touch_y);
             touch_down_card = hit;
             /* Touch pauses countdown only when hitting a valid interactive card/button. */
             if (hit >= 0) {
                 if (ui.countdown_active) {
                     ui.countdown_active = FALSE;
-                    if (ui.view == SHENG_VIEW_MAIN) {
-                        sheng_ui_draw_card(&gfx, &ui, 0);
-                    }
+                    if (hit != 0) sheng_ui_draw_timer(&gfx, &ui);
                 }
+                touch_feedback(&gfx, &ui, (INT32)hit);
                 if (ui.status_msg[0] != '\0') {
                     set_status_msg(&ui, "", FALSE);
                     sheng_ui_draw_footer(&gfx, &ui);
                 }
-                update_focus(&gfx, &ui, (UINT32)hit, FALSE, TRUE);
             }
         } else if (ev.type == SHENG_INPUT_TOUCH_MOVE && touch_down_card >= 0) {
             INTN hit = ev.touch_mapped
-                ? sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y) : -1;
-            UINT32 next = hit >= 0 ? (UINT32)hit : ui.selected;
-            update_focus(&gfx, &ui, next, FALSE, hit == touch_down_card);
+                ? sheng_ui_hit_test(&ui, ev.touch_x, ev.touch_y) : -1;
+            touch_feedback(&gfx, &ui, hit == touch_down_card ? (INT32)hit : -1);
         } else if (ev.type == SHENG_INPUT_TOUCH_UP && touch_down_card >= 0) {
             INTN hit = ev.touch_mapped
-                ? sheng_input_hit_test(ui.card_rects, ui.card_count, ev.touch_x, ev.touch_y) : -1;
+                ? sheng_ui_hit_test(&ui, ev.touch_x, ev.touch_y) : -1;
             BOOLEAN confirm = hit == touch_down_card;
             touch_down_card = -1;
-            update_focus(&gfx, &ui, confirm ? (UINT32)hit : ui.selected, FALSE, FALSE);
+            touch_feedback(&gfx, &ui, -1);
             if (confirm && execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                         (UINT32)hit, &exit_status)) {
                 return exit_status;

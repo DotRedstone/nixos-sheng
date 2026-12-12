@@ -206,6 +206,7 @@ VOID sheng_bls_catalog_init(SHENG_BLS_CATALOG *cat)
     cat->nixos_count = 0;
     cat->default_nixos_idx = -1;
     cat->esp_ok = FALSE;
+    cat->catalog_limited = FALSE;
     for (i = 0; i < SHENG_BLS_MAX_ENTRIES; i++) {
         cat->nixos_entries[i].filename[0] = '\0';
         cat->nixos_entries[i].title[0] = '\0';
@@ -393,7 +394,7 @@ VOID sheng_bls_finalize(SHENG_BLS_CATALOG *cat)
                 break;
             }
         }
-        if (cat->default_nixos_idx < 0) {
+        if (cat->default_nixos_idx < 0 && !cat->catalog_limited) {
             for (i = 0; i < cat->nixos_count; i++) {
                 if (glob_imatch(cat->default_entry, cat->nixos_entries[i].filename)) {
                     cat->nixos_entries[i].is_default = TRUE;
@@ -404,7 +405,7 @@ VOID sheng_bls_finalize(SHENG_BLS_CATALOG *cat)
         }
     }
 
-    if (cat->default_nixos_idx < 0 && cat->nixos_count > 0) {
+    if (cat->default_nixos_idx < 0 && cat->nixos_count > 0 && !cat->catalog_limited) {
         cat->nixos_entries[0].is_default = TRUE;
         cat->default_nixos_idx = 0;
     }
@@ -542,18 +543,16 @@ EFI_STATUS sheng_bls_load_from_esp(
                 }
                 continue;
             }
-            if (cat->nixos_count >= SHENG_BLS_MAX_ENTRIES) {
-                if (dyn_buf && bs->FreePool) {
-                    bs->FreePool(dyn_buf);
-                }
-                break;
-            }
-
-            if (!EFI_ERROR(read_small_file(entries_dir, info->FileName,
+            /* 表满后只遍历名称；仍读取精确默认项，给它保留最后一个位置。 */
+            BOOLEAN full = cat->nixos_count == SHENG_BLS_MAX_ENTRIES;
+            if (full) cat->catalog_limited = TRUE;
+            if ((!full || str_ieq(fname, cat->default_entry)) &&
+                !EFI_ERROR(read_small_file(entries_dir, info->FileName,
                                            text_buf, sizeof(text_buf), &text_len))) {
                 SHENG_BLS_ENTRY entry;
                 if (sheng_bls_parse_entry_buf(&entry, fname, text_buf, text_len) && entry.is_nixos) {
-                    cat->nixos_entries[cat->nixos_count++] = entry;
+                    UINT32 slot = full ? SHENG_BLS_MAX_ENTRIES-1 : cat->nixos_count++;
+                    cat->nixos_entries[slot] = entry;
                 }
             }
             if (dyn_buf && bs->FreePool) {

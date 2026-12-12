@@ -37,32 +37,23 @@ static SHENG_RECT box(const SHENG_UI_STATE *ui, INT32 x, INT32 y, INT32 w, INT32
 
 VOID sheng_ui_compute_layout(SHENG_UI_STATE *ui, UINT32 w, UINT32 h)
 {
-    ui->narrow = w < 740 || w * 10ULL < h * 12ULL;
+    ui->narrow = w < h;
     UINT32 cw = smaller(w, 3048);
-    if (!ui->narrow) cw = smaller(cw, (UINT32)((UINT64)h * 1000 / 666));
-    UINT32 ch = smaller(h, ui->narrow ? cw * 3 / 2 : cw * 666 / 1000);
-    ui->canvas = (SHENG_RECT){(INT32)(w - cw)/2, (INT32)(h - ch)/2, (INT32)cw, (INT32)ch};
-    ui->display = cw >= 2500 ? SHENG_FONT_POSTER :
-                  cw >= 1400 ? SHENG_FONT_DISPLAY :
-                  cw >= 700 ? SHENG_FONT_MEDIUM_DISPLAY : SHENG_FONT_TITLE;
-    ui->heading = cw >= 2200 ? SHENG_FONT_DISPLAY :
-                  cw >= 1400 ? SHENG_FONT_MEDIUM_DISPLAY : SHENG_FONT_BODY;
-    ui->body = cw >= 2300 ? SHENG_FONT_TITLE :
-               cw >= 1600 ? SHENG_FONT_BODY :
-               cw >= 1050 ? SHENG_FONT_COMPACT_TITLE : SHENG_FONT_CAPTION;
-    ui->small = cw >= 2200 ? SHENG_FONT_BODY :
-                cw >= 1400 ? SHENG_FONT_COMPACT_TITLE :
-                cw >= 900 ? SHENG_FONT_CAPTION : SHENG_FONT_MICRO;
-    ui->per_page = ui->narrow ? 3U : SHENG_UI_GEN_PER_PAGE;
-    ui->identity = box(ui, 56, 34, 590, 54);
-    ui->divider = box(ui, 56, 571, 888, 1);
-    ui->divider.h = cw >= 1800 ? 2 : 1;
-    ui->footer = ui->narrow ? box(ui, 56, 614, 888, 39) : box(ui, 388, 583, 556, 51);
-    ui->art = ui->narrow ? box(ui, 560, 126, 383, 239) : box(ui, 516, 121, 428, 428);
-    INT32 side = (INT32)smaller((UINT32)ui->art.w, (UINT32)ui->art.h);
-    ui->art.x += (ui->art.w - side)/2;
-    ui->art.y += (ui->art.h - side)/2;
-    ui->art.w = ui->art.h = side;
+    if (!ui->narrow) cw = smaller(cw, (UINT32)((UINT64)h*1000/666));
+    UINT32 ch = smaller(h, ui->narrow ? cw*3/2 : cw*666/1000);
+    ui->canvas = (SHENG_RECT){(INT32)(w-cw)/2, (INT32)(h-ch)/2, (INT32)cw, (INT32)ch};
+    ui->display = cw >= 2400 ? SHENG_FONT_POSTER : cw >= 1600 ? SHENG_FONT_DISPLAY :
+                  cw >= 950 ? SHENG_FONT_MEDIUM_DISPLAY : cw >= 650 ? SHENG_FONT_TITLE : SHENG_FONT_BODY;
+    ui->heading = cw >= 2200 ? SHENG_FONT_MEDIUM_DISPLAY : cw >= 1400 ? SHENG_FONT_TITLE :
+                  cw >= 700 ? SHENG_FONT_BODY : SHENG_FONT_COMPACT_TITLE;
+    ui->body = cw >= 2200 ? SHENG_FONT_MEDIUM_DISPLAY : cw >= 1300 ? SHENG_FONT_TITLE :
+               cw >= 800 ? SHENG_FONT_COMPACT_TITLE : SHENG_FONT_CAPTION;
+    ui->small = cw >= 2200 ? SHENG_FONT_BODY : cw >= 1200 ? SHENG_FONT_COMPACT_TITLE : SHENG_FONT_MICRO;
+    ui->per_page = (ui->narrow || cw < 700) ? 2 : cw < 1000 ? 3 : SHENG_UI_GEN_PER_PAGE;
+    ui->systems = ui->narrow ? box(ui, 44, 81, 912, 402) : box(ui, 85, 105, 830, 365);
+    ui->timer = ui->narrow ? box(ui, 125, 267, 260, 47) : box(ui, 245, 288, 145, 37);
+    ui->footer = box(ui, 55, 585, 890, 78);
+    ui->pressed_card = -1;
 }
 
 static VOID add(SHENG_UI_STATE *ui, SHENG_CARD_ACTION action, INT32 entry, SHENG_RECT bounds)
@@ -72,70 +63,75 @@ static VOID add(SHENG_UI_STATE *ui, SHENG_CARD_ACTION action, INT32 entry, SHENG
     ui->card_rects[i] = bounds;
 }
 
-static SHENG_RECT launch_box(const SHENG_UI_STATE *ui)
-{
-    if (ui->narrow && ui->view == SHENG_VIEW_GENERATIONS) return box(ui, 56, 289, 470, 62);
-    if (ui->view == SHENG_VIEW_GENERATIONS) return box(ui, 56, 464, 245, 66);
-    return ui->narrow ? box(ui, 56, 378, 504, 77) : box(ui, 56, 395, 229, 65);
-}
+/* 快捷位只引用系统身份；世代是系统下属的启动条目。完整系统目录可复用同一描述。 */
+typedef enum { SYSTEM_NIXOS = 0, SYSTEM_ANDROID_A = 1 } SYSTEM_ID;
+typedef struct {
+    const char *name;
+    SHENG_CARD_ACTION boot;
+} SYSTEM_DESCRIPTOR;
+static const SYSTEM_DESCRIPTOR systems[] = {
+    [SYSTEM_NIXOS] = {"NixOS", SHENG_CARD_BOOT_DEFAULT_NIXOS},
+    [SYSTEM_ANDROID_A] = {"Android", SHENG_CARD_BOOT_ANDROID_A}
+};
+static const SYSTEM_ID shortcuts[] = {SYSTEM_NIXOS, SYSTEM_ANDROID_A};
 
 VOID sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat)
 {
     ui->catalog = cat;
     ui->card_count = 0;
-    ui->gen_total_pages = cat->nixos_count ? (cat->nixos_count + ui->per_page - 1)/ui->per_page : 1;
+    ui->gen_total_pages = cat->nixos_count ? (cat->nixos_count+ui->per_page-1)/ui->per_page : 1;
     if (ui->gen_page >= ui->gen_total_pages) ui->gen_page = 0;
-    ui->detail = box(ui, 56, 180, 451, 205);
-    SHENG_RECT top_link = box(ui, ui->narrow ? 655 : 768, 31, ui->narrow ? 289 : 176, 60);
-
+    INT32 x = ui->narrow ? 45 : 150, width = 1000-2*x;
     if (ui->view == SHENG_VIEW_MAIN) {
-        if (ui->narrow) ui->detail = box(ui, 56, 123, 504, 245);
-        add(ui, ui->android ? SHENG_CARD_BOOT_ANDROID_A : SHENG_CARD_BOOT_DEFAULT_NIXOS,
-            cat->default_nixos_idx, launch_box(ui));
-        add(ui, SHENG_CARD_SWITCH_SYSTEM, -1, ui->narrow ? box(ui, 56, 463, 720, 69)
-                                                         : box(ui, 56, 472, 305, 59));
+        /* 名称框是方向键焦点的位置，触控覆盖两片完整的色面。 */
+        SHENG_RECT slots[] = {
+            ui->narrow ? box(ui, 90, 190, 500, 79) : box(ui, 164, 210, 350, 80),
+            ui->narrow ? box(ui, 404, 349, 500, 75) : box(ui, 530, 328, 332, 80)
+        };
+        for (UINT32 i = 0; i < sizeof(shortcuts)/sizeof(shortcuts[0]); i++) {
+            SYSTEM_ID id = shortcuts[i];
+            add(ui, systems[id].boot, id == SYSTEM_NIXOS ? cat->default_nixos_idx : -1, slots[i]);
+        }
+        SHENG_RECT nix = ui->card_rects[0];
+        ui->timer.x = nix.x+(nix.w-(INT32)sheng_font_measure(ui->display,systems[SYSTEM_NIXOS].name,0))/2;
         add(ui, SHENG_CARD_OPEN_GENERATIONS, -1,
-            ui->narrow ? box(ui, 56, 544, 560, 61) : box(ui, 56, 583, 285, 51));
-        add(ui, SHENG_CARD_OPEN_TOOLS, -1, top_link);
-    } else if (ui->view == SHENG_VIEW_GENERATIONS) {
-        UINT32 first = ui->gen_page * ui->per_page;
-        UINT32 count = smaller(cat->nixos_count - first, ui->per_page);
-        if (ui->gen_entry < first || ui->gen_entry >= first + count) ui->gen_entry = first;
-        ui->detail = ui->narrow ? box(ui, 56, 97, 888, 180) : box(ui, 56, 132, 420, 320);
-        ui->index_heading = ui->narrow ? box(ui, 556, 290, 388, 60) : box(ui, 532, 116, 412, 43);
-        if (count) add(ui, SHENG_CARD_BOOT_NIXOS_ENTRY, (INT32)ui->gen_entry, launch_box(ui));
-        for (UINT32 i = 0; i < count; i++) {
-            SHENG_RECT r = ui->narrow ? box(ui, 56, 359 + (INT32)i*61, 888, 61)
-                                      : box(ui, 520, 166 + (INT32)i*65, 424, 65);
-            add(ui, SHENG_CARD_SELECT_ENTRY, (INT32)(first + i), r);
-        }
-        if (ui->gen_total_pages > 1) {
-            add(ui, SHENG_CARD_NEXT_GEN_PAGE, -1, ui->narrow ? box(ui, 475, 551, 469, 58)
-                                                            : box(ui, 667, 501, 277, 57));
-        }
-        add(ui, SHENG_CARD_BACK_TO_MAIN, -1, top_link);
+            ui->narrow ? box(ui, 62, 501, 515, 69) : box(ui, 277, 501, 266, 62));
+        add(ui, SHENG_CARD_OPEN_TOOLS, -1,
+            ui->narrow ? box(ui, 602, 501, 336, 69) : box(ui, 556, 501, 167, 62));
     } else {
-        ui->detail = ui->narrow ? box(ui, 56, 147, 888, 137) : box(ui, 56, 199, 450, 161);
-        if (!ui->nested_mode) {
-            add(ui, SHENG_CARD_UBOOT_MENU, -1, ui->narrow ? box(ui, 56, 310, 888, 81)
-                                                           : box(ui, 540, 216, 400, 79));
+        if (ui->view == SHENG_VIEW_GENERATIONS) {
+            UINT32 first = ui->gen_page*ui->per_page;
+            UINT32 count = smaller(cat->nixos_count-first, ui->per_page);
+            if (ui->gen_entry < first || ui->gen_entry >= first+count) ui->gen_entry = first;
+            if (count) add(ui, SHENG_CARD_BOOT_NIXOS_ENTRY, (INT32)ui->gen_entry,
+                           box(ui, 1000-x-(ui->narrow ? 360 : 190), 505, ui->narrow ? 360 : 190, 73));
+            INT32 step = 352/(INT32)ui->per_page;
+            for (UINT32 i = 0; i < count; i++) {
+                add(ui, SHENG_CARD_SELECT_ENTRY, (INT32)(first+i),
+                    box(ui, x, 136+(INT32)i*step, width, step-3));
+            }
+            INT32 pager_w = ui->narrow ? 159 : 96;
+            if (ui->gen_page > 0)
+                add(ui, SHENG_CARD_PREV_GEN_PAGE, -1, box(ui, x, 505, pager_w, 73));
+            if (ui->gen_page+1 < ui->gen_total_pages)
+                add(ui, SHENG_CARD_NEXT_GEN_PAGE, -1,
+                    box(ui, x+pager_w+(ui->narrow ? 145 : 110), 505, pager_w, 73));
+        } else {
+            if (!ui->nested_mode) add(ui, SHENG_CARD_UBOOT_MENU, -1, box(ui, x, 145, width, 100));
+            add(ui, SHENG_CARD_REBOOT, -1, box(ui, x, 263, width, 100));
+            if (cat->catalog_limited) add(ui, SHENG_CARD_FULL_CATALOG, -1, box(ui, x, 381, width, 100));
         }
-        add(ui, SHENG_CARD_REBOOT, -1, ui->narrow ? box(ui, 56, 410, 888, 81)
-                                                 : box(ui, 540, 310, 400, 79));
-        add(ui, SHENG_CARD_BACK_TO_MAIN, -1, top_link);
+        add(ui, SHENG_CARD_BACK_TO_MAIN, -1, box(ui, 1000-x-(ui->narrow ? 275 : 148), 40,
+                                                 ui->narrow ? 275 : 148, 74));
     }
     if (ui->selected >= ui->card_count) ui->selected = 0;
 }
 
+#define STRIP_HEIGHT 96
+
 UINT32 sheng_ui_required_scratch_pixels(const SHENG_UI_STATE *ui)
 {
-    /* 所有控件都在 900×82 的逻辑区域内；长详情按带合成。 */
-    SHENG_RECT bounds = box(ui, 0, 0, 900, 82);
-    UINT32 h = bounds.h + 1U;
-    if (h < 96U) h = 96U;
-    UINT32 pixels = (bounds.w + 1U) * h;
-    UINT32 art = sheng_art_scratch_pixels((UINT32)ui->art.w);
-    return pixels > art ? pixels : art;
+    return (UINT32)ui->canvas.w * STRIP_HEIGHT;
 }
 
 static VOID text(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h,
@@ -177,326 +173,368 @@ static VOID glyph(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 size, const UINT8 *m
                                  SHENG_DOCK_ICON_SIZE, color, 255);
 }
 
-static SHENG_COLOR accent(const SHENG_UI_STATE *ui)
+/* 以同一逐行轮廓裁出两块可点表面。定点 smoothstep 在两端保持水平切线。 */
+typedef struct { INT32 left, split, right, gap; } SYSTEM_SPAN;
+
+/* 轮廓使用 1/256 像素，低斜率处也能连续过渡。 */
+static INT32 arc_inset(INT32 row, INT32 radius)
 {
-    return ui->view == SHENG_VIEW_MAIN && ui->android ? MD_TERTIARY : MD_PRIMARY;
+    if (row >= radius) return 0;
+    INT32 r = radius*256, y = r-row*256-128;
+    INT64 square = (INT64)r*r-(INT64)y*y;
+    INT32 lo = 0, hi = r;
+    while (hi-lo > 1) {
+        INT32 mid = (lo+hi)/2;
+        if ((INT64)mid*mid <= square) lo = mid;
+        else hi = mid;
+    }
+    return r-lo;
 }
 
-static VOID draw_identity(SHENG_GFX *g, const SHENG_UI_STATE *ui)
+static SYSTEM_SPAN system_span(const SHENG_UI_STATE *ui, INT32 y)
 {
-    SHENG_RECT r = ui->identity;
-    if (!begin(g, r)) return;
-    const char *name = ui->view == SHENG_VIEW_GENERATIONS ? "NixOS   /   Generations" :
-                       ui->narrow ? "Xiaomi Pad 6S Pro" : "Xiaomi Pad 6S Pro 12.4";
-    INT32 height = (INT32)SHENG_FONT_BANKS[ui->small].px_size;
-    INT32 width = height * 8 / 5;
-    INT32 x = ui->narrow ? 0 : width + height * 2 / 3;
-    if (!ui->narrow) {
-        if (ui->view == SHENG_VIEW_GENERATIONS) {
-            glyph(&g->surface, 0, (r.h-width)/2, width, SHENG_ICON_GENERATIONS, MD_ON_VARIANT);
-        } else {
-            sheng_surf_round_rect(&g->surface, 0, (r.h-height)/2, width, height,
-                height/4, height/10 + 1, MD_SURFACE, MD_ON_VARIANT);
+    SHENG_RECT r = ui->systems;
+    INT32 row = y-r.y, end = r.h-1-row;
+    INT32 wide = r.h*36/100, small = r.h/12;
+    INT32 left = arc_inset(row, wide) + arc_inset(end, small);
+    INT32 right = arc_inset(row, small) + arc_inset(end, wide);
+    INT64 t = ((INT64)row*2+1)*65536/(2*r.h);
+    INT64 ease = ((t*t >> 16)*(196608-2*t)) >> 16;
+    INT32 split = r.x*256 + (INT32)((INT64)r.w*(748*65536-475*ease)/256000);
+    return (SYSTEM_SPAN){r.x*256+left, split, (r.x+r.w)*256-right, (1+r.w/420)*256};
+}
+
+static BOOLEAN inside(SHENG_RECT r, INT32 x, INT32 y)
+{
+    return x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h;
+}
+
+static INT32 button_radius(SHENG_RECT r)
+{
+    return (INT32)smaller((UINT32)r.h/3, (UINT32)r.w/4);
+}
+
+INTN sheng_ui_hit_test(const SHENG_UI_STATE *ui, INT32 x, INT32 y)
+{
+    if (ui->view == SHENG_VIEW_MAIN && inside(ui->systems, x, y)) {
+        SYSTEM_SPAN s = system_span(ui, y);
+        x = x*256+128;
+        if (x >= s.left && x < s.split-s.gap) return 0;
+        if (x >= s.split+s.gap && x < s.right) return 1;
+        return -1;
+    }
+    for (UINT32 i = ui->view == SHENG_VIEW_MAIN ? 2 : 0; i < ui->card_count; i++) {
+        SHENG_RECT r = ui->card_rects[i];
+        if (!inside(r, x, y)) continue;
+        INT32 row = (INT32)smaller((UINT32)(y-r.y), (UINT32)(r.y+r.h-1-y));
+        INT32 inset = (arc_inset(row, button_radius(r))+127)/256;
+        if (x >= r.x+inset && x < r.x+r.w-inset) return (INTN)i;
+    }
+    return -1;
+}
+
+static SHENG_COLOR mix(SHENG_COLOR a, SHENG_COLOR b, UINT32 t)
+{
+    return sheng_rgb((a.Red*(255-t)+b.Red*t)/255, (a.Green*(255-t)+b.Green*t)/255,
+                     (a.Blue*(255-t)+b.Blue*t)/255);
+}
+
+static VOID centered(SHENG_SURFACE *s, SHENG_RECT r, const char *str, SHENG_FONT_ID f, SHENG_COLOR ink)
+{
+    f = fit(f, str, r.w, r.h);
+    INT32 w = (INT32)sheng_font_measure(f, str, 0);
+    text(s, r.x+(r.w-w)/2, r.y, w+1, r.h, str, f, ink);
+}
+
+static VOID span_fill(SHENG_SURFACE *s, INT32 row, INT32 left, INT32 right, SHENG_COLOR color)
+{
+    if (left >= right) return;
+    INT32 first = left >> 8, last = right >> 8;
+    if (first < last) {
+        sheng_surf_fill_rect(s, first, row, 1, 1, mix(MD_SURFACE, color, 255-(left & 255)));
+        sheng_surf_fill_rect(s, first+1, row, last-first-1, 1, color);
+    }
+    UINT32 coverage = first == last ? (UINT32)(right-left) : (UINT32)(right & 255);
+    sheng_surf_fill_rect(s, last, row, 1, 1, mix(MD_SURFACE, color, coverage));
+}
+
+static VOID paint_systems(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, SHENG_RECT band)
+{
+    SHENG_RECT stage = ui->systems;
+    for (INT32 row = 0; row < band.h; row++) {
+        INT32 y = band.y+row;
+        SYSTEM_SPAN span = system_span(ui, y);
+        UINT32 tint = (UINT32)((y-stage.y)*255/stage.h);
+        SHENG_COLOR nix = mix(MD_PRIMARY, sheng_rgb(184,174,227), tint);
+        SHENG_COLOR android = mix(sheng_rgb(84,76,107), MD_TERTIARY, tint);
+        if (ui->pressed_card == 0) nix = mix(nix, MD_ON_PRIMARY, 62);
+        if (ui->pressed_card == 1) android = mix(android, MD_ON_TERTIARY, 64);
+        INT32 origin = band.x*256;
+        span_fill(s, row, span.left-origin, span.split-span.gap-origin, nix);
+        span_fill(s, row, span.split+span.gap-origin, span.right-origin, android);
+    }
+    for (UINT32 i = 0; i < 2; i++) {
+        SHENG_RECT r = ui->card_rects[i];
+        const char *label = systems[shortcuts[i]].name;
+        SHENG_COLOR ink = i ? MD_ON_TERTIARY : MD_ON_PRIMARY;
+        r.x -= band.x;
+        r.y -= band.y;
+        if (r.y >= band.h || r.y+r.h <= 0) continue;
+        SHENG_FONT_ID font = fit(ui->display, label, r.w, r.h*4/5);
+        INT32 w = (INT32)sheng_font_measure(font, label, 0);
+        text(s, r.x+(r.w-w)/2, r.y, w+1, r.h, label, font, ink);
+        if (ui->keyboard_focus && ui->selected == i) {
+            INT32 thick = 2+r.h/50;
+            sheng_surf_fill_rect(s, r.x+(r.w-w)/2, r.y+r.h-thick*2, w, thick, ink);
         }
     }
-    text(&g->surface, x, 0, r.w-x, r.h, name, fit(ui->small, name, r.w-x, r.h), MD_ON_SURFACE);
-    commit(g, r);
-}
-
-/* 长 BLS 标题可以含任意 UTF-8，折行只在完整字符之间断开。 */
-static INT32 wrap(SHENG_SURFACE *s, INT32 y, INT32 w, INT32 h, const char *str,
-                 SHENG_FONT_ID f, SHENG_COLOR color)
-{
-    INT32 line = SHENG_FONT_BANKS[f].line_height;
-    if (line > h) line = h;
-    while (*str && line > 0 && h >= line) {
-        if (h < 2 * line || (INT32)sheng_font_measure(f, str, 0) <= w) {
-            text(s, 0, y, w, line, str, f, color);
-            return y + line;
-        }
-        char buf[112];
-        UINTN end = 0, space = 0;
-        while (str[end] && end < sizeof(buf)-1) {
-            UINTN next = end + 1;
-            while (((UINT8)str[next] & 0xc0U) == 0x80U) next++;
-            if (next >= sizeof(buf)) break;
-            for (UINTN i = end; i < next; i++) buf[i] = str[i];
-            buf[next] = '\0';
-            if ((INT32)sheng_font_measure(f, buf, 0) > w) break;
-            end = next;
-            if (str[end] == ' ') space = end;
-        }
-        if (space) end = space;
-        if (!end) return y;
-        buf[end] = '\0';
-        text(s, 0, y, w, line, buf, f, color);
-        str += end;
-        while (*str == ' ') str++;
-        y += line;
-        h -= line;
-    }
-    return y;
-}
-
-static VOID detail_band(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, INT32 band_y)
-{
-    SHENG_RECT r = ui->detail;
-    char value[96] = "";
-    const char *title, *context, *meta;
-    const SHENG_BLS_CATALOG *cat = ui->catalog;
-    if (ui->view == SHENG_VIEW_MAIN) {
-        title = ui->android ? "Android" : "NixOS";
-        context = ui->android ? "Slot A" : "Default system";
-        if (ui->android) {
-            meta = ui->nested_mode ? "On next reboot" : "Direct boot";
-        } else if (cat->default_nixos_idx >= 0 && (UINT32)cat->default_nixos_idx < cat->nixos_count) {
-            const SHENG_BLS_ENTRY *e = &cat->nixos_entries[cat->default_nixos_idx];
-            if (e->has_gen_num) {
-                append(value, sizeof(value), "Generation ");
-                number(value, sizeof(value), e->gen_num);
-                meta = value;
-            } else meta = e->title;
-        } else meta = "systemd-boot default";
-        text(s, 0, -band_y, r.w, r.h/5, context, ui->small, accent(ui));
-        text(s, 0, r.h/5 - band_y, r.w, r.h/2, title,
-             fit(ui->display, title, r.w, r.h/2), MD_ON_SURFACE);
-        text(s, 0, r.h*3/4 - band_y, r.w, r.h/4, meta, ui->body, MD_ON_VARIANT);
-    } else if (ui->view == SHENG_VIEW_GENERATIONS && cat->nixos_count) {
-        const SHENG_BLS_ENTRY *e = &cat->nixos_entries[ui->gen_entry];
-        if (e->has_gen_num) number(value, sizeof(value), e->gen_num);
-        else append(value, sizeof(value), "Base");
-        char context_line[64] = "";
-        append(context_line, sizeof(context_line), e->has_gen_num ? "Generation" : "System entry");
-        if (ui->narrow) {
-            append(context_line, sizeof(context_line), " ");
-            append(context_line, sizeof(context_line), value);
-        }
-        if (e->is_default) append(context_line, sizeof(context_line), "   ·   Default");
-        INT32 caption_h = SHENG_FONT_BANKS[ui->small].line_height;
-        text(s, 0, -band_y, r.w, caption_h, context_line, ui->small, MD_PRIMARY);
-        INT32 y = caption_h;
-        if (!ui->narrow) {
-            INT32 number_h = r.h * 42 / 100;
-            text(s, 0, y - band_y, r.w, number_h, value, fit(ui->display, value, r.w, number_h), MD_ON_SURFACE);
-            y += number_h;
-        }
-        INT32 meta_h = caption_h;
-        /* 当默认生成的标题仅重复编号时，详情直接展示版本及文件。 */
-        char standard[64] = "NixOS Generation ";
-        append(standard, sizeof(standard), value);
-        UINTN n = 0;
-        while (standard[n] && standard[n] == e->title[n]) n++;
-        if (standard[n] != e->title[n] || !e->has_gen_num) {
-            INT32 available = r.h - y - meta_h;
-            y = band_y + wrap(s, y - band_y, r.w, available, e->title, ui->small, MD_ON_SURFACE);
-        }
-        if (e->version[0] && r.h-y >= 2*meta_h) {
-            char version[88] = "Version ";
-            append(version, sizeof(version), e->version);
-            text(s, 0, y - band_y, r.w, meta_h, version, ui->small, MD_ON_SURFACE);
-            y += meta_h;
-        }
-        text(s, 0, y - band_y, r.w, meta_h, e->filename, ui->small, MD_ON_VARIANT);
-    } else {
-        title = ui->view == SHENG_VIEW_TOOLS ? "Boot tools" : "No entries";
-        text(s, 0, -band_y, r.w, r.h, title,
-             fit(ui->heading, title, r.w, r.h), MD_ON_SURFACE);
+    SHENG_RECT timer = ui->timer;
+    if (ui->countdown_active && timer.y < band.y+band.h && timer.y+timer.h > band.y) {
+        char time[20] = "";
+        number(time, sizeof(time), ui->countdown_secs);
+        append(time, sizeof(time), "s");
+        INT32 d = timer.h*3/5, pen = 1+d/13;
+        INT32 x = timer.x-band.x, y = timer.y-band.y+(timer.h-d)/2;
+        sheng_surf_round_rect(s, x, y, d, d, d/2, pen, MD_PRIMARY, MD_ON_PRIMARY);
+        sheng_surf_fill_rect(s, x+d/2-pen/2, y+d/4, pen, d/4+pen, MD_ON_PRIMARY);
+        sheng_surf_fill_rect(s, x+d/2, y+d/2, d/5, pen, MD_ON_PRIMARY);
+        text(s, x+d+d/3, timer.y-band.y, timer.w-d-d/3, timer.h, time, fit(ui->body,time,timer.w-d-d/3,timer.h), MD_ON_PRIMARY);
     }
 }
 
-static VOID draw_detail(SHENG_GFX *g, const SHENG_UI_STATE *ui)
+static VOID draw_system_region(SHENG_GFX *g, const SHENG_UI_STATE *ui, SHENG_RECT r)
 {
-    const SHENG_RECT r = ui->detail;
-    for (INT32 y = 0; y < r.h; y += 96) {
-        SHENG_RECT band = {r.x, r.y + y, r.w, (INT32)smaller(96, (UINT32)(r.h-y))};
+    for (INT32 y = 0; y < r.h; y += STRIP_HEIGHT) {
+        SHENG_RECT band = {r.x, r.y+y, r.w, (INT32)smaller(STRIP_HEIGHT, (UINT32)(r.h-y))};
         if (!begin(g, band)) return;
-        detail_band(&g->surface, ui, y);
+        paint_systems(&g->surface, ui, band);
         commit(g, band);
     }
 }
 
-static VOID index_heading(SHENG_GFX *g, const SHENG_UI_STATE *ui)
+VOID sheng_ui_draw_timer(SHENG_GFX *g, const SHENG_UI_STATE *ui)
 {
-    SHENG_RECT r = ui->index_heading;
-    if (!begin(g, r)) return;
-    char title[48] = "";
-    if (ui->gen_total_pages > 1) {
-        append(title, sizeof(title), "Page ");
-        number(title, sizeof(title), ui->gen_page+1);
-        append(title, sizeof(title), " / ");
-        number(title, sizeof(title), ui->gen_total_pages);
-    } else {
-        number(title, sizeof(title), ui->catalog->nixos_count);
-        append(title, sizeof(title), ui->catalog->nixos_count == 1 ? " entry" : " entries");
-    }
-    text(&g->surface, 0, 0, r.w, r.h, title, ui->small, MD_ON_VARIANT);
-    commit(g, r);
+    draw_system_region(g, ui, ui->timer);
 }
 
-static const char *action_label(const SHENG_UI_STATE *ui, SHENG_CARD_ACTION action)
+/* 先排成完整的行再绘制，跨带重绘和窄屏显示使用相同的断行位置。 */
+static UINT32 lines_for(const char *src, SHENG_FONT_ID f, INT32 width, char rows[][112], UINT32 limit)
 {
-    switch (action) {
-    case SHENG_CARD_BOOT_DEFAULT_NIXOS:
-    case SHENG_CARD_BOOT_ANDROID_A:
-        if (ui->narrow) return "Start";
-        return ui->countdown_active ? "Start now" : "Start system";
-    case SHENG_CARD_SWITCH_SYSTEM: return ui->android ? "Switch to NixOS" : "Switch to Android";
-    case SHENG_CARD_OPEN_TOOLS: return "Boot tools";
-    case SHENG_CARD_OPEN_GENERATIONS: return "Generations";
-    case SHENG_CARD_BACK_TO_MAIN: return "Back";
-    case SHENG_CARD_REBOOT: return "Restart";
-    case SHENG_CARD_UBOOT_MENU: return "U-Boot menu";
-    case SHENG_CARD_NEXT_GEN_PAGE: return "Next page";
-    case SHENG_CARD_BOOT_NIXOS_ENTRY: return ui->narrow ? "Start entry" : "Start this entry";
-    default: return "";
-    }
-}
-
-static VOID draw_action(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 i)
-{
-    SHENG_CARD_ACTION a = ui->cards[i].action;
-    INT32 w = (INT32)s->width, h = (INT32)s->height;
-    INT32 ring = h >= 110 ? 5 : 2;
-    BOOLEAN focus = i == ui->selected && ui->keyboard_focus;
-    BOOLEAN press = i == ui->selected && ui->pressed;
-    BOOLEAN launch = a == SHENG_CARD_BOOT_ANDROID_A || a == SHENG_CARD_BOOT_DEFAULT_NIXOS ||
-                     a == SHENG_CARD_BOOT_NIXOS_ENTRY;
-    BOOLEAN entry = a == SHENG_CARD_SELECT_ENTRY;
-    BOOLEAN pick = entry && ui->gen_entry == (UINT32)ui->cards[i].entry_idx;
-    BOOLEAN tool = a == SHENG_CARD_REBOOT || a == SHENG_CARD_UBOOT_MENU;
-    SHENG_COLOR fill = launch ? accent(ui) : pick || tool ? MD_CONTAINER : MD_SURFACE;
-    SHENG_COLOR fg = launch ? (ui->android && ui->view == SHENG_VIEW_MAIN ? MD_ON_TERTIARY : MD_ON_PRIMARY)
-                            : MD_ON_SURFACE;
-    if (press) fill = launch ? MD_ON_VARIANT : MD_CONTAINER_HIGH;
-    INT32 rad = launch ? h/2 : h/4;
-    INT32 inset = focus ? 2*ring : press ? ring : 0;
-    if (focus) sheng_surf_round_rect(s, 0, 0, w, h, rad, ring, MD_SURFACE, accent(ui));
-    if (launch || pick || tool || press) {
-        sheng_surf_round_rect(s, inset, inset, w-2*inset, h-2*inset, rad-inset, 0, fill, fill);
-    }
-
-    if (entry) {
-        const SHENG_BLS_ENTRY *e = &ui->catalog->nixos_entries[ui->cards[i].entry_idx];
-        INT32 cx = h/2, r = h/10;
-        /* 每行负责自己的轴段，局部重绘不会抹掉邻行的时间线。 */
-        INT32 first_y = (UINT32)ui->cards[i].entry_idx % ui->per_page == 0 ? h/2 : 0;
-        UINT32 next = (UINT32)ui->cards[i].entry_idx + 1;
-        INT32 last_y = next == ui->catalog->nixos_count || next % ui->per_page == 0 ? h/2 : h;
-        sheng_surf_fill_rect(s, cx-ring/2, first_y, ring, last_y-first_y, MD_OUTLINE);
-        sheng_surf_circle(s, cx, h/2, r, pick ? MD_PRIMARY : MD_OUTLINE);
-        if (!pick) sheng_surf_circle(s, cx, h/2, r-ring > 0 ? r-ring : 1, fill);
-        INT32 x = h * 9 / 10;
-        INT32 right = w - h/4;
-        if (e->is_default) {
-            INT32 badge = (INT32)sheng_font_measure(ui->small, "Default", 0);
-            right -= badge;
-            text(s, right, 0, badge+1, h, "Default", ui->small, MD_PRIMARY);
-            right -= h/4;
+    UINT32 count = 0;
+    while (*src && count < limit) {
+        char *line = rows[count++];
+        UINT32 n = 0, space = 0;
+        while (src[n] && n < 111) {
+            UINT32 next = n+1;
+            while (((UINT8)src[next] & 0xc0U) == 0x80U) next++;
+            if (next >= 112) break;
+            for (UINT32 j = n; j < next; j++) line[j] = src[j];
+            line[next] = 0;
+            if (n && (INT32)sheng_font_measure(f, line, 0) > width) break;
+            n = next;
+            if (src[n] == ' ') space = n;
         }
-        char gen[48] = "Generation ";
-        if (e->has_gen_num) number(gen, sizeof(gen), e->gen_num);
-        const char *name = e->has_gen_num ? gen : e->title;
-        text(s, x, 0, right-x, h, name, ui->body, fg);
+        if (src[n] && space) n = space;
+        line[n] = 0;
+        src += n;
+        while (*src == ' ') src++;
+    }
+    return *src ? limit+1 : count;
+}
+
+static VOID multiline(SHENG_SURFACE *s, SHENG_RECT r, const char *label,
+                      SHENG_FONT_ID f, SHENG_COLOR ink)
+{
+    char rows[8][112];
+    const SHENG_FONT_ID sizes[] = {f, SHENG_FONT_LABEL, SHENG_FONT_COMPACT_TITLE,
+                                   SHENG_FONT_CAPTION, SHENG_FONT_MICRO};
+    for (UINT32 i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+        SHENG_FONT_ID face = sizes[i];
+        if (SHENG_FONT_BANKS[face].px_size > SHENG_FONT_BANKS[f].px_size) continue;
+        INT32 step = SHENG_FONT_BANKS[face].line_height;
+        UINT32 n = lines_for(label, face, r.w, rows, 8);
+        if (n > 8 || ((INT32)n*step > r.h && face != SHENG_FONT_MICRO)) continue;
+        INT32 y = r.y+(r.h-(INT32)n*step)/2;
+        for (UINT32 j = 0; j < n; j++, y += step) text(s, r.x, y, r.w, step, rows[j], face, ink);
         return;
     }
+}
 
-    const char *title = action_label(ui, a);
-    INT32 pad = launch ? h/3 : tool ? h/3 : 3*ring;
-    INT32 right = w-pad;
-    const UINT8 *icon = NULL;
-    if (a == SHENG_CARD_OPEN_GENERATIONS) icon = SHENG_ICON_GENERATIONS;
-    if (a == SHENG_CARD_BACK_TO_MAIN) icon = SHENG_ICON_BACK;
-    if (tool) icon = a == SHENG_CARD_REBOOT ? SHENG_ICON_REBOOT : SHENG_ICON_UBOOT;
-    INT32 icon_size = (INT32)smaller((UINT32)(h/2), SHENG_FONT_BANKS[ui->body].px_size);
-    if (icon) {
-        glyph(s, pad, (h-icon_size)/2, icon_size, icon, MD_ON_VARIANT);
-        pad += icon_size + h/5;
+static BOOLEAN same_text(const char *a, const char *b)
+{
+    while (*a && *a == *b) { a++; b++; }
+    return *a == *b;
+}
+
+static const char *entry_label(const SHENG_BLS_CATALOG *catalog, UINT32 index, char *short_name, UINTN cap)
+{
+    const SHENG_BLS_ENTRY *e = &catalog->nixos_entries[index];
+    /* 自定义标题相同时，文件名是能唯一识别实际启动条目的字段。 */
+    for (UINT32 i = 0; i < catalog->nixos_count; i++) {
+        if (i != index && same_text(e->title, catalog->nixos_entries[i].title)) return e->filename;
     }
-    if (a == SHENG_CARD_SWITCH_SYSTEM) {
-        glyph(s, pad, h/2-icon_size*3/5, icon_size*3/4, SHENG_ICON_FORWARD, accent(ui));
-        glyph(s, pad, h/2, icon_size*3/4, SHENG_ICON_BACK, accent(ui));
-        pad += icon_size + h/6;
-    }
-    if (a == SHENG_CARD_OPEN_TOOLS) {
-        INT32 tw = (INT32)sheng_font_measure(ui->small, title, 0);
-        INT32 dot = h >= 100 ? 6 : 2;
-        INT32 dots_w = dot * 10;
-        if (w >= tw + dots_w + h/5 + 2*pad) {
-            pad = right - tw - dots_w - h/5;
-            for (INT32 j = 0; j < 3; j++) {
-                sheng_surf_circle(s, pad + dot*(1+3*j), h/2, dot, MD_ON_VARIANT);
-            }
-            pad = right - tw;
-        } else if (tw < right-pad) {
-            pad = right-tw;
+    char standard[48] = "NixOS Generation ";
+    if (e->has_gen_num) {
+        number(standard, sizeof(standard), e->gen_num);
+        if (!e->title[0] || same_text(standard, e->title)) {
+            append(short_name, cap, standard+6);
+            return short_name;
         }
     }
-    if (launch && ui->countdown_active && ui->view == SHENG_VIEW_MAIN) {
-        char time[20] = "";
-        append(time, sizeof(time), ui->narrow ? "Auto " : "Auto in ");
-        number(time, sizeof(time), ui->countdown_secs);
-        append(time, sizeof(time), "s");
-        INT32 tw = (INT32)sheng_font_measure(ui->small, time, 0);
-        right -= tw;
-        text(s, right, 0, tw+1, h, time, ui->small, fg);
-        right -= h/5;
-        sheng_surf_fill_rect(s, right, h/3, ring, h/3, fg);
-        right -= h/5;
-    } else if (launch || a == SHENG_CARD_NEXT_GEN_PAGE) {
-        right -= icon_size;
-        glyph(s, right, (h-icon_size)/2, icon_size, SHENG_ICON_FORWARD, fg);
-        right -= h/6;
+    return e->title[0] ? e->title : e->filename;
+}
+
+static VOID paint_button(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 i, INT32 y)
+{
+    SHENG_RECT r = ui->card_rects[i];
+    SHENG_UI_CARD c = ui->cards[i];
+    BOOLEAN selected = c.action == SHENG_CARD_SELECT_ENTRY && (UINT32)c.entry_idx == ui->gen_entry;
+    BOOLEAN launch = c.action == SHENG_CARD_BOOT_NIXOS_ENTRY;
+    BOOLEAN link = c.action == SHENG_CARD_OPEN_TOOLS || c.action == SHENG_CARD_BACK_TO_MAIN ||
+                   c.action == SHENG_CARD_NEXT_GEN_PAGE || c.action == SHENG_CARD_PREV_GEN_PAGE;
+    SHENG_COLOR fill = launch ? MD_PRIMARY : selected ? MD_TERTIARY : link ? MD_SURFACE : MD_CONTAINER;
+    SHENG_COLOR ink = launch ? MD_ON_PRIMARY : link ? MD_ON_VARIANT : MD_ON_SURFACE;
+    if ((INT32)i == ui->pressed_card) fill = mix(fill, ink, 65);
+    INT32 pen = 1+r.w/390;
+    BOOLEAN focus = ui->keyboard_focus && ui->selected == i;
+    INT32 border = focus ? pen : link ? 1+r.w/800 : 0;
+    sheng_surf_round_rect(s, 0, -y, r.w, r.h, button_radius(r), border, fill,
+                          focus ? (launch ? MD_ON_PRIMARY : MD_PRIMARY) : MD_OUTLINE);
+    SHENG_RECT region = {0, -y, r.w, r.h};
+    if (c.action == SHENG_CARD_SELECT_ENTRY) {
+        const SHENG_BLS_ENTRY *e = &ui->catalog->nixos_entries[c.entry_idx];
+        INT32 pad = r.w/22, radio = (INT32)SHENG_FONT_BANKS[ui->body].px_size/2;
+        INT32 cx = pad+radio/2, cy = r.h/2-y;
+        sheng_surf_circle(s, cx, cy, radio/2, selected ? MD_PRIMARY : MD_OUTLINE);
+        sheng_surf_circle(s, cx, cy, radio/2-pen, fill);
+        if (selected) sheng_surf_circle(s, cx, cy, radio/4, MD_PRIMARY);
+        region.x = cx+radio/2+pad/2;
+        region.w -= region.x+pad;
+        if (e->is_default) {
+            INT32 w = (INT32)sheng_font_measure(ui->small, "Default", 0);
+            text(s, r.w-pad-w, -y, w+1, r.h, "Default", ui->small, MD_ON_SURFACE);
+            region.w -= w+pad/2;
+        }
+        char gen[48] = "";
+        multiline(s, region, entry_label(ui->catalog, (UINT32)c.entry_idx, gen, sizeof(gen)), ui->body, MD_ON_SURFACE);
+        return;
     }
-    SHENG_FONT_ID font = a == SHENG_CARD_OPEN_TOOLS || a == SHENG_CARD_BACK_TO_MAIN ||
-                         a == SHENG_CARD_NEXT_GEN_PAGE ? ui->small : ui->body;
-    text(s, pad, 0, right-pad, h, title, fit(font, title, right-pad, h), fg);
+    const char *label;
+    const UINT8 *icon = NULL;
+    switch (c.action) {
+    case SHENG_CARD_OPEN_GENERATIONS: label = "Generations"; icon = SHENG_ICON_GENERATIONS; break;
+    case SHENG_CARD_OPEN_TOOLS: label = "Tools"; break;
+    case SHENG_CARD_BACK_TO_MAIN: label = "Back"; icon = SHENG_ICON_BACK; break;
+    case SHENG_CARD_UBOOT_MENU: label = "U-Boot menu"; break;
+    case SHENG_CARD_REBOOT: label = "Restart"; break;
+    case SHENG_CARD_FULL_CATALOG: label = "systemd-boot"; break;
+    case SHENG_CARD_NEXT_GEN_PAGE:
+    case SHENG_CARD_PREV_GEN_PAGE: {
+        INT32 size = (INT32)smaller((UINT32)r.h/2, (UINT32)r.w/2);
+        glyph(s, (r.w-size)/2, (r.h-size)/2-y, size,
+              c.action == SHENG_CARD_NEXT_GEN_PAGE ? SHENG_ICON_FORWARD : SHENG_ICON_BACK, ink);
+        return;
+    }
+    default: label = "Start"; break;
+    }
+    INT32 size = icon ? SHENG_FONT_BANKS[ui->body].px_size : 0;
+    INT32 offset = size+size/3;
+    SHENG_FONT_ID f = fit(ui->body, label, r.w-offset-r.w/12, r.h);
+    INT32 w = (INT32)sheng_font_measure(f, label, 0);
+    INT32 x = (r.w-w-offset)/2;
+    if (icon) glyph(s, x, (r.h-size)/2-y, size, icon, ink);
+    text(s, x+offset, -y, w+1, r.h, label, f, ink);
 }
 
 VOID sheng_ui_draw_card(SHENG_GFX *g, const SHENG_UI_STATE *ui, UINT32 i)
 {
     if (i >= ui->card_count) return;
+    if (ui->view == SHENG_VIEW_MAIN && i < 2) {
+        SHENG_RECT r = ui->systems;
+        /* 曲线单调，取端点即可包住对应按压面的全部像素。 */
+        if (i == 0) {
+            r.w = (system_span(ui, r.y).split+255)/256-r.x;
+        } else {
+            INT32 left = system_span(ui, r.y+r.h-1).split/256;
+            r.w -= left-r.x;
+            r.x = left;
+        }
+        draw_system_region(g, ui, r);
+        return;
+    }
     SHENG_RECT r = ui->card_rects[i];
-    if (!begin(g, r)) return;
-    draw_action(&g->surface, ui, i);
-    commit(g, r);
+    for (INT32 y = 0; y < r.h; y += STRIP_HEIGHT) {
+        SHENG_RECT band = {r.x, r.y+y, r.w, (INT32)smaller(STRIP_HEIGHT, (UINT32)(r.h-y))};
+        if (!begin(g, band)) return;
+        paint_button(&g->surface, ui, i, y);
+        commit(g, band);
+    }
+}
+
+VOID sheng_ui_draw_focus(SHENG_GFX *g, const SHENG_UI_STATE *ui, UINT32 i)
+{
+    if (ui->view == SHENG_VIEW_MAIN && i < 2) draw_system_region(g, ui, ui->card_rects[i]);
+    else sheng_ui_draw_card(g, ui, i);
 }
 
 VOID sheng_ui_draw_footer(SHENG_GFX *g, const SHENG_UI_STATE *ui)
 {
     SHENG_RECT r = ui->footer;
-    if (!begin(g, r)) return;
-    const char *hint = "Volume +/-   Navigate     \xC2\xB7     Power   Confirm";
-    if (ui->narrow) hint = "Vol +/-   Move     \xC2\xB7     Power   Confirm";
-    if (ui->status_msg[0]) {
-        SHENG_COLOR ink = ui->status_is_error ? MD_ON_ERROR_CONTAINER : MD_ON_SURFACE;
-        if (ui->status_is_error) {
-            sheng_surf_fill_rect(&g->surface, 0, 0, r.w, r.h, MD_ERROR_CONTAINER);
+    for (INT32 y = 0; y < r.h; y += STRIP_HEIGHT) {
+        SHENG_RECT band = {r.x, r.y+y, r.w, (INT32)smaller(STRIP_HEIGHT, (UINT32)(r.h-y))};
+        if (!begin(g, band)) return;
+        if (ui->status_msg[0]) {
+            if (ui->status_is_error) sheng_surf_fill_rect(&g->surface, 0, 0, r.w, band.h, MD_ERROR_CONTAINER);
+            multiline(&g->surface, (SHENG_RECT){r.w/50,-y,r.w*96/100,r.h}, ui->status_msg, ui->small,
+                      ui->status_is_error ? MD_ON_ERROR_CONTAINER : MD_ON_SURFACE);
         }
-        wrap(&g->surface, 0, r.w, r.h, ui->status_msg, ui->small, ink);
-    } else {
-        SHENG_FONT_ID f = fit(ui->small, hint, r.w, r.h);
-        INT32 width = (INT32)sheng_font_measure(f, hint, 0);
-        text(&g->surface, r.w > width ? r.w-width : 0, 0, r.w, r.h, hint, f, MD_ON_VARIANT);
+        commit(g, band);
     }
-    commit(g, r);
 }
 
 VOID sheng_ui_draw_stage(SHENG_GFX *g, const SHENG_UI_STATE *ui)
 {
-    draw_detail(g, ui);
-    if (ui->view == SHENG_VIEW_MAIN) sheng_art_draw(g, &ui->art, ui->android);
-    if (ui->view == SHENG_VIEW_GENERATIONS && ui->catalog->nixos_count) index_heading(g, ui);
-    for (UINT32 i = 0; i < ui->card_count; i++) sheng_ui_draw_card(g, ui, i);
+    UINT32 first = 0;
+    if (ui->view == SHENG_VIEW_MAIN) {
+        draw_system_region(g, ui, ui->systems);
+        first = 2;
+    } else {
+        SHENG_RECT r = ui->narrow ? box(ui,45,40,600,74) : box(ui,150,40,480,74);
+        const char *label = ui->view == SHENG_VIEW_GENERATIONS ? "Generations" : "Tools";
+        for (INT32 y = 0; y < r.h; y += STRIP_HEIGHT) {
+            SHENG_RECT band = {r.x,r.y+y,r.w,(INT32)smaller(STRIP_HEIGHT,(UINT32)(r.h-y))};
+            if (!begin(g, band)) return;
+            text(&g->surface, 0,-y,r.w,r.h,label,fit(ui->heading,label,r.w,r.h),MD_ON_SURFACE);
+            commit(g, band);
+        }
+        if (ui->view == SHENG_VIEW_GENERATIONS && ui->gen_total_pages > 1) {
+            SHENG_RECT page = ui->narrow ? box(ui,204,505,145,73) : box(ui,246,505,110,73);
+            char label[20] = "";
+            number(label, sizeof(label), ui->gen_page+1);
+            append(label, sizeof(label), "/");
+            number(label, sizeof(label), ui->gen_total_pages);
+            for (INT32 y = 0; y < page.h; y += STRIP_HEIGHT) {
+                SHENG_RECT band = {page.x,page.y+y,page.w,(INT32)smaller(STRIP_HEIGHT,(UINT32)(page.h-y))};
+                if (!begin(g, band)) return;
+                centered(&g->surface, (SHENG_RECT){0,-y,page.w,page.h}, label, ui->body, MD_ON_VARIANT);
+                commit(g, band);
+            }
+        }
+        if (ui->view == SHENG_VIEW_GENERATIONS && !ui->catalog->nixos_count) {
+            r = box(ui, 100, 240, 800, 40);
+            if (r.h > STRIP_HEIGHT) r.h = STRIP_HEIGHT;
+            if (begin(g,r)) {
+                centered(&g->surface,(SHENG_RECT){0,0,r.w,r.h},"No entries",ui->body,MD_ON_VARIANT);
+                commit(g,r);
+            }
+        }
+    }
+    for (UINT32 i = first; i < ui->card_count; i++) sheng_ui_draw_card(g, ui, i);
 }
 
 VOID sheng_ui_draw_full(SHENG_GFX *g, const SHENG_UI_STATE *ui)
 {
     sheng_gfx_fill_screen(g, MD_SURFACE);
-    draw_identity(g, ui);
-    if (!ui->narrow) {
-        SHENG_RECT r = ui->divider;
-        g->fill_fn(g->backend_ctx, MD_OUTLINE, r.x, r.y, r.w, r.h);
-    }
     sheng_ui_draw_stage(g, ui);
-    sheng_ui_draw_footer(g, ui);
+    if (ui->status_msg[0]) sheng_ui_draw_footer(g, ui);
 }
