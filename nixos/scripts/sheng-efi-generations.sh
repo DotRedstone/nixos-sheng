@@ -5,33 +5,9 @@
 # Description: Mirrors installed NixOS system profiles into systemd-boot entries on the dedicated ESP
 # Scope: Script
 # ---
-set -euo pipefail
 
-esp=${1:?ESP path required}
-profiles=${2:-/nix/var/nix/profiles}
-entries=$esp/loader/entries
-loader_conf=$esp/loader/loader.conf
-
-[[ $(id -u) == 0 ]] || { echo 'Run as root.' >&2; exit 1; }
-[[ -f $loader_conf && -d $entries && -d $profiles ]] || {
-  echo 'EFI loader or system profiles are missing.' >&2
-  exit 1
-}
-
-# /boot 是直接自动挂载点；先读取目录，确保 findmnt 能看到 FAT 挂载层。
-ls -1 "$esp" >/dev/null
-source=$(findmnt -rn -o SOURCE,FSTYPE --target "$esp" | awk '$2 == "vfat" { print $1; exit }')
-[[ -n $source && $(blkid -s PARTLABEL -o value "$source") == linux-boot ]] || {
-  echo "$esp is not the linux-boot FAT ESP." >&2
-  exit 1
-}
-
-exec 9>"$esp/.sheng-efi-generations.lock"
-flock -x 9
-
-default_entry=$(awk '$1 == "default" { print $2; exit }' "$loader_conf")
-[[ $default_entry =~ ^nixos-sheng-[A-Za-z0-9._-]+\.conf$ && -f $entries/$default_entry ]] || {
-  echo 'No valid Sheng EFI default entry.' >&2
+efi_error() {
+  echo "$*" >&2
   exit 1
 }
 
@@ -39,76 +15,112 @@ field() {
   awk -v key="$1" '$1 == key { print $2; exit }' "$2"
 }
 
-base_entry=$default_entry
-if [[ $default_entry == nixos-sheng-generation-*.conf ]]; then
-  base_entry=
-  selected_linux=$(field linux "$entries/$default_entry")
-  for file in "$entries"/nixos-sheng-*.conf; do
-    [[ -f $file && $(basename "$file") != nixos-sheng-generation-*.conf ]] || continue
-    if [[ $(field linux "$file") == "$selected_linux" ]]; then
-      base_entry=$(basename "$file")
-      break
-    fi
-  done
-fi
-[[ -n $base_entry && -f $entries/$base_entry ]] || {
-  echo 'Cannot identify the immutable Sheng EFI payload.' >&2
-  exit 1
+generation_entry() {
+  [[ $1 =~ ^nixos-sheng-generation-[0-9]+\.conf$ ]]
 }
 
-base=$entries/$base_entry
-linux_path=$(field linux "$base")
-initrd_path=$(field initrd "$base")
-dtb_path=$(field devicetree "$base")
-options=$(sed -n 's/^options //p' "$base" | head -n1)
-[[ $linux_path == /EFI/NixOS/sheng-*/linux &&
-   $initrd_path == /EFI/NixOS/sheng-*/initrd &&
-   $dtb_path == /EFI/NixOS/sheng-*/sm8550-xiaomi-sheng.dtb ]] || {
-  echo 'The base EFI entry does not point to a Sheng payload.' >&2
-  exit 1
-}
-for path in "$linux_path" "$initrd_path" "$dtb_path"; do
-  [[ -s $esp$path ]] || { echo "Missing EFI payload: $path" >&2; exit 1; }
-done
-kernel_identity=$esp${linux_path%/linux}/kernel.store-path
-expected_kernel=
-expected_version=
-if [[ -s $kernel_identity ]]; then
-  expected_kernel=$(<"$kernel_identity")
-  [[ $expected_kernel == /nix/store/*-linux-* ]] || {
-    echo 'Invalid EFI payload kernel identity.' >&2
-    exit 1
-  }
-else
-  # 旧载荷没有闭包标识；至少核对内核版本，不能把现用世代指向旧内核。
-  base_version=$(field version "$base")
-  expected_version=${base_version%%-*}
-  [[ $expected_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || {
-    echo 'Invalid legacy EFI payload kernel version.' >&2
-    exit 1
-  }
-fi
+lock_esp() {
+  local source
+  [[ $(id -u) == 0 ]] || efi_error 'Run as root.'
+  # 先触发 /boot 自动挂载，再选择 autofs 下的 FAT 层。
+  ls -1 "$esp" >/dev/null
+  source=$(findmnt -rn -o SOURCE,FSTYPE --target "$esp" | awk '$2 == "vfat" { print $1; exit }')
+  [[ -n $source && $(blkid -s PARTLABEL -o value "$source") == linux-boot ]] ||
+    efi_error "$esp is not the linux-boot FAT ESP."
 
-staging=$(mktemp -d "$esp/loader/.sheng-generations.XXXXXXXX")
-trap 'rm -r -- "$staging"' EXIT
-shopt -s nullglob
-count=0
-for profile in "$profiles"/system-*-link; do
-  [[ -L $profile ]] || continue
-  number=${profile##*/system-}
-  number=${number%-link}
-  [[ $number =~ ^[0-9]+$ ]] || continue
-  target=$(readlink -f -- "$profile")
-  [[ $target == /nix/store/*-nixos-system-* && -x $target/init ]] || continue
-  [[ -e $target/kernel ]] || continue
-  profile_kernel=$(readlink -f -- "$target/kernel")
-  if [[ -n $expected_kernel ]]; then
-    [[ ${profile_kernel%/*} == "$expected_kernel" ]] || continue
-  else
-    [[ ${profile_kernel%/*} == /nix/store/*-linux-"$expected_version" ]] || continue
+  # 旧版独立世代同步脚本也持有此锁。文件名和 inode 必须保持稳定。
+  exec 9>>"$esp/.sheng-efi-generations.lock"
+  flock -x 9
+  entries=$esp/loader/entries
+  loader_conf=$esp/loader/loader.conf
+}
+
+resolve_base() {
+  local default_entry=$1 selected_linux base
+  [[ $default_entry =~ ^nixos-sheng-[A-Za-z0-9._-]+\.conf$ && -f $entries/$default_entry ]] ||
+    efi_error 'No valid Sheng EFI default entry.'
+  if ! generation_entry "$default_entry"; then
+    printf '%s\n' "$default_entry"
+    return
   fi
-  entry="nixos-sheng-generation-$number.conf"
-  cat > "$staging/$entry" <<EOF
+  selected_linux=$(field linux "$entries/$default_entry")
+  [[ $selected_linux =~ ^/EFI/NixOS/sheng-([A-Za-z0-9._-]+)/linux$ ]] ||
+    efi_error 'The default Sheng generation has no versioned kernel path.'
+  base="nixos-sheng-${BASH_REMATCH[1]}.conf"
+  if [[ ! -f $entries/$base ]] || generation_entry "$base"; then
+    efi_error 'Cannot identify the immutable Sheng EFI payload.'
+  fi
+  printf '%s\n' "$base"
+}
+
+read_payload() {
+  local entry_file=$1 root=$2 version payload path kernel_identity
+  version=${entry_file##*/nixos-sheng-}
+  version=${version%.conf}
+  [[ $version =~ ^[A-Za-z0-9._-]+$ ]] || efi_error 'Invalid Sheng payload version.'
+  payload="/EFI/NixOS/sheng-$version"
+  linux_path=$(field linux "$entry_file")
+  initrd_path=$(field initrd "$entry_file")
+  dtb_path=$(field devicetree "$entry_file")
+  [[ $linux_path == "$payload/linux" &&
+     $initrd_path == "$payload/initrd" &&
+     $dtb_path == "$payload/sm8550-xiaomi-sheng.dtb" ]] ||
+    efi_error 'The base EFI entry does not point to a Sheng payload.'
+  for path in "$linux_path" "$initrd_path" "$dtb_path"; do
+    [[ -s $root$path ]] || efi_error "Missing EFI payload: $path"
+  done
+  kernel_identity=$root$payload/kernel.store-path
+  expected_kernel=
+  expected_version=
+  if [[ -e $kernel_identity ]]; then
+    expected_kernel=$(<"$kernel_identity")
+    [[ ${expected_kernel%/*} == "$nix_store" && ${expected_kernel##*/} == *-linux-* ]] ||
+      efi_error 'Invalid EFI payload kernel identity.'
+  else
+    # 旧载荷没有闭包标识，仅允许使用同版本内核。
+    expected_version=${version%%-*}
+    [[ $expected_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
+      efi_error 'Invalid legacy EFI payload kernel version.'
+  fi
+}
+
+start_staging() {
+  staging=$(mktemp -d "$esp/.sheng-efi-stage.XXXXXXXX")
+  trap 'rm -rf -- "$staging"' EXIT
+}
+
+check_selected_profile() {
+  [[ $(readlink -- "$profiles/system") == "$default_profile" &&
+     $(readlink -e -- "$profiles/$default_profile") == "$default_target" ]] ||
+    efi_error 'The default system profile changed during EFI generation sync. Retry the command.'
+}
+
+prepare_generations() {
+  local base=$1 options profile number target profile_kernel entry
+  options=$(awk '$1 == "options" { sub(/^[[:space:]]*options[[:space:]]+/, ""); print; exit }' "$base")
+  mkdir -- "$staging/generations"
+  default_profile=$(readlink -- "$profiles/system") ||
+    efi_error 'The default system profile is missing.'
+  [[ $default_profile =~ ^system-([0-9]+)-link$ ]] ||
+    efi_error 'The default system profile is not a numbered generation.'
+  selected="nixos-sheng-generation-${BASH_REMATCH[1]}.conf"
+  default_target=
+
+  for profile in "$profiles"/system-*-link; do
+    [[ -L $profile ]] || continue
+    number=${profile##*/system-}
+    number=${number%-link}
+    [[ $number =~ ^[0-9]+$ ]] || continue
+    target=$(readlink -e -- "$profile") || continue
+    [[ ${target%/*} == "$nix_store" && ${target##*/} == *-nixos-system-* && -x $target/init ]] || continue
+    profile_kernel=$(readlink -e -- "$target/kernel") || continue
+    if [[ -n $expected_kernel ]]; then
+      [[ ${profile_kernel%/*} == "$expected_kernel" ]] || continue
+    else
+      [[ ${profile_kernel%/*} == "$nix_store/"*-linux-"$expected_version" ]] || continue
+    fi
+    entry="nixos-sheng-generation-$number.conf"
+    cat > "$staging/generations/$entry" <<ENTRY
 title NixOS Generation $number
 version $number
 sort-key nixos-sheng-generation
@@ -117,46 +129,73 @@ options $options mobile-nixos.generation=$profile
 linux $linux_path
 initrd $initrd_path
 devicetree $dtb_path
-EOF
-  count=$((count + 1))
-done
-[[ $count -gt 0 ]] || { echo 'No bootable system generations found.' >&2; exit 1; }
-
-default_profile=$(readlink -- "$profiles/system")
-[[ $default_profile =~ ^system-([0-9]+)-link$ ]] || {
-  echo 'The default system profile is not a numbered generation.' >&2
-  exit 1
-}
-selected="nixos-sheng-generation-${BASH_REMATCH[1]}.conf"
-[[ -f $staging/$selected ]] || {
-  echo 'The default system generation is not bootable.' >&2
-  exit 1
+ENTRY
+    if [[ $entry == "$selected" ]]; then
+      default_target=$target
+    fi
+  done
+  [[ -n $default_target ]] || efi_error 'The default system generation is not bootable.'
+  check_selected_profile
 }
 
-# 先发布世代条目再切换默认项；保留固定 EFI 载荷条目以便回退。
-for file in "$staging"/*.conf; do
-  install -m 0644 "$file" "$entries/$(basename "$file").new"
-  mv "$entries/$(basename "$file").new" "$entries/$(basename "$file")"
-done
-for file in "$entries"/nixos-sheng-generation-*.conf; do
-  [[ -f $file ]] || continue
-  [[ -f $staging/$(basename "$file") ]] || rm -- "$file"
-done
-rm -r -- "$staging"
-trap - EXIT
-sync
+write_default() {
+  awk -v selected="$2" '
+    $1 == "default" { if (!found++) print "default " selected; next }
+    { print }
+    END { if (!found) print "default " selected }
+  ' "$1" > "$3"
+}
 
-awk -v selected="$selected" '
-  $1 == "default" { print "default " selected; found = 1; next }
-  { print }
-  END { if (!found) print "default " selected }
-' "$loader_conf" > "$esp/loader/loader.conf.new"
-mv "$esp/loader/loader.conf.new" "$loader_conf"
+write_manifest() {
+  (
+    cd "$1"
+    find EFI loader -type f ! -path 'loader/random-seed' ! -name '*.new' -print0 |
+      LC_ALL=C sort -z | xargs -0 sha256sum
+  )
+}
 
-(
-  cd "$esp"
-  find EFI loader -type f ! -path 'loader/random-seed' ! -name '*.new' -print0 | sort -z | xargs -0 sha256sum > manifest.sha256.new
-  mv manifest.sha256.new manifest.sha256
-)
-sync
-echo "Synced $count NixOS generations; default is $selected using $base_entry."
+publish_generations() {
+  local config=$1 file
+  write_default "$config" "$selected" "$staging/default.conf"
+  for file in "$staging/generations/"*.conf; do
+    if ! cmp -s -- "$file" "$entries/${file##*/}"; then
+      install -m 0644 -- "$file" "$staging/entry.conf"
+      mv -T -- "$staging/entry.conf" "$entries/${file##*/}"
+    fi
+  done
+
+  sync -f "$esp"
+  check_selected_profile
+  mv -T -- "$staging/default.conf" "$loader_conf"
+  sync -f "$esp"
+
+  # 默认项切换落盘后，才清理旧的数字世代。固定载荷和社区条目保留。
+  for file in "$entries"/nixos-sheng-generation-*.conf; do
+    [[ -f $file ]] || continue
+    generation_entry "${file##*/}" || continue
+    [[ -f $staging/generations/${file##*/} ]] || rm -- "$file"
+  done
+
+  write_manifest "$esp" > "$staging/manifest.sha256"
+  mv -T -- "$staging/manifest.sha256" "$esp/manifest.sha256"
+  sync -f "$esp"
+  echo "Synced NixOS generations; default is $selected."
+}
+
+sync_generations() {
+  local base
+  base=$(resolve_base "$(field default "$loader_conf")")
+  read_payload "$entries/$base" "$esp"
+  start_staging
+  prepare_generations "$entries/$base"
+  publish_generations "$loader_conf"
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  set -euo pipefail
+  esp=${1:?ESP path required}
+  profiles=${2:-/nix/var/nix/profiles}
+  nix_store=/nix/store
+  lock_esp
+  sync_generations
+fi
