@@ -133,6 +133,8 @@ systemd-analyze critical-chain graphical.target
 
 ## device-lab 顺序和回退
 
+使用[只读预检指南](device-preflight_zh.md)记录每个候选的产物、独立 ABL 与 ADB 采样、运行系统和人工观察。
+
 1. 确认设备为 sheng、实际 A/B 槽、各分区容量和 GPT，备份 `boot_b`、`dtbo_b`、
    ESP、rootfs/用户数据及 GPT。确认 Android A 能原生启动及可回 ABL fastboot。
    不触碰 A 槽镜像、`userdata`、`super`、固件分区。
