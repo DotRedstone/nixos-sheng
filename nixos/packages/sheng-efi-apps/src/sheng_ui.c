@@ -256,6 +256,34 @@ static VOID span_fill(SHENG_SURFACE *s, INT32 row, INT32 left, INT32 right, SHEN
     sheng_surf_fill_rect(s, last, row, 1, 1, mix(MD_SURFACE, color, coverage));
 }
 
+static INT32 touch_radius(const SHENG_UI_STATE *ui)
+{
+    return ui->systems.h / 5;
+}
+
+/* 柔边从实际触点展开，沿当前曲面的轮廓裁切。 */
+static VOID paint_touch(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, INT32 row,
+                        SHENG_RECT band, INT32 left, INT32 right, SHENG_COLOR fill, SHENG_COLOR ink)
+{
+    INT32 dy = band.y+row-ui->press_y;
+    if (dy < 0) dy = -dy;
+    INT32 radius = touch_radius(ui)*(2+(INT32)ui->press_frame)/5;
+    if (dy >= radius) return;
+
+    INT32 center = ui->press_x*256+128;
+    INT32 origin = band.x*256;
+    for (INT32 layer = 12; layer > 0; layer--) {
+        INT32 r = radius*layer/12;
+        if (dy >= r) break;
+        INT32 extent = r*256-arc_inset(r-1-dy, r);
+        INT32 lo = center-extent > left ? center-extent : left;
+        INT32 hi = center+extent < right ? center+extent : right;
+        INT32 first = (lo-origin+255)>>8, last = (hi-origin)>>8;
+        if (first < last)
+            sheng_surf_fill_rect(s, first, row, last-first, 1, mix(fill, ink, (UINT32)(13-layer)*3));
+    }
+}
+
 static VOID paint_systems(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, SHENG_RECT band)
 {
     SHENG_RECT stage = ui->systems;
@@ -265,11 +293,13 @@ static VOID paint_systems(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, SHENG_RECT
         UINT32 tint = (UINT32)((y-stage.y)*255/stage.h);
         SHENG_COLOR nix = mix(MD_PRIMARY, sheng_rgb(184,174,227), tint);
         SHENG_COLOR android = mix(sheng_rgb(84,76,107), MD_TERTIARY, tint);
-        if (ui->pressed_card == 0) nix = mix(nix, MD_ON_PRIMARY, 62);
-        if (ui->pressed_card == 1) android = mix(android, MD_ON_TERTIARY, 64);
         INT32 origin = band.x*256;
         span_fill(s, row, span.left-origin, span.split-span.gap-origin, nix);
         span_fill(s, row, span.split+span.gap-origin, span.right-origin, android);
+        if (ui->pressed_card == 0)
+            paint_touch(s, ui, row, band, span.left, span.split-span.gap, nix, MD_ON_PRIMARY);
+        if (ui->pressed_card == 1)
+            paint_touch(s, ui, row, band, span.split+span.gap, span.right, android, MD_ON_TERTIARY);
     }
     for (UINT32 i = 0; i < 2; i++) {
         SHENG_RECT r = ui->card_rects[i];
@@ -392,7 +422,7 @@ static VOID paint_button(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, UINT32 i, I
                    c.action == SHENG_CARD_NEXT_GEN_PAGE || c.action == SHENG_CARD_PREV_GEN_PAGE;
     SHENG_COLOR fill = launch ? MD_PRIMARY : selected ? MD_TERTIARY : link ? MD_SURFACE : MD_CONTAINER;
     SHENG_COLOR ink = launch ? MD_ON_PRIMARY : link ? MD_ON_VARIANT : MD_ON_SURFACE;
-    if ((INT32)i == ui->pressed_card) fill = mix(fill, ink, 65);
+    if ((INT32)i == ui->pressed_card) fill = mix(fill, ink, 25);
     INT32 pen = 1+r.w/390;
     BOOLEAN focus = ui->keyboard_focus && ui->selected == i;
     INT32 border = focus ? pen : link ? 1+r.w/800 : 0;
@@ -471,6 +501,24 @@ VOID sheng_ui_draw_focus(SHENG_GFX *g, const SHENG_UI_STATE *ui, UINT32 i)
 {
     if (ui->view == SHENG_VIEW_MAIN && i < 2) draw_system_region(g, ui, ui->card_rects[i]);
     else sheng_ui_draw_card(g, ui, i);
+}
+
+VOID sheng_ui_draw_touch(SHENG_GFX *g, const SHENG_UI_STATE *ui, UINT32 i)
+{
+    if (ui->view != SHENG_VIEW_MAIN || i >= 2) {
+        sheng_ui_draw_card(g, ui, i);
+        return;
+    }
+    SHENG_RECT stage = ui->systems;
+    INT32 radius = touch_radius(ui)+1;
+    INT32 x0 = ui->press_x-radius, y0 = ui->press_y-radius;
+    INT32 x1 = ui->press_x+radius+1, y1 = ui->press_y+radius+1;
+    if (x0 < stage.x) x0 = stage.x;
+    if (y0 < stage.y) y0 = stage.y;
+    if (x1 > stage.x+stage.w) x1 = stage.x+stage.w;
+    if (y1 > stage.y+stage.h) y1 = stage.y+stage.h;
+    if (x1 > x0 && y1 > y0)
+        draw_system_region(g, ui, (SHENG_RECT){x0, y0, x1-x0, y1-y0});
 }
 
 VOID sheng_ui_draw_footer(SHENG_GFX *g, const SHENG_UI_STATE *ui)

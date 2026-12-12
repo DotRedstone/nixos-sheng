@@ -7,6 +7,7 @@
 
 #define SHENG_UI_GEN_PER_PAGE 5U
 #define SHENG_UI_MAX_CARDS (SHENG_UI_GEN_PER_PAGE + 4U)
+#define SHENG_UI_TOUCH_LAST_FRAME 3U
 
 typedef enum {
     SHENG_VIEW_MAIN,
@@ -40,6 +41,8 @@ typedef struct {
     UINT32 card_count, selected;
     BOOLEAN keyboard_focus;
     INT32 pressed_card;
+    INT32 press_x, press_y;
+    UINT32 press_frame;
     SHENG_UI_CARD cards[SHENG_UI_MAX_CARDS];
     SHENG_RECT card_rects[SHENG_UI_MAX_CARDS];
 
@@ -57,6 +60,7 @@ VOID sheng_ui_draw_full(SHENG_GFX *gfx, const SHENG_UI_STATE *ui);
 VOID sheng_ui_draw_stage(SHENG_GFX *gfx, const SHENG_UI_STATE *ui);
 VOID sheng_ui_draw_focus(SHENG_GFX *gfx, const SHENG_UI_STATE *ui, UINT32 idx);
 VOID sheng_ui_draw_card(SHENG_GFX *gfx, const SHENG_UI_STATE *ui, UINT32 idx);
+VOID sheng_ui_draw_touch(SHENG_GFX *gfx, const SHENG_UI_STATE *ui, UINT32 idx);
 INTN sheng_ui_hit_test(const SHENG_UI_STATE *ui, INT32 x, INT32 y);
 VOID sheng_ui_draw_timer(SHENG_GFX *gfx, const SHENG_UI_STATE *ui);
 VOID sheng_ui_draw_footer(SHENG_GFX *gfx, const SHENG_UI_STATE *ui);

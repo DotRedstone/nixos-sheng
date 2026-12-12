@@ -202,7 +202,7 @@ static void reset(EFI_RESET_TYPE type, EFI_STATUS status, UINTN n, void *data)
     resets++;
 }
 
-typedef enum { INITIAL, TICK, DOWN, UP, CONFIRM, BACK, PRESS, DRAG, LIFT,
+typedef enum { INITIAL, TICK, FRAME, DOWN, UP, CONFIRM, BACK, PRESS, DRAG, LIFT,
                PRESSED, FOCUS, PAGE, ENTRY, DELEGATED, DEFAULT_SENT, ENTRY_SENT, NO_HANDOFF, END } TEST_EVENT;
 typedef struct {
     TEST_EVENT event;
@@ -219,7 +219,8 @@ static UINT32 step;
 /* 负索引为空白。每个断言读取真实 efi_main 处理完上一个事件后的状态。 */
 static const STEP touch_flow[] = {
     {INITIAL,MAIN,0}, {PRESS,MAIN,-1}, {DRAG,MAIN,1}, {LIFT,MAIN,1}, {TICK,MAIN,3},
-    {PRESS,MAIN,0}, {PRESSED,MAIN,0}, {DRAG,MAIN,1}, {PRESSED,MAIN,-1}, {LIFT,MAIN,1},
+    {PRESS,MAIN,0}, {PRESSED,MAIN,0}, {FRAME,MAIN,0}, {FRAME,MAIN,1}, {FRAME,MAIN,2},
+    {DRAG,MAIN,1}, {PRESSED,MAIN,-1}, {LIFT,MAIN,1},
     {NO_HANDOFF,MAIN,0}, {PRESS,MAIN,0}, {LIFT,MAIN,-1}, {NO_HANDOFF,MAIN,0},
     {PRESS,MAIN,0}, {LIFT,MAIN,0}, {DEFAULT_SENT,MAIN,0},
     {PRESS,MAIN,2}, {LIFT,MAIN,2}, {ENTRY,GEN,6},
@@ -252,7 +253,9 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
     for (;;) {
         STEP s = script[step++];
         assert(s.view == menu->view);
-        assert(wait == (menu->countdown_active ? 1000U : 250U));
+        BOOLEAN animating = menu->view == MAIN && menu->pressed_card >= 0 &&
+                            menu->pressed_card < 2 && menu->press_frame < SHENG_UI_TOUCH_LAST_FRAME;
+        assert(wait == (animating ? 24U : menu->countdown_active ? 1000U : 250U));
         if (s.index >= BY_ACTION) {
             SHENG_CARD_ACTION wanted = (SHENG_CARD_ACTION)(s.index-BY_ACTION);
             s.index = -1;
@@ -285,6 +288,9 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
             if (ticks) assert(blits == 1);
             ticks++;
             blits = 0;
+            return SHENG_WAIT_TIMEOUT;
+        case FRAME:
+            assert(animating && menu->press_frame == (UINT32)s.index);
             return SHENG_WAIT_TIMEOUT;
         case FOCUS: assert(menu->keyboard_focus && menu->selected == (UINT32)s.index); continue;
         case PRESSED: assert(menu->pressed_card == s.index); continue;

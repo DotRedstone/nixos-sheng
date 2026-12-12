@@ -704,8 +704,8 @@ static VOID touch_feedback(SHENG_GFX *gfx, SHENG_UI_STATE *ui, INT32 pressed)
     INT32 old = ui->pressed_card;
     if (old == pressed) return;
     ui->pressed_card = pressed;
-    if (old >= 0) sheng_ui_draw_card(gfx, ui, (UINT32)old);
-    if (pressed >= 0) sheng_ui_draw_card(gfx, ui, (UINT32)pressed);
+    if (old >= 0) sheng_ui_draw_touch(gfx, ui, (UINT32)old);
+    if (pressed >= 0) sheng_ui_draw_touch(gfx, ui, (UINT32)pressed);
 }
 
 static VOID key_focus(SHENG_GFX *gfx, SHENG_UI_STATE *ui, UINT32 next)
@@ -840,10 +840,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
         SHENG_INPUT_EVENT ev;
         SHENG_WAIT_RESULT wr;
         UINT64 wait_ms = (ui.view == SHENG_VIEW_MAIN && ui.countdown_active) ? 1000ULL : 250ULL;
+        BOOLEAN animate = ui.view == SHENG_VIEW_MAIN && ui.pressed_card >= 0 &&
+                          ui.pressed_card < 2 && ui.press_frame < SHENG_UI_TOUCH_LAST_FRAME;
+        if (animate) wait_ms = 24;
 
         wr = sheng_input_wait_ex(&input, wait_ms, &ev);
         if (wr == SHENG_WAIT_TIMEOUT) {
-            if (ui.view == SHENG_VIEW_MAIN && ui.countdown_active) {
+            if (animate) {
+                ui.press_frame++;
+                sheng_ui_draw_touch(&gfx, &ui, (UINT32)ui.pressed_card);
+            } else if (ui.view == SHENG_VIEW_MAIN && ui.countdown_active) {
                 if (ui.countdown_secs <= 1U) {
                     ui.countdown_active = FALSE;
                     ui.countdown_secs = 0;
@@ -904,9 +910,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
             touch_down_card = hit;
             /* Touch pauses countdown only when hitting a valid interactive card/button. */
             if (hit >= 0) {
+                ui.press_x = ev.touch_x;
+                ui.press_y = ev.touch_y;
+                ui.press_frame = 0;
                 if (ui.countdown_active) {
                     ui.countdown_active = FALSE;
-                    if (hit != 0) sheng_ui_draw_timer(&gfx, &ui);
+                    sheng_ui_draw_timer(&gfx, &ui);
                 }
                 touch_feedback(&gfx, &ui, (INT32)hit);
                 if (ui.status_msg[0] != '\0') {

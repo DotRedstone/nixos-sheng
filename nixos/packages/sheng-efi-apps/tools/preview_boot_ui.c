@@ -224,12 +224,18 @@ int main(int argc, char **argv)
     rc |= compare_full(&hfb, &gfx, &ui);
 
     ui.keyboard_focus = FALSE;
+    sheng_ui_draw_focus(&gfx, &ui, 1);
     ui.pressed_card = 1;
-    sheng_ui_draw_card(&gfx, &ui, 1);
+    SHENG_RECT touch = ui.card_rects[1];
+    ui.press_x = touch.x+touch.w/2;
+    ui.press_y = touch.y+touch.h/2;
+    for (ui.press_frame = 0; ui.press_frame <= SHENG_UI_TOUCH_LAST_FRAME; ui.press_frame++) {
+        sheng_ui_draw_touch(&gfx, &ui, 1);
+        rc |= compare_full(&hfb, &gfx, &ui);
+    }
     if (argc > 7) rc |= write_ppm(argv[7], &hfb);
-    rc |= compare_full(&hfb, &gfx, &ui);
     ui.pressed_card = -1;
-    sheng_ui_draw_card(&gfx, &ui, 1);
+    sheng_ui_draw_touch(&gfx, &ui, 1);
     rc |= compare_full(&hfb, &gfx, &ui);
 
     /* 3. Generations subpage: Generation 41 selected, Generation 42 marked as the default. */
