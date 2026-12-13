@@ -169,6 +169,8 @@ int main(int argc, char **argv)
     if (!W || W > 8192 || !H || H > 8192) return 1;
     HOST_FB hfb;
     SHENG_BLS_CATALOG cat;
+    SHENG_BLS_ENTRY debian;
+    SHENG_BLS_DISCOVERY show_debian = {&debian, 1, 0};
     SHENG_UI_STATE ui;
     SHENG_GFX gfx;
     UINT32 scratch_px;
@@ -185,6 +187,12 @@ int main(int argc, char **argv)
         populate_long_catalog(&cat);
     } else {
         populate_sample_catalog(&cat);
+    }
+    const char *scenario = argc > 6 ? argv[6] : "";
+    if (!strcmp(scenario, "--multiboot") || !strcmp(scenario, "--debian-android")) {
+        const char entry[] = "title Debian\narchitecture aa64\nlinux /EFI/Debian/linux\n";
+        if (!strcmp(scenario, "--debian-android")) sheng_bls_catalog_init(&cat);
+        show_debian.count = sheng_bls_parse_entry_buf(&debian, "debian-13.conf", entry, sizeof(entry)-1);
     }
     memset(&ui, 0, sizeof(ui));
     sheng_ui_compute_layout(&ui, W, H);
@@ -210,9 +218,12 @@ int main(int argc, char **argv)
     ui.countdown_active = TRUE;
     ui.countdown_secs = 3U;
     ui.nested_mode = FALSE;
+    cat.android_a_configured = TRUE;
+    sheng_ui_set_systems(&ui, &cat, &show_debian);
     sheng_ui_build_cards(&ui, &cat);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(main_ppm, &hfb);
+    if (show_debian.count) goto finish;
 
     /* 用事件循环的局部路径分别复现倒计时、实体键焦点和触屏按压。 */
     ui.countdown_active = FALSE;
@@ -251,6 +262,7 @@ int main(int argc, char **argv)
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(gen_ppm, &hfb);
 
+finish:
     free(gfx.surface.pixels);
     free(hfb.fb);
     return rc;

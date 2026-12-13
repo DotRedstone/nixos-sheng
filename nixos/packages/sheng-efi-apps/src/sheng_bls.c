@@ -4,6 +4,8 @@
  */
 #include "sheng_bls.h"
 
+#define BLS_TEXT_CAP 2048U
+
 /* [Small Freestanding String Helpers] */
 static char ascii_lower(char c)
 {
@@ -53,6 +55,15 @@ static BOOLEAN str_ieq(const char *a, const char *b)
         b++;
     }
     return (*a == '\0' && *b == '\0') ? TRUE : FALSE;
+}
+
+static BOOLEAN str_eq(const char *a, const char *b)
+{
+    while (*a && *a == *b) {
+        a++;
+        b++;
+    }
+    return *a == *b;
 }
 
 static BOOLEAN str_istarts_with(const char *s, const char *prefix)
@@ -163,6 +174,13 @@ static BOOLEAN is_id(const char *s)
     return TRUE;
 }
 
+static BOOLEAN is_nixos_id(const char *filename, const char *sort_key)
+{
+    return str_istarts_with(filename, "nixos-sheng-") ||
+           str_istarts_with(filename, "nixos-generation-") ||
+           str_ieq(sort_key, "nixos-sheng") || str_ieq(sort_key, "nixos-sheng-generation");
+}
+
 static BOOLEAN contains_nul(const char *s, UINTN len)
 {
     for (UINTN i = 0; i < len; i++) {
@@ -231,6 +249,7 @@ VOID sheng_bls_catalog_init(SHENG_BLS_CATALOG *cat)
     cat->nixos_count = 0;
     cat->default_nixos_idx = -1;
     cat->esp_ok = FALSE;
+    cat->android_a_configured = FALSE;
     cat->default_conflict = FALSE;
     cat->nixos_total = 0;
     cat->other_total = 0;
@@ -243,6 +262,7 @@ VOID sheng_bls_catalog_init(SHENG_BLS_CATALOG *cat)
         cat->nixos_entries[i].sort_key[0] = '\0';
         cat->nixos_entries[i].efi_path[0] = '\0';
         cat->nixos_entries[i].is_nixos = FALSE;
+        cat->nixos_entries[i].is_linux = FALSE;
         cat->nixos_entries[i].is_default = FALSE;
         cat->nixos_entries[i].has_gen_num = FALSE;
         cat->nixos_entries[i].gen_num = 0;
@@ -312,6 +332,7 @@ BOOLEAN sheng_bls_parse_entry_buf(
     out->sort_key[0] = '\0';
     out->efi_path[0] = '\0';
     out->is_nixos = FALSE;
+    out->is_linux = FALSE;
     out->is_default = FALSE;
     out->has_gen_num = FALSE;
     out->gen_num = 0;
@@ -374,11 +395,8 @@ BOOLEAN sheng_bls_parse_entry_buf(
         str_copy(out->title, sizeof(out->title), filename);
     }
 
-    out->is_nixos = has_linux && arch_ok &&
-        (str_istarts_with(filename, "nixos-sheng-") ||
-         str_istarts_with(filename, "nixos-generation-") ||
-         str_ieq(out->sort_key, "nixos-sheng") ||
-         str_ieq(out->sort_key, "nixos-sheng-generation"));
+    out->is_linux = has_linux && arch_ok;
+    out->is_nixos = out->is_linux && is_nixos_id(filename, out->sort_key);
 
     static const char sheng_generation[] = "nixos-sheng-generation-";
     static const char nixos_generation[] = "nixos-generation-";
@@ -422,6 +440,12 @@ SHENG_BLS_SYSTEM_ID sheng_bls_system_id(const SHENG_BLS_ENTRY *entry)
     return (SHENG_BLS_SYSTEM_ID){SHENG_BLS_SYSTEM_ENTRY_ID, entry->filename};
 }
 
+BOOLEAN sheng_bls_same_system(const SHENG_BLS_ENTRY *a, const SHENG_BLS_ENTRY *b)
+{
+    SHENG_BLS_SYSTEM_ID left = sheng_bls_system_id(a), right = sheng_bls_system_id(b);
+    return left.kind == right.kind && str_ieq(left.id, right.id);
+}
+
 /* [Bounded Catalog Ordering & Default] */
 typedef BOOLEAN (*ENTRY_ORDER)(const SHENG_BLS_ENTRY *, const SHENG_BLS_ENTRY *);
 
@@ -454,6 +478,7 @@ static BOOLEAN discovery_comes_before(const SHENG_BLS_ENTRY *a, const SHENG_BLS_
         return aa.kind < bb.kind;
     }
     INT32 cmp = str_icmp(aa.id, bb.id);
+    if (!cmp && a->is_linux != b->is_linux) return a->is_linux;
     return cmp != 0 ? cmp < 0 : version_comes_before(a, b);
 }
 
@@ -567,7 +592,7 @@ static EFI_STATUS read_small_file(
 }
 
 /* EFI_NOT_FOUND 表示无需解析的目录项，其他错误表示扫描不完整。 */
-static EFI_STATUS read_entry_id(EFI_FILE_INFO *info, UINTN size, char *id, UINTN cap)
+static EFI_STATUS read_entry_name(const EFI_FILE_INFO *info, UINTN size, UINTN *name_len)
 {
     const UINTN offset = __builtin_offsetof(EFI_FILE_INFO, FileName);
     if (size < offset + sizeof(CHAR16) || info->Size > size ||
@@ -593,9 +618,21 @@ static EFI_STATUS read_entry_id(EFI_FILE_INFO *info, UINTN size, char *id, UINTN
             return EFI_NOT_FOUND;
         }
     }
+    *name_len = len;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS read_entry_id(EFI_FILE_INFO *info, UINTN size, char *id, UINTN cap)
+{
+    UINTN len;
+    EFI_STATUS status = read_entry_name(info, size, &len);
+    if (EFI_ERROR(status)) {
+        return status;
+    }
     if (len >= cap) {
         return EFI_UNSUPPORTED;
     }
+    const CHAR16 *name = info->FileName;
     for (UINTN i = 0; i < len; i++) {
         if (name[i] >= 0x80U || !is_id_char((char)name[i])) {
             return EFI_UNSUPPORTED;
@@ -649,6 +686,7 @@ static VOID scan_entries(EFI_FILE_PROTOCOL *dir, SHENG_BLS_CATALOG *cat,
             cat->skipped_count++;
             cat->default_conflict |= rank != 0;
         } else if (!entry.is_nixos) {
+            entry.is_default = str_ieq(cat->default_entry, filename);
             cat->other_total++;
             cat->default_conflict |= rank != 0;
             if (discovery && discovery->entries && discovery->capacity) {
@@ -698,7 +736,7 @@ EFI_STATUS sheng_bls_load_catalog_from_esp(
     EFI_FILE_PROTOCOL *loader_dir = NULL;
     EFI_FILE_PROTOCOL *entries_dir = NULL;
     EFI_STATUS status;
-    char text_buf[2048];
+    char text_buf[BLS_TEXT_CAP];
     UINTN text_len;
 
     if (discovery) {
@@ -727,6 +765,17 @@ EFI_STATUS sheng_bls_load_catalog_from_esp(
     }
 
     cat->esp_ok = TRUE;
+    if (discovery) {
+        EFI_FILE_PROTOCOL *android = NULL;
+        status = root->Open(root, &android, (CHAR16 *)L"\\SHENG\\ANDROID.ENV", EFI_FILE_MODE_READ, 0);
+        if (!EFI_ERROR(status) && android && android->Close) {
+            UINT8 byte;
+            UINTN length = 1;
+            cat->android_a_configured = android->Read &&
+                !EFI_ERROR(android->Read(android, &length, &byte)) && length == 1;
+            android->Close(android);
+        }
+    }
 
     status = root->Open(root, &loader_dir, (CHAR16 *)L"loader", EFI_FILE_MODE_READ, 0);
     if (EFI_ERROR(status) || !loader_dir || !loader_dir->Open || !loader_dir->Close) {
@@ -766,4 +815,301 @@ EFI_STATUS sheng_bls_load_from_esp(EFI_BOOT_SERVICES *bs, EFI_HANDLE device_hand
                                    SHENG_BLS_CATALOG *cat)
 {
     return sheng_bls_load_catalog_from_esp(bs, device_handle, cat, NULL);
+}
+
+/* 启动检查重新扫描完整目录，显示采样不能证明 ID 唯一。 */
+static EFI_STATUS find_linux_entry(EFI_FILE_PROTOCOL *dir, const char *id, CHAR16 *filename)
+{
+    UINT64 storage[75];
+    UINTN stem_len = str_len(id) - 5U;
+    BOOLEAN found = FALSE;
+
+    for (UINT32 i = 0; i <= 4096U; i++) {
+        UINTN size = sizeof(storage);
+        EFI_STATUS status = dir->Read(dir, &size, storage);
+        if (EFI_ERROR(status)) {
+            return status;
+        }
+        if (!size) {
+            return found ? EFI_SUCCESS : EFI_NOT_FOUND;
+        }
+        if (size > sizeof(storage) || i == 4096U) {
+            return EFI_BAD_BUFFER_SIZE;
+        }
+
+        const EFI_FILE_INFO *info = (const EFI_FILE_INFO *)storage;
+        UINTN len;
+        status = read_entry_name(info, size, &len);
+        if (status == EFI_NOT_FOUND) {
+            continue;
+        }
+        if (EFI_ERROR(status)) {
+            return status;
+        }
+        UINTN j = 0;
+        while (j < len && id[j] && info->FileName[j] < 0x80U &&
+               ascii_lower((char)info->FileName[j]) == ascii_lower(id[j])) {
+            j++;
+        }
+        /* systemd-boot 会去除计数后缀；所有可能冲突的变体均交给标准菜单。 */
+        if (j == stem_len && info->FileName[j] == '+') {
+            return EFI_ACCESS_DENIED;
+        }
+        if (j == len && !id[j]) {
+            if (found) {
+                return EFI_ACCESS_DENIED;
+            }
+            found = TRUE;
+            for (UINTN k = 0; k <= len; k++) {
+                filename[k] = info->FileName[k];
+            }
+        }
+    }
+    return EFI_BAD_BUFFER_SIZE;
+}
+
+static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path,
+                                    EFI_FILE_PROTOCOL **out, UINT64 *size)
+{
+    EFI_FILE_PROTOCOL *file = NULL;
+    UINT64 storage[75];
+    UINTN info_size = sizeof(storage);
+    EFI_STATUS status = dir->Open(dir, &file, path, EFI_FILE_MODE_READ, 0);
+    if (EFI_ERROR(status) || !file) {
+        return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
+    }
+    if (!file->Read || !file->GetInfo || !file->Close) {
+        status = EFI_UNSUPPORTED;
+    } else {
+        status = file->GetInfo(file, &EFI_FILE_INFO_GUID, &info_size, storage);
+        if (!EFI_ERROR(status)) {
+            const EFI_FILE_INFO *info = (const EFI_FILE_INFO *)storage;
+            if (info_size < __builtin_offsetof(EFI_FILE_INFO, FileName) ||
+                info_size > sizeof(storage) || info->Size > info_size ||
+                info->Size < __builtin_offsetof(EFI_FILE_INFO, FileName) ||
+                !info->FileSize || (info->Attribute & EFI_FILE_DIRECTORY)) {
+                status = EFI_LOAD_ERROR;
+            } else {
+                *out = file;
+                *size = info->FileSize;
+                return EFI_SUCCESS;
+            }
+        }
+    }
+    if (file->Close) {
+        (VOID)file->Close(file);
+    }
+    return status;
+}
+
+static EFI_STATUS read_exact(EFI_FILE_PROTOCOL *file, VOID *buf, UINTN bytes)
+{
+    UINTN actual = bytes;
+    EFI_STATUS status = file->Read(file, &actual, buf);
+    return EFI_ERROR(status) ? status : actual == bytes ? EFI_SUCCESS : EFI_DEVICE_ERROR;
+}
+
+static UINT32 read_u32_le(const UINT8 *p)
+{
+    return (UINT32)p[0] | (UINT32)p[1] << 8 | (UINT32)p[2] << 16 | (UINT32)p[3] << 24;
+}
+
+static EFI_STATUS check_arm64_linux(EFI_FILE_PROTOCOL *file, UINT64 size)
+{
+    UINT8 image[64], pe[94];
+    EFI_STATUS status = read_exact(file, image, sizeof(image));
+    if (EFI_ERROR(status)) {
+        return status;
+    }
+    UINT32 offset = read_u32_le(image + 60);
+    /* ARM64 Image 文件头与 EFI 应用 PE 头均需存在，排除普通 AA64 EFI 应用。 */
+    if (image[0] != 'M' || image[1] != 'Z' || read_u32_le(image + 56) != 0x644d5241U ||
+        offset < sizeof(image) || (UINT64)offset + sizeof(pe) > size || !file->SetPosition) {
+        return EFI_LOAD_ERROR;
+    }
+    status = file->SetPosition(file, offset);
+    if (!EFI_ERROR(status)) {
+        status = read_exact(file, pe, sizeof(pe));
+    }
+    if (EFI_ERROR(status)) {
+        return status;
+    }
+    UINTN opt_size = pe[20] | (UINTN)pe[21] << 8;
+    if (read_u32_le(pe) != 0x4550U || pe[4] != 0x64 || pe[5] != 0xaa ||
+        !(pe[6] | pe[7]) || opt_size < 70U || (UINT64)offset + 24U + opt_size > size ||
+        pe[24] != 0x0b || pe[25] != 0x02 || !read_u32_le(pe + 40) ||
+        pe[92] != 10 || pe[93] != 0) {
+        return EFI_LOAD_ERROR;
+    }
+    return EFI_SUCCESS;
+}
+
+typedef enum { LINUX_IMAGE, LINUX_INITRD, LINUX_DTB } LINUX_PAYLOAD;
+
+static EFI_STATUS check_linux_payload(EFI_FILE_PROTOCOL *root, const char *value,
+                                      UINTN len, LINUX_PAYLOAD kind)
+{
+    EFI_FILE_PROTOCOL *file = NULL;
+    CHAR16 path[256];
+    UINT64 size;
+    if (len < 2 || len >= sizeof(path) / sizeof(path[0]) || value[0] != '/') {
+        return EFI_INVALID_PARAMETER;
+    }
+    /* FAT 会折叠结尾的点，也支持短文件名别名；载荷只接受规范的绝对路径。 */
+    for (UINTN i = 0; i < len; i++) {
+        char c = value[i];
+        if (c == '/') {
+            if (value[i + 1] == '/' || value[i + 1] == '\0' || (i && value[i - 1] == '.')) {
+                return EFI_INVALID_PARAMETER;
+            }
+            path[i] = '\\';
+        } else if (is_id_char(c) || c == '+') {
+            path[i] = (CHAR16)c;
+        } else {
+            return EFI_INVALID_PARAMETER;
+        }
+    }
+    if (value[len - 1] == '.') {
+        return EFI_INVALID_PARAMETER;
+    }
+    path[len] = 0;
+
+    EFI_STATUS status = open_regular_file(root, path, &file, &size);
+    if (EFI_ERROR(status)) {
+        return status;
+    }
+    if (kind == LINUX_IMAGE) {
+        status = check_arm64_linux(file, size);
+    } else {
+        UINT8 header[40];
+        status = read_exact(file, header, kind == LINUX_DTB ? sizeof(header) : 1);
+        if (!EFI_ERROR(status) && kind == LINUX_DTB) {
+            UINT32 total = (UINT32)header[4] << 24 | (UINT32)header[5] << 16 |
+                           (UINT32)header[6] << 8 | header[7];
+            if (read_u32_le(header) != 0xedfe0dd0U || total < sizeof(header) || total > size) {
+                status = EFI_LOAD_ERROR;
+            }
+        }
+    }
+    (VOID)file->Close(file);
+    return status;
+}
+
+static EFI_STATUS check_linux_config(EFI_FILE_PROTOCOL *root, const char *text, UINTN len,
+                                     const char *id)
+{
+    enum {
+        TITLE = 1U << 0, VERSION = 1U << 1, ARCH = 1U << 2, IMAGE = 1U << 3,
+        INITRD = 1U << 4, DTB = 1U << 5, OPTIONS = 1U << 6,
+        SORT_KEY = 1U << 7, MACHINE_ID = 1U << 8,
+    };
+    const UINT32 required = TITLE | VERSION | ARCH | IMAGE | INITRD | DTB | OPTIONS;
+    UINT32 seen = 0;
+    UINTN pos = 0;
+
+    while (pos < len) {
+        UINTN start = pos;
+        while (pos < len && text[pos] != '\n') {
+            UINT8 c = (UINT8)text[pos];
+            if ((c < ' ' && c != '\t' && !(c == '\r' && pos + 1 < len && text[pos + 1] == '\n')) ||
+                c >= 127) {
+                return EFI_INVALID_PARAMETER;
+            }
+            pos++;
+        }
+        UINTN end = pos;
+        pos += pos < len;
+        while (start < end && is_space(text[start])) {
+            start++;
+        }
+        if (start == end || text[start] == '#') {
+            continue;
+        }
+        char key[32], val[256];
+        UINTN val_len;
+        if (!split_kv_line(text + start, end - start, key, sizeof(key),
+                           val, sizeof(val), &val_len) || !val_len) {
+            return EFI_INVALID_PARAMETER;
+        }
+
+        UINT32 field = 0;
+        static const char *const keys[] = {
+            "title", "version", "architecture", "linux", "initrd", "devicetree",
+            "options", "sort-key", "machine-id",
+        };
+        for (UINTN i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
+            if (str_eq(key, keys[i])) {
+                field = 1U << i;
+                break;
+            }
+        }
+        if (!field || (seen & field & ~(INITRD | OPTIONS))) {
+            return EFI_INVALID_PARAMETER;
+        }
+        seen |= field;
+        if ((field == ARCH && (val_len != 4 || !str_ieq(val, "aa64"))) ||
+            (field == SORT_KEY && (val_len >= sizeof(((SHENG_BLS_ENTRY *)0)->sort_key) ||
+                                   !is_id(val) || is_nixos_id(id, val)))) {
+            return EFI_UNSUPPORTED;
+        }
+        if (field & (IMAGE | INITRD | DTB)) {
+            LINUX_PAYLOAD kind = field == IMAGE ? LINUX_IMAGE : field == INITRD ? LINUX_INITRD : LINUX_DTB;
+            EFI_STATUS status = check_linux_payload(root, val, val_len, kind);
+            if (EFI_ERROR(status)) {
+                return status;
+            }
+        }
+    }
+    return (seen & required) == required ? EFI_SUCCESS : EFI_INVALID_PARAMETER;
+}
+
+EFI_STATUS sheng_bls_check_linux_entry(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, const char *id)
+{
+    UINTN len = 0;
+    if (!bs || !bs->HandleProtocol || !device || !id) {
+        return EFI_INVALID_PARAMETER;
+    }
+    while (len < SHENG_BLS_ID_CAP && is_id_char(id[len])) {
+        len++;
+    }
+    if (len <= 5 || len == SHENG_BLS_ID_CAP || id[len] ||
+        id[0] == '.' || !str_iends_with(id, ".conf") || str_istarts_with(id, "auto-") ||
+        is_nixos_id(id, "") || str_ieq(id, "sheng-boot-ui.conf")) {
+        return EFI_INVALID_PARAMETER;
+    }
+
+    EFI_SIMPLE_FILE_SYSTEM_PROTOCOL *fs = NULL;
+    EFI_FILE_PROTOCOL *root = NULL, *dir = NULL, *file = NULL;
+    CHAR16 filename[SHENG_BLS_ID_CAP];
+    char text[BLS_TEXT_CAP];
+    UINT64 text_size;
+    EFI_STATUS status = bs->HandleProtocol(device, &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID, (VOID **)&fs);
+    if (EFI_ERROR(status) || !fs || !fs->OpenVolume) {
+        return EFI_ERROR(status) ? status : EFI_UNSUPPORTED;
+    }
+    status = fs->OpenVolume(fs, &root);
+    if (EFI_ERROR(status) || !root || !root->Close) {
+        return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
+    }
+    status = root->Open ? root->Open(root, &dir, (CHAR16 *)L"\\loader\\entries", EFI_FILE_MODE_READ, 0)
+                        : EFI_UNSUPPORTED;
+    if (!EFI_ERROR(status)) {
+        status = dir && dir->Open && dir->Read && dir->Close
+            ? find_linux_entry(dir, id, filename) : EFI_DEVICE_ERROR;
+    }
+    if (!EFI_ERROR(status)) {
+        status = open_regular_file(dir, filename, &file, &text_size);
+    }
+    if (!EFI_ERROR(status)) {
+        status = text_size >= sizeof(text) ? EFI_BAD_BUFFER_SIZE : read_exact(file, text, (UINTN)text_size);
+        (VOID)file->Close(file);
+    }
+    if (!EFI_ERROR(status)) {
+        status = check_linux_config(root, text, (UINTN)text_size, id);
+    }
+    if (dir && dir->Close) {
+        (VOID)dir->Close(dir);
+    }
+    (VOID)root->Close(root);
+    return status;
 }

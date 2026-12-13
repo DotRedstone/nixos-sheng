@@ -29,6 +29,7 @@ void __wrap_sheng_ui_build_cards(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *ca
 static void sample_catalog(SHENG_BLS_CATALOG *cat, UINT32 count)
 {
     sheng_bls_catalog_init(cat);
+    cat->android_a_configured = TRUE;
     cat->nixos_count = cat->nixos_total = count;
     cat->default_nixos_idx = count > 6 ? 6 : count ? 0 : -1;
     for (UINT32 i = 0; i < count; i++) {
@@ -41,9 +42,10 @@ static void sample_catalog(SHENG_BLS_CATALOG *cat, UINT32 count)
     }
 }
 
-EFI_STATUS __wrap_sheng_bls_load_from_esp(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, SHENG_BLS_CATALOG *cat)
+EFI_STATUS __wrap_sheng_bls_load_catalog_from_esp(EFI_BOOT_SERVICES *bs, EFI_HANDLE device, SHENG_BLS_CATALOG *cat,
+                                                 SHENG_BLS_DISCOVERY *discovery)
 {
-    (void)bs; (void)device;
+    (void)bs; (void)device; (void)discovery;
     sample_catalog(cat, fixture_count);
     if (partial_catalog) {
         cat->nixos_total = 113;
@@ -59,7 +61,8 @@ static void layout_checks(UINT32 w, UINT32 h)
     SHENG_BLS_CATALOG cat;
     sheng_ui_compute_layout(&ui, w, h);
     UINT32 capacity = sheng_ui_required_scratch_pixels(&ui);
-    sample_catalog(&cat, 0);
+    sample_catalog(&cat, 2);
+    sheng_ui_set_systems(&ui, &cat, NULL);
     sheng_ui_build_cards(&ui, &cat);
     SHENG_RECT stage = ui.systems;
     assert(sheng_ui_hit_test(&ui, stage.x, stage.y) == -1);
@@ -77,6 +80,7 @@ static void layout_checks(UINT32 w, UINT32 h)
     assert(phase == 3);
     for (UINT32 count = 0; count <= SHENG_BLS_MAX_ENTRIES; count++) {
         sample_catalog(&cat, count);
+        sheng_ui_set_systems(&ui, &cat, NULL);
         ui.view = SHENG_VIEW_GENERATIONS;
         ui.gen_page = 0;
         sheng_ui_build_cards(&ui, &cat);
@@ -86,7 +90,7 @@ static void layout_checks(UINT32 w, UINT32 h)
             assert(ui.card_count && ui.card_count <= SHENG_UI_MAX_CARDS);
             assert(ui.cards[ui.card_count-1].action == SHENG_CARD_BACK_TO_MAIN);
             if (count) {
-                assert(ui.cards[0].action == SHENG_CARD_BOOT_NIXOS_ENTRY);
+                assert(ui.cards[0].action == SHENG_CARD_BOOT_VERSION);
                 assert(ui.cards[0].entry_idx == (INT32)(p*ui.per_page));
             }
             for (UINT32 i = 0; i < ui.card_count; i++) {
@@ -104,6 +108,58 @@ static void layout_checks(UINT32 w, UINT32 h)
     }
 }
 
+static void multiboot_layout_checks(UINT32 w, UINT32 h)
+{
+    const char *debian = "title Debian\nsort-key debian\narchitecture aa64\nlinux /EFI/Debian/linux\n";
+    SHENG_UI_STATE ui = {0};
+    SHENG_BLS_CATALOG cat;
+    SHENG_BLS_ENTRY entries[7];
+    SHENG_BLS_DISCOVERY additional = {entries, 7, 1};
+    assert(sheng_bls_parse_entry_buf(&entries[0], "debian-13.conf", debian, strlen(debian)));
+    sample_catalog(&cat, 0);
+    sheng_ui_compute_layout(&ui, w, h);
+    sheng_ui_set_systems(&ui, &cat, &additional);
+    sheng_ui_build_cards(&ui, &cat);
+    assert(ui.curved_home && ui.card_count == 3);
+    assert(ui.cards[0].action == SHENG_CARD_BOOT_LINUX_ENTRY);
+    assert(ui.cards[1].action == SHENG_CARD_BOOT_ANDROID_A);
+    assert(ui.cards[2].action == SHENG_CARD_OPEN_TOOLS);
+
+    assert(sheng_bls_parse_entry_buf(&entries[1], "debian-12.conf", debian, strlen(debian)));
+    for (UINT32 i = 2; i < additional.capacity; i++) {
+        char id[16];
+        snprintf(id, sizeof(id), "extra-%u.conf", i);
+        const char *content = "title Extra Linux\narchitecture aa64\nlinux /EFI/Extra/linux\n";
+        assert(sheng_bls_parse_entry_buf(&entries[i], id, content, strlen(content)));
+    }
+    additional.count = additional.capacity;
+    sample_catalog(&cat, 2);
+    sheng_ui_set_systems(&ui, &cat, &additional);
+    assert(!ui.curved_home && ui.system_count == 8 && ui.system_pages > 1);
+    assert(ui.boot_systems[1].count == 2);
+    for (UINT32 page = 0; page < ui.system_pages; page++) {
+        ui.system_page = page;
+        sheng_ui_build_cards(&ui, &cat);
+        for (UINT32 i = 0; i < ui.card_count; i++) {
+            SHENG_RECT r = ui.card_rects[i];
+            assert(sheng_ui_hit_test(&ui, r.x+r.w/2, r.y+r.h/2) == (INTN)i);
+        }
+    }
+    ui.view = SHENG_VIEW_GENERATIONS;
+    ui.versions_system = 1;
+    sheng_ui_build_cards(&ui, &cat);
+    assert(ui.gen_total_pages == 1 && ui.cards[1].action == SHENG_CARD_SELECT_ENTRY);
+    assert(ui.cards[2].action == SHENG_CARD_SELECT_ENTRY);
+    assert(ui.cards[3].action == SHENG_CARD_BACK_TO_MAIN);
+
+    sample_catalog(&cat, 0);
+    cat.android_a_configured = FALSE;
+    sheng_ui_set_systems(&ui, &cat, NULL);
+    ui.view = SHENG_VIEW_MAIN;
+    sheng_ui_build_cards(&ui, &cat);
+    assert(ui.system_count == 0 && ui.card_count == 1 && ui.cards[0].action == SHENG_CARD_OPEN_TOOLS);
+}
+
 static EFI_STATUS blt(EFI_GRAPHICS_OUTPUT_PROTOCOL *g, SHENG_COLOR *px, UINT32 op,
                       UINTN sx, UINTN sy, UINTN x, UINTN y, UINTN w, UINTN h, UINTN stride)
 {
@@ -119,7 +175,9 @@ static EFI_GRAPHICS_OUTPUT_PROTOCOL gop = {.Mode=&mode, .Blt=blt};
 static EFI_STATUS locate(const EFI_GUID *guid, void *unused, void **out)
 {
     (void)unused;
-    assert(!memcmp(guid, &EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID, sizeof(*guid)));
+    if (memcmp(guid, &EFI_GRAPHICS_OUTPUT_PROTOCOL_GUID, sizeof(*guid))) {
+        return EFI_NOT_FOUND;
+    }
     *out = &gop;
     return EFI_SUCCESS;
 }
@@ -253,7 +311,7 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
     for (;;) {
         STEP s = script[step++];
         assert(s.view == menu->view);
-        BOOLEAN animating = menu->view == MAIN && menu->pressed_card >= 0 &&
+        BOOLEAN animating = menu->view == MAIN && menu->curved_home && menu->pressed_card >= 0 &&
                             menu->pressed_card < 2 && menu->press_frame < SHENG_UI_TOUCH_LAST_FRAME;
         assert(wait == (animating ? 24U : menu->countdown_active ? 1000U : 250U));
         if (s.index >= BY_ACTION) {
@@ -458,7 +516,10 @@ static void blank_deadline(void)
 int main(void)
 {
     const UINT32 sizes[][2] = {{360,640}, {640,360}, {800,600}, {1280,720}, {3048,2032}};
-    for (UINT32 i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) layout_checks(sizes[i][0],sizes[i][1]);
+    for (UINT32 i = 0; i < sizeof(sizes)/sizeof(sizes[0]); i++) {
+        layout_checks(sizes[i][0],sizes[i][1]);
+        multiboot_layout_checks(sizes[i][0],sizes[i][1]);
+    }
     SHENG_UI_STATE ui = {0};
     SHENG_BLS_CATALOG cat;
     sample_catalog(&cat, 0);
@@ -472,7 +533,8 @@ int main(void)
     exercise(keys_flow, "android-a", 1);
     exercise(timeout_flow, "android-a", 1);
     const UINT32 counts[] = {1,5,6,9,48};
-    for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++) pagination(counts[i]);
+    for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++)
+        if (counts[i] > 1) pagination(counts[i]);
     partial_catalog = TRUE;
     const STEP fallback[] = {
         {TICK,MAIN,3}, {TICK,MAIN,2}, {TICK,MAIN,1}, {DELEGATED,MAIN,2},

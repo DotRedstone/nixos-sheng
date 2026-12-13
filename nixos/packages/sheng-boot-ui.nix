@@ -38,15 +38,15 @@ mkShengEfiApp {
     flags=(-std=c11 -O2 -Wall -Wextra -Werror -fshort-wchar -fno-builtin
            "-I$work/gen-include" "-I$srcdir/include")
     painters=("$srcdir"/src/{sheng_ui,sheng_gfx,sheng_bls}.c)
+    boot=("$srcdir"/src/{sheng_input,sheng_boot_ui}.c)
     "$hostcc" "''${flags[@]}" "$srcdir/tools/preview_boot_ui.c" "''${painters[@]}" -o "$work/preview"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm" 640 360 --long-catalog
-    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_boot_ui.c" "''${painters[@]}" \
-      "$srcdir"/src/{sheng_input,sheng_boot_ui}.c \
-      -Wl,--wrap=sheng_input_wait_ex,--wrap=sheng_ui_build_cards,--wrap=sheng_bls_load_from_esp \
+    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_boot_ui.c" "''${painters[@]}" "''${boot[@]}" \
+      -Wl,--wrap=sheng_input_wait_ex,--wrap=sheng_ui_build_cards,--wrap=sheng_bls_load_catalog_from_esp \
       -o "$work/input-check"
     "$work/input-check"
-    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_bls_catalog.c" "$srcdir/src/sheng_bls.c" -o "$work/bls-check"
+    "$hostcc" "''${flags[@]}" "$srcdir/tools/test_bls_catalog.c" "''${painters[@]}" "''${boot[@]}" -o "$work/bls-check"
     "$work/bls-check"
 
     # Assert zero FP/NEON instructions in generated AArch64 disassembly.

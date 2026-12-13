@@ -59,9 +59,6 @@ def bake_fonts(ttc_path: Path):
         cap_height = max(1, ascent - cap_top)
 
         for ch in chars:
-            if bank_name == "POSTER" and ch not in "NixOSAndroid":
-                glyphs.append((0, 0, 0, 0, 0, 0))
-                continue
             advance = max(1, int(round(font.getlength(ch))))
             mask, offset = font.getmask2(ch, mode="L")
             gw, gh = mask.size

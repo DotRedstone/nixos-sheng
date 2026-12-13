@@ -16,6 +16,7 @@
 #include "efi_min.h"
 #include "sheng_input.h"
 #include "sheng_bls.h"
+#include "sheng_boot.h"
 #include "sheng_gfx.h"
 #include "sheng_ui.h"
 
@@ -45,6 +46,14 @@ void *memset(void *dst, int val, UINTN n)
 static const UINT8 NEXT_ENV_ANDROID_A[] = "sheng_next=android-a\n";
 _Static_assert(sizeof(NEXT_ENV_ANDROID_A) - 1 == 21,
                "NEXT.ENV payload must be exact 21-byte 'sheng_next=android-a\\n'");
+
+static const EFI_GUID linux_handoff_guard = {
+    0xbc2f1816U, 0x0579U, 0x4adaU, {0xaeU, 0x09U, 0x95U, 0x8eU, 0x18U, 0x5fU, 0xb8U, 0x3aU},
+};
+static const EFI_GUID efi_global_variable = {
+    0x8be4df61U, 0x93caU, 0x11d2U, {0xaaU, 0x0dU, 0x00U, 0xe0U, 0x98U, 0x03U, 0x2bU, 0x8cU},
+};
+static const CHAR16 systemd_boot_path[] = L"\\EFI\\BOOT\\BOOTAA64.EFI";
 
 /* [UEFI GOP Blt Backend Callbacks] */
 static VOID gop_commit_rect(
@@ -222,11 +231,11 @@ static EFI_DEVICE_PATH_PROTOCOL *build_file_device_path(
     }
 
     p = (const UINT8 *)dev_dp;
-    while (prefix_len < 4096U) {
+    while (prefix_len <= 4096U - 4U) {
         UINT8 type = p[0];
         UINT8 subtype = p[1];
         UINTN len = (UINTN)p[2] | ((UINTN)p[3] << 8);
-        if (len < 4U) {
+        if (len < 4U || len > 4096U - prefix_len) {
             return NULL;
         }
         if (type == EFI_DP_TYPE_END && subtype == EFI_DP_SUBTYPE_END_ENTIRE) {
@@ -235,7 +244,7 @@ static EFI_DEVICE_PATH_PROTOCOL *build_file_device_path(
         prefix_len += len;
         p += len;
     }
-    if (prefix_len >= 4096U) {
+    if (prefix_len > 4096U - 4U) {
         return NULL;
     }
 
@@ -298,7 +307,7 @@ static EFI_STATUS read_esp_binary(
     VOID *buf = NULL;
     EFI_STATUS status;
 
-    if (!bs || !bs->HandleProtocol || !bs->AllocatePool || !out_buf || !out_size) {
+    if (!bs || !bs->HandleProtocol || !bs->AllocatePool || !bs->FreePool || !out_buf || !out_size) {
         return EFI_INVALID_PARAMETER;
     }
 
@@ -308,17 +317,18 @@ static EFI_STATUS read_esp_binary(
     }
 
     status = sfs->OpenVolume(sfs, &root);
-    if (EFI_ERROR(status) || !root) {
+    if (EFI_ERROR(status) || !root || !root->Close) {
         return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
     }
-
-    status = root->Open(root, &file, (CHAR16 *)rel_path, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status) || !file) {
+    status = root->Open ? root->Open(root, &file, (CHAR16 *)rel_path, EFI_FILE_MODE_READ, 0)
+                        : EFI_UNSUPPORTED;
+    if (EFI_ERROR(status) || !file || !file->Close) {
         root->Close(root);
         return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
     }
 
-    status = file->GetInfo(file, &EFI_FILE_INFO_GUID, &info_sz, info_buf);
+    status = file->GetInfo ? file->GetInfo(file, &EFI_FILE_INFO_GUID, &info_sz, info_buf)
+                           : EFI_UNSUPPORTED;
     if (EFI_ERROR(status)) {
         file->Close(file);
         root->Close(root);
@@ -326,12 +336,14 @@ static EFI_STATUS read_esp_binary(
     }
 
     finfo = (EFI_FILE_INFO *)info_buf;
-    file_size = (UINTN)finfo->FileSize;
-    if (file_size == 0 || file_size > 16U * 1024U * 1024U) {
+    if (info_sz < __builtin_offsetof(EFI_FILE_INFO, FileName) ||
+        (finfo->Attribute & EFI_FILE_DIRECTORY) ||
+        finfo->FileSize == 0 || finfo->FileSize > 16U * 1024U * 1024U) {
         file->Close(file);
         root->Close(root);
         return EFI_BAD_BUFFER_SIZE;
     }
+    file_size = (UINTN)finfo->FileSize;
 
     status = bs->AllocatePool(EfiLoaderData, file_size, &buf);
     if (EFI_ERROR(status) || !buf) {
@@ -340,18 +352,215 @@ static EFI_STATUS read_esp_binary(
         return EFI_OUT_OF_RESOURCES;
     }
 
-    status = file->Read(file, &file_size, buf);
+    UINTN expected_size = file_size;
+    status = file->Read ? file->Read(file, &file_size, buf) : EFI_UNSUPPORTED;
     file->Close(file);
     root->Close(root);
 
-    if (EFI_ERROR(status)) {
+    if (EFI_ERROR(status) || file_size != expected_size) {
         bs->FreePool(buf);
-        return status;
+        return EFI_ERROR(status) ? status : EFI_DEVICE_ERROR;
     }
 
     *out_buf = buf;
     *out_size = file_size;
     return EFI_SUCCESS;
+}
+
+static UINT32 read_le32(const UINT8 *p)
+{
+    return (UINT32)p[0] | (UINT32)p[1] << 8 | (UINT32)p[2] << 16 | (UINT32)p[3] << 24;
+}
+
+static BOOLEAN has_prefix(const UINT8 *data, const char *prefix)
+{
+    for (; *prefix; prefix++, data++) {
+        if (*data != (UINT8)*prefix) {
+            return FALSE;
+        }
+    }
+    return TRUE;
+}
+
+static BOOLEAN is_aa64_systemd_boot(const UINT8 *data, UINTN size)
+{
+    static const char marker[] = "#### LoaderInfo: systemd-boot ";
+    if (size < 64 || !has_prefix(data, "MZ")) {
+        return FALSE;
+    }
+    UINTN pe = read_le32(data + 60);
+    if (pe < 64 || pe > size || size - pe < 94 ||
+        read_le32(data + pe) != 0x4550U || data[pe + 4] != 0x64 || data[pe + 5] != 0xaa ||
+        data[pe + 24] != 0x0b || data[pe + 25] != 0x02 || data[pe + 92] != 10 || data[pe + 93]) {
+        return FALSE;
+    }
+    UINTN count = data[pe + 6] | (UINTN)data[pe + 7] << 8;
+    UINTN opt_size = data[pe + 20] | (UINTN)data[pe + 21] << 8;
+    UINTN offset = pe + 24 + opt_size;
+    if (opt_size < 70 || offset > size || count > (size - offset) / 40U) {
+        return FALSE;
+    }
+    for (UINTN i = 0; i < count; i++) {
+        const UINT8 *section = data + offset + i * 40;
+        if (!has_prefix(section, ".sdmagic")) {
+            continue;
+        }
+        UINTN length = read_le32(section + 16);
+        UINTN start = read_le32(section + 20);
+        return start <= size && length <= size - start && length >= sizeof(marker) - 1 &&
+               has_prefix(data + start, marker);
+    }
+    return FALSE;
+}
+
+EFI_STATUS sheng_boot_linux_once(EFI_SYSTEM_TABLE *st, EFI_HANDLE image,
+                                 const char *selected_id)
+{
+    EFI_BOOT_SERVICES *bs = st ? st->BootServices : NULL;
+    EFI_RUNTIME_SERVICES *rt = st ? st->RuntimeServices : NULL;
+    if (!image || !rt || !rt->GetVariable || !rt->SetVariable ||
+        !bs || !bs->HandleProtocol || !bs->AllocatePool || !bs->FreePool ||
+        !bs->LoadImage || !bs->StartImage || !bs->UnloadImage || !bs->LocateHandleBuffer ||
+        !bs->InstallProtocolInterface || !bs->UninstallProtocolInterface) {
+        return EFI_UNSUPPORTED;
+    }
+
+    UINT8 secure_boot = 0;
+    UINTN size = sizeof(secure_boot);
+    EFI_STATUS status = rt->GetVariable((CHAR16 *)L"SecureBoot", &efi_global_variable,
+                                        NULL, &size, &secure_boot);
+    /* systemd-boot 会在 Secure Boot 下跳过外置 DTB。 */
+    if (status != EFI_NOT_FOUND && (status != EFI_SUCCESS || size != 1 || secure_boot)) {
+        return EFI_SECURITY_VIOLATION;
+    }
+
+    static CHAR16 timeout[] = L"LoaderConfigTimeout";
+    static const CHAR16 hidden_menu[] = L"menu-disabled";
+    CHAR16 current_timeout[sizeof(hidden_menu)/sizeof(hidden_menu[0])];
+    size = sizeof(current_timeout);
+    status = rt->GetVariable(timeout, &EFI_LOADER_GUID, NULL, &size, current_timeout);
+    BOOLEAN set_timeout = status == EFI_NOT_FOUND;
+    if (!set_timeout) {
+        if (status != EFI_SUCCESS || size != sizeof(hidden_menu)) return EFI_ACCESS_DENIED;
+        for (UINTN i = 0; i < sizeof(hidden_menu)/sizeof(hidden_menu[0]); i++) {
+            if (current_timeout[i] != hidden_menu[i]) return EFI_ACCESS_DENIED;
+        }
+    }
+    size = 0;
+    status = rt->GetVariable((CHAR16 *)L"LoaderConfigTimeoutOneShot", &EFI_LOADER_GUID,
+                            NULL, &size, NULL);
+    if (status != EFI_NOT_FOUND) return EFI_ACCESS_DENIED;
+
+    CHAR16 *oneshot = (CHAR16 *)L"LoaderEntryOneShot";
+    size = 0;
+    status = rt->GetVariable(oneshot, &EFI_LOADER_GUID, NULL, &size, NULL);
+    if (status != EFI_NOT_FOUND) {
+        return status == EFI_BUFFER_TOO_SMALL || status == EFI_SUCCESS ? EFI_ACCESS_DENIED : status;
+    }
+    size = 0;
+    status = rt->GetVariable((CHAR16 *)L"LoaderEntrySysFail", &EFI_LOADER_GUID, NULL, &size, NULL);
+    if (status != EFI_NOT_FOUND) {
+        return status == EFI_BUFFER_TOO_SMALL || status == EFI_SUCCESS ? EFI_ACCESS_DENIED : status;
+    }
+
+    EFI_LOADED_IMAGE_PROTOCOL *self = NULL;
+    status = bs->HandleProtocol(image, &EFI_LOADED_IMAGE_PROTOCOL_GUID, (VOID **)&self);
+    if (EFI_ERROR(status) || !self || !self->DeviceHandle) {
+        return EFI_ERROR(status) ? status : EFI_UNSUPPORTED;
+    }
+    EFI_HANDLE device = self->DeviceHandle;
+    EFI_HANDLE *volumes = NULL;
+    UINTN count = 0;
+    status = bs->LocateHandleBuffer(ByProtocol, &EFI_SIMPLE_FILE_SYSTEM_PROTOCOL_GUID,
+                                    NULL, &count, &volumes);
+    if (EFI_ERROR(status)) return status;
+    BOOLEAN single_volume = count == 1 && volumes && volumes[0] == device;
+    if (volumes) bs->FreePool(volumes);
+    if (!single_volume) return EFI_ACCESS_DENIED;
+
+    status = sheng_bls_check_linux_entry(bs, device, selected_id);
+    if (EFI_ERROR(status)) {
+        return status;
+    }
+
+    VOID *buffer = NULL;
+    status = read_esp_binary(bs, device, systemd_boot_path, &buffer, &size);
+    if (EFI_ERROR(status)) {
+        return status;
+    }
+    EFI_DEVICE_PATH_PROTOCOL *dp = NULL;
+    EFI_HANDLE child = NULL;
+    if (!is_aa64_systemd_boot(buffer, size)) {
+        status = EFI_LOAD_ERROR;
+        goto finish;
+    }
+    dp = build_file_device_path(bs, device, systemd_boot_path);
+    if (!dp) {
+        status = EFI_NOT_FOUND;
+        goto finish;
+    }
+    /* 使用已检查的字节与同 ESP 设备路径，禁止失败后尝试其他管理器。 */
+    status = bs->LoadImage(FALSE, image, dp, buffer, size, &child);
+    if (EFI_ERROR(status) || !child) {
+        status = EFI_ERROR(status) ? status : EFI_LOAD_ERROR;
+        goto finish;
+    }
+    EFI_LOADED_IMAGE_PROTOCOL *manager = NULL;
+    status = bs->HandleProtocol(child, &EFI_LOADED_IMAGE_PROTOCOL_GUID, (VOID **)&manager);
+    if (EFI_ERROR(status) || !manager || manager->DeviceHandle != device) {
+        status = EFI_ERROR(status) ? status : EFI_LOAD_ERROR;
+        goto finish;
+    }
+
+    /* 标准引导器可能回到本菜单。守卫只在这次 StartImage 调用期间存在。 */
+    EFI_HANDLE guard_handle = image;
+    status = bs->InstallProtocolInterface(&guard_handle, &linux_handoff_guard, 0, NULL);
+    if (EFI_ERROR(status)) {
+        goto finish;
+    }
+
+    CHAR16 id[SHENG_BLS_ID_CAP];
+    UINTN i = 0;
+    do {
+        id[i] = (CHAR16)(UINT8)selected_id[i];
+    } while (selected_id[i++]);
+    status = rt->SetVariable(oneshot, &EFI_LOADER_GUID,
+                             EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                             i * sizeof(id[0]), id);
+    if (!EFI_ERROR(status)) {
+        if (set_timeout) {
+            status = rt->SetVariable(timeout, &EFI_LOADER_GUID,
+                EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                sizeof(hidden_menu), hidden_menu);
+        }
+        if (!EFI_ERROR(status)) {
+            status = bs->StartImage(child, NULL, NULL);
+            if (!EFI_ERROR(status)) status = EFI_ABORTED;
+        }
+        if (set_timeout) {
+            EFI_STATUS cleared = rt->SetVariable(timeout, &EFI_LOADER_GUID, 0, 0, NULL);
+            if (EFI_ERROR(cleared) && cleared != EFI_NOT_FOUND) status = cleared;
+        }
+    }
+    EFI_STATUS cleanup = rt->SetVariable(oneshot, &EFI_LOADER_GUID, 0, 0, NULL);
+    if (EFI_ERROR(cleanup) && cleanup != EFI_NOT_FOUND) {
+        status = cleanup;
+    }
+    cleanup = bs->UninstallProtocolInterface(guard_handle, &linux_handoff_guard, NULL);
+    if (EFI_ERROR(cleanup)) {
+        status = cleanup;
+    }
+
+finish:
+    if (child) {
+        /* 正常退出的 EFI application 可能已经由固件卸载。 */
+        (VOID)bs->UnloadImage(child);
+    }
+    if (dp) {
+        (VOID)bs->FreePool(dp);
+    }
+    (VOID)bs->FreePool(buffer);
+    return status;
 }
 
 /* [Handoff 1: NixOS via systemd-boot (/EFI/BOOT/BOOTAA64.EFI)] */
@@ -377,7 +586,7 @@ static EFI_STATUS handoff_nixos_entry(
 
     (VOID)set_loader_entry_oneshot(st->RuntimeServices, entry_filename);
 
-    dp = build_file_device_path(bs, self_image->DeviceHandle, L"\\EFI\\BOOT\\BOOTAA64.EFI");
+    dp = build_file_device_path(bs, self_image->DeviceHandle, systemd_boot_path);
     if (!dp) {
         (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
         return EFI_NOT_FOUND;
@@ -386,7 +595,7 @@ static EFI_STATUS handoff_nixos_entry(
     status = bs->LoadImage(TRUE, image_handle, dp, NULL, 0, &child_handle);
     if (EFI_ERROR(status)) {
         if (!EFI_ERROR(read_esp_binary(bs, self_image->DeviceHandle,
-                                       L"\\EFI\\BOOT\\BOOTAA64.EFI",
+                                       systemd_boot_path,
                                        &fallback_buf, &fallback_size))) {
             status = bs->LoadImage(TRUE, image_handle, dp, fallback_buf, fallback_size, &child_handle);
         }
@@ -606,18 +815,22 @@ static BOOLEAN execute_card(
     card = &ui->cards[card_idx];
 
     switch (card->action) {
+    case SHENG_CARD_BOOT_LINUX_ENTRY:
     case SHENG_CARD_BOOT_DEFAULT_NIXOS:
-    case SHENG_CARD_BOOT_NIXOS_ENTRY: {
-        const char *entry_name = NULL;
-        if (card->entry_idx >= 0 && (UINT32)card->entry_idx < cat->nixos_count) {
-            entry_name = cat->nixos_entries[card->entry_idx].filename;
-        }
-        set_status_msg(ui, "Starting NixOS...", FALSE);
+    case SHENG_CARD_BOOT_VERSION: {
+        BOOLEAN version = card->action == SHENG_CARD_BOOT_VERSION;
+        const SHENG_UI_SYSTEM *system = &ui->boot_systems[version ? ui->versions_system : (UINT32)card->entry_idx];
+        INT32 entry = version ? card->entry_idx : system->default_index;
+        if (entry < 0) entry = 0;
+        const char *entry_name = entry >= 0 ? system->entries[entry].filename : NULL;
+        set_status_msg(ui, "Starting system...", FALSE);
         sheng_ui_draw_footer(gfx, ui);
-        status = handoff_nixos_entry(st, image_handle, self_image, entry_name);
-        set_status_msg(ui, "NixOS could not start", TRUE);
+        if (system->action == SHENG_CARD_BOOT_LINUX_ENTRY)
+            (VOID)sheng_boot_linux_once(st, image_handle, entry_name);
+        else
+            (VOID)handoff_nixos_entry(st, image_handle, self_image, entry_name);
+        set_status_msg(ui, "System could not start", TRUE);
         sheng_ui_draw_full(gfx, ui);
-        (VOID)status;
         return FALSE;
     }
 
@@ -643,11 +856,15 @@ static BOOLEAN execute_card(
         sheng_ui_draw_stage(gfx, ui);
         return FALSE;
 
-    case SHENG_CARD_OPEN_GENERATIONS:
+    case SHENG_CARD_OPEN_VERSIONS:
+        ui->home_focus = card_idx;
         ui->view = SHENG_VIEW_GENERATIONS;
-        if (!ui->gen_visited) {
-            ui->gen_entry = cat->default_nixos_idx >= 0 ? (UINT32)cat->default_nixos_idx : 0;
+        if (!ui->gen_visited || ui->versions_system != (UINT32)card->entry_idx) {
+            ui->versions_system = (UINT32)card->entry_idx;
+            const SHENG_UI_SYSTEM *system = &ui->boot_systems[ui->versions_system];
+            ui->gen_entry = system->default_index >= 0 ? (UINT32)system->default_index : 0;
             ui->gen_page = ui->gen_entry / ui->per_page;
+            memset(ui->page_offset, 0, sizeof(ui->page_offset));
             ui->gen_visited = TRUE;
         }
         break;
@@ -669,7 +886,24 @@ static BOOLEAN execute_card(
         sheng_ui_draw_full(gfx, ui);
         return FALSE;
     }
+    case SHENG_CARD_PREV_SYSTEM_PAGE:
+    case SHENG_CARD_NEXT_SYSTEM_PAGE: {
+        SHENG_CARD_ACTION direction = card->action;
+        if (direction == SHENG_CARD_PREV_SYSTEM_PAGE) ui->system_page--;
+        else ui->system_page++;
+        ui->selected = 0;
+        sheng_ui_build_cards(ui, cat);
+        for (UINT32 i = 0; i < ui->card_count; i++) {
+            SHENG_CARD_ACTION action = ui->cards[i].action;
+            if (action == SHENG_CARD_PREV_SYSTEM_PAGE || action == SHENG_CARD_NEXT_SYSTEM_PAGE)
+                ui->selected = i;
+            if (action == direction) break;
+        }
+        sheng_ui_draw_full(gfx, ui);
+        return FALSE;
+    }
     case SHENG_CARD_OPEN_TOOLS:
+        ui->home_focus = card_idx;
         ui->view = SHENG_VIEW_TOOLS;
         break;
     case SHENG_CARD_BACK_TO_MAIN:
@@ -687,7 +921,7 @@ static BOOLEAN execute_card(
     }
 
     if (card->action == SHENG_CARD_BACK_TO_MAIN) {
-        ui->selected = ui->view == SHENG_VIEW_GENERATIONS ? 2U : 3U;
+        ui->selected = ui->home_focus;
         ui->view = SHENG_VIEW_MAIN;
     } else {
         ui->selected = 0;
@@ -739,6 +973,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     UINT32 screen_h = 0;
     SHENG_INPUT_CONTEXT input;
     SHENG_BLS_CATALOG catalog;
+    static SHENG_BLS_ENTRY discovered[SHENG_BLS_MAX_ENTRIES];
+    SHENG_BLS_DISCOVERY discovery = {discovered, SHENG_BLS_MAX_ENTRIES, 0};
     SHENG_UI_STATE ui;
     SHENG_GFX gfx;
     UINT32 scratch_pixels;
@@ -751,6 +987,12 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
         return EFI_INVALID_PARAMETER;
     }
     bs = systab->BootServices;
+
+    VOID *guard = NULL;
+    if (bs->LocateProtocol &&
+        bs->LocateProtocol(&linux_handoff_guard, NULL, &guard) == EFI_SUCCESS) {
+        return EFI_ABORTED;
+    }
 
     /* 1. Disable 5-minute UEFI watchdog immediately; never call SetMode/ClearScreen/OutputString. */
     if (bs->SetWatchdogTimer) {
@@ -797,12 +1039,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
 
     sheng_bls_catalog_init(&catalog);
     if (self_image && self_image->DeviceHandle) {
-        (VOID)sheng_bls_load_from_esp(bs, self_image->DeviceHandle, &catalog);
+        (VOID)sheng_bls_load_catalog_from_esp(bs, self_image->DeviceHandle, &catalog, &discovery);
     }
 
     /* 5. Compute responsive layout and allocate single local-Blt scratch surface. */
     memset(&ui, 0, sizeof(ui));
     sheng_ui_compute_layout(&ui, screen_w, screen_h);
+    sheng_ui_set_systems(&ui, &catalog, &discovery);
     ui.view = SHENG_VIEW_MAIN;
     ui.gen_page = 0;
     ui.selected = 0;
@@ -840,7 +1083,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
         SHENG_INPUT_EVENT ev;
         SHENG_WAIT_RESULT wr;
         UINT64 wait_ms = (ui.view == SHENG_VIEW_MAIN && ui.countdown_active) ? 1000ULL : 250ULL;
-        BOOLEAN animate = ui.view == SHENG_VIEW_MAIN && ui.pressed_card >= 0 &&
+        BOOLEAN animate = ui.view == SHENG_VIEW_MAIN && ui.curved_home && ui.pressed_card >= 0 &&
                           ui.pressed_card < 2 && ui.press_frame < SHENG_UI_TOUCH_LAST_FRAME;
         if (animate) wait_ms = 24;
 
@@ -855,10 +1098,13 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                     ui.countdown_secs = 0;
                     touch_down_card = -1;
                     sheng_ui_draw_timer(&gfx, &ui);
-                    if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
-                                     0U, &exit_status)) {
-                        return exit_status;
-                    }
+                    const char *entry = catalog.default_nixos_idx >= 0 ?
+                        catalog.nixos_entries[catalog.default_nixos_idx].filename : NULL;
+                    set_status_msg(&ui, "Starting system...", FALSE);
+                    sheng_ui_draw_footer(&gfx, &ui);
+                    (VOID)handoff_nixos_entry(systab, image_handle, self_image, entry);
+                    set_status_msg(&ui, "System could not start", TRUE);
+                    sheng_ui_draw_full(&gfx, &ui);
                 } else {
                     ui.countdown_secs--;
                     sheng_ui_draw_timer(&gfx, &ui);
