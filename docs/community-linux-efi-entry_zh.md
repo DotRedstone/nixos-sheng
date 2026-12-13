@@ -1,6 +1,6 @@
 # Sheng 社区 Linux EFI 条目约定（实验性）
 
-Sheng 的 B 槽 U-Boot 提供 UEFI 环境，当前由 `systemd-boot` 展示菜单。Linux 发行版按 [Boot Loader Specification Type #1](https://uapi-group.org/specifications/specs/boot_loader_specification/) 提供条目；不要求每个发行版修改 U-Boot。U-Boot 仍须解决 Sheng 的 UFS、显示、按键、充电和 EFI 交接问题。发行版负责内核、initrd、rootfs、固件和服务的适配与更新。
+Sheng 的 B 槽 U-Boot 提供 UEFI 环境，由曲面 EFI 应用展示启动目录，再交给 `systemd-boot` 加载 Linux。发行版按 [Boot Loader Specification Type #1](https://uapi-group.org/specifications/specs/boot_loader_specification/) 提供条目。Sheng 固件负责 UFS、显示、输入及充电。发行版负责内核、initrd、rootfs、固件和更新。
 
 ## 图形菜单的只读目录
 
@@ -10,7 +10,15 @@ Sheng 图形菜单扫描 `linux-boot` ESP 的 `loader/entries/*.conf`。NixOS �
 
 目录接口提供 `nixos_total`、`nixos_count`、`other_total`、`skipped_count` 和 `scan_status`，界面可用总数与保留数提示省略条目。目录仅解析最多 95 字节的 ASCII BLS ID 和不满 2048 字节的条目文件，拒绝将截断值当作完整 ID。现有调用方可继续使用 `sheng_bls_load_from_esp`。需读取其他系统元数据时，可向 `sheng_bls_load_catalog_from_esp` 提供调用方持有的 `SHENG_BLS_DISCOVERY` 缓冲区。
 
-每个条目的稳定 ID 为同一 ESP 内含 `.conf` 的文件名，以 ASCII 大小写无关方式比较。系统分组使用 `sheng_bls_system_id` 返回的类型和 ID。Sheng NixOS 条目归入同一组，其他条目使用其 `sort-key`，缺少有效 `sort-key` 时独立成组。需要将同一发行版的不同安装分组时，请配置不同的 `sort-key`。版本和标题均为显示字段，同名不影响条目身份。目录发现的其他 Linux 或 EFI 条目只提供元数据，启用和启动仍需下文的预检和各系统的实机验证。
+每个条目的稳定 ID 为同一 ESP 内含 `.conf` 的文件名，以 ASCII 大小写无关方式比较。Sheng NixOS 条目归入同一组，其他 Linux 条目按 `sort-key` 归组。缺少该字段的条目独立成组。需要将同一发行版的不同安装分组时，请配置不同的 `sort-key`。标题用于显示，同名不影响条目身份。
+
+两个系统使用曲面首页，三个及以上使用分页目录。每个存在多个可选条目的系统提供自己的版本页，NixOS 沿用 Generations 的名称。Android 由 Sheng 的 A 槽适配器处理，ESP 上存在有效配置文件时显示入口，实际启动时由 U-Boot 核验配置。目录最多展示 48 个 NixOS 条目和 48 个其他条目的样本。额外条目、Type #2 UKI 和其他 EFI 应用可通过原维护入口访问。
+
+## 社区 Linux 交接
+
+点按或实体键确认社区 Linux 条目后，界面通过 `sheng_boot_linux_once` 重新检查选中的 BLS ID、ARM64 内核、initrd 及 DTB。内置 ESP 须为唯一暴露的 EFI 文件系统，固件不得注入重名的 SMBIOS 条目。交接使用易失的 `LoaderEntryOneShot`，同一个 ESP 上的 `systemd-boot` 读取实际载荷。菜单返回时清理这次请求。倒计时仍使用 `loader.conf` 和 systemd-boot 的默认策略。
+
+新的 BLS 条目可以放在现有 ESP 上，刷机产物仍按相同固件构建。登录、触屏、存储及冷启动属于各发行版的实机验收。
 
 ## 提交给测试的文件
 
