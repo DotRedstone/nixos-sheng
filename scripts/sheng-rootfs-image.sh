@@ -39,7 +39,7 @@ check_geometry() {
 }
 
 create_image() {
-  local image=$1 block_size=$2 store_gid=$3 uuid=$4
+  local image=$1 block_size=$2 store_gid=$3 uuid=$4 label=${5:-linux}
   [[ $block_size == 4096 ]] || die "unsupported rootfs block size: $block_size"
   [[ -d nix/store && ! -L nix/store ]] || die "missing staging nix/store"
 
@@ -56,8 +56,8 @@ create_image() {
     E2FSPROGS_FAKE_TIME=1 exec mkfs.ext4 -F -b 4096 -e remount-ro -m 0 \
       -O metadata_csum,64bit,dir_index,extent,flex_bg,huge_file,extra_isize,dir_nlink \
       -E root_owner=0:0,lazy_itable_init=0,lazy_journal_init=0 \
-      -L linux -U "$3" -d . "$1"
-  ' sh "$image" "$store_gid" "$uuid"
+      -L "$4" -U "$3" -d . "$1"
+  ' sh "$image" "$store_gid" "$uuid" "$label"
   check_geometry "$image"
 }
 
@@ -110,7 +110,7 @@ check_ownership() {
 }
 
 case "${1:-}" in
-  create) [[ $# == 5 ]] || die "create IMAGE BLOCK_SIZE STORE_GID UUID"; shift; create_image "$@" ;;
+  create) [[ $# == 5 || $# == 6 ]] || die "create IMAGE BLOCK_SIZE STORE_GID UUID [LABEL]"; shift; create_image "$@" ;;
   geometry) [[ $# == 2 ]] || die "geometry IMAGE"; check_geometry "$2" ;;
   resize) [[ $# == 3 ]] || die "resize IMAGE SIZE"; resize_image "$2" "$3" ;;
   ownership) [[ $# == 2 || $# == 3 ]] || die "ownership MOUNTED_ROOT [STORE_GID]"; shift; check_ownership "$@" ;;

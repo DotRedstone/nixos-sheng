@@ -23,6 +23,7 @@ truncate -s 33554463 "$image"
 (cd "$tree"; bash "$helper" create "$image" 4096 30000 "$uuid")
 [[ $(stat -c '%s' "$image") == 33558528 ]]
 e2fsck -fn "$image"
+[[ $(LC_ALL=C dumpe2fs -h "$image" 2>/dev/null | awk '/^Filesystem volume name:/ {print $NF}') == linux ]]
 
 assert_inode_owner() {
   local output
@@ -38,6 +39,18 @@ done
 assert_inode_owner /nix/store 0:30000
 [[ $(debugfs -R 'stat /nix/store/fixture/lib/plugin.so' "$image" 2>/dev/null | awk '/^Inode:/ { print $6 }') == 0444 ]]
 [[ $(debugfs -R 'stat /nix/store' "$image" 2>/dev/null | awk '/^Inode:/ { print $6 }') == 01775 ]]
+
+# Live shares the same geometry and ownership pipeline with a separate label.
+live_image="$work/live.img"
+live_uuid=8fe20c31-5c24-4cef-a8eb-fbdcd6c98ffa
+truncate -s 33554463 "$live_image"
+(cd "$tree"; bash "$helper" create "$live_image" 4096 30000 "$live_uuid" linux-live)
+bash "$helper" geometry "$live_image"
+e2fsck -fn "$live_image"
+[[ $(LC_ALL=C dumpe2fs -h "$live_image" 2>/dev/null | awk '/^Filesystem volume name:/ {print $NF}') == linux-live ]]
+[[ $(LC_ALL=C dumpe2fs -h "$live_image" 2>/dev/null | awk '/^Filesystem UUID:/ {print $NF}') == "$live_uuid" ]]
+assert_inode_owner /nix/store 0:30000 "$live_image"
+assert_inode_owner /nix/store/fixture/lib/plugin.so 0:0 "$live_image"
 
 # 模拟 CI 的挂载树，验证完整递归检查包含普通文件与符号链接。
 fakeroot -- bash -eu -c '

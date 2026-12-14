@@ -228,6 +228,7 @@
         includeDefaultUser ? false,
         includeHomeManager ? false,
         stage2Only ? false,
+        liveImage ? false,
       }:
         let vars = import ./vars.nix; in
         import "${mobile-nixos}/lib/eval-with-configuration.nix" {
@@ -236,7 +237,8 @@
         configuration = [
           {
             _module.args = {
-              inherit vars stage2Only;
+              inherit vars stage2Only liveImage;
+              rootPartition = if liveImage then "linux-live" else "linux";
               mobileNixosSource = mobile-nixos;
             };
           }
@@ -280,6 +282,11 @@
       mobileUbootRecoveryEval = mobileEvalFor {
         extraModules = [ ./modules/sheng-uboot-recovery.nix ];
       };
+      mobileLiveEval = mobileEvalFor {
+        desktop = "gnome";
+        liveImage = true;
+        extraModules = [ ./profiles/sheng-live.nix ];
+      };
     in
     {
       # Reuse the exact Mobile NixOS evaluations used by the flashable images.
@@ -305,6 +312,7 @@
         sheng = mobileGnomeEval;
         sheng-stage2 = mobileStage2Eval;
         sheng-minimal = mobileEval;
+        sheng-live = mobileLiveEval;
       };
 
       homeConfigurations = let vars = import ./vars.nix; in {
@@ -352,6 +360,7 @@
         mobileFastbootImages = mobileEval.outputs.android.android-fastboot-images;
         mobileRootfsImage = mobileEval.outputs.generatedFilesystems.rootfs;
         mobileRootfsImageGnome = mobileGnomeEval.outputs.generatedFilesystems.rootfs;
+        shengLiveImage = mobileLiveEval.outputs.generatedFilesystems.rootfs;
         # RAM-only storage recovery. It is an Android boot image for boot_b
         # testing, not a rootfs or a release artifact.
         shengUbootStorageRecoveryBootimg =
@@ -384,6 +393,33 @@
 
       checks.${system} = {
         rootfsImagePackaging = rootfsImagePackagingCheckFor system;
+        shengLiveConfig = let
+          rootMatches = evaluation: partition:
+            let cfg = evaluation.config; in
+            builtins.filter (param: pkgs.lib.hasPrefix "root=" param) cfg.boot.kernelParams == [ "root=PARTLABEL=${partition}" ]
+            && cfg.fileSystems."/".device == "/dev/disk/by-partlabel/${partition}"
+            && cfg.mobile.generatedFilesystems.rootfs.label == partition;
+          ordinary = [ mobileEval mobileGnomeEval mobileStage2Eval ];
+        in
+          assert rootMatches mobileLiveEval "linux-live";
+          assert builtins.all (evaluation: rootMatches evaluation "linux") ordinary;
+          assert builtins.elem "video" mobileLiveEval.config.users.users.live.extraGroups;
+          assert builtins.elem "rfkill" mobileLiveEval.config.boot.kernelModules;
+          pkgs.runCommand "sheng-live-config-check" {} ''
+            ${pkgs.gnugrep}/bin/grep -Fq '/dev/disk/by-partlabel/linux-live' \
+              ${mobileLiveEval.config.systemd.services.sheng-rootfs-tune.serviceConfig.ExecStart}
+            if ${pkgs.gnugrep}/bin/grep -Eq '/dev/disk/by-partlabel/linux([^a-zA-Z0-9_-]|$)' \
+              ${mobileLiveEval.config.systemd.services.sheng-rootfs-tune.serviceConfig.ExecStart}; then
+              echo 'Live rootfs tune script must target linux-live' >&2
+              exit 1
+            fi
+            ${pkgs.lib.concatMapStringsSep "\n" (evaluation: ''
+              ${pkgs.gnugrep}/bin/grep -Eq '/dev/disk/by-partlabel/linux([^a-zA-Z0-9_-]|$)' \
+                ${evaluation.config.systemd.services.sheng-rootfs-tune.serviceConfig.ExecStart}
+            '') ordinary}
+            touch "$out"
+          '';
+        shengLiveSystem = mobileLiveEval.config.system.build.toplevel;
         shengUbootEfiPreflight = pkgs.sheng-uboot-efi-preflight;
         shengUbootEfiShengDtsPreflight = pkgs.sheng-uboot-efi-sheng-dts-preflight;
         shengUbootAndroidBootimg = pkgs.sheng-uboot-android-bootimg;
