@@ -12,6 +12,7 @@
     ./modules/sheng-boot-slot.nix
     ./modules/sheng-boot-animation.nix
     ./modules/sheng-devauth.nix
+    ./modules/sheng-kmscon-wake.nix
     ./modules/sheng-offline-charging.nix
     ./modules/sheng-fingerprint.nix
     ./modules/sheng-performance.nix
