@@ -7,8 +7,9 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 无线及桌面并行、pd-mapper 解压路径和 iio-sensor-proxy 关机超时修复。
 固定 Linux 7.3.0 `125eb0c0bfb52e1ce3e15c1b8c976031fba09501`，U-Boot
 固定官方 `a06e89ab05eaa2b8344d521319399333cd760ae5`；其余 flake input 不变。
-不包含其他系统的新适配、图形 Live 或 RAM Installer。独立 RAM storage recovery
-仅提供离线分区维护环境，不是安装器，不会自动改写磁盘。
+原候选不包含其他系统的新适配、图形 Live 或 RAM 安装器。独立 RAM storage recovery
+提供离线分区维护环境，不会自动改写磁盘。后续的 [RAM 安装器](sheng-installer_zh.md)
+仍处于实验阶段，使用同一恢复环境配合主机脚本完成安装，实机验收独立记录。
 
 历史[实验记录](uboot-efi-experiment_zh.md)中的无白闪、充电、Android 直启结果属于
 此前构建，不能外推至本候选。当前分支不得视为已发布版本，正式发布前须完成下列
@@ -46,7 +47,7 @@ nix build ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
 | `shengUbootEfiEsp` | `esp/` 文件树及 manifest / `sheng-uboot-efi-esp` | `linux-boot` FAT ESP；不是可直接 fastboot flash 的磁盘镜像 |
 | `mobileRootfsImage` 或 `mobileRootfsImageGnome` | `rootfs.img` 或 CI `nixos-sheng-*.img` | `linux`，二选一，GNOME 镜像需核对容量 |
 | `mobileAndroidBootimg` | `boot_sheng_nixos.img` 和匹配模块 / `sheng-mobile-nixos-boot` | 启动对应新 rootfs 的临时传统引导及兜底 |
-| `shengUbootStorageRecoveryBootimg` | RAM-only recovery | 仅在确需存储维护时构建，禁止当安装器或持久 boot 镜像 |
+| `shengUbootStorageRecoveryBootimg` | RAM-only recovery | 临时存储维护及 RAM 安装器环境，禁止作为持久 boot 镜像 |
 
 对应 workflow：Build Sheng U-Boot EFI boot image、Build Sheng U-Boot EFI payload、
 Build NixOS RootFS、Build Sheng Kernel、Check Public Flake；存储恢复按需单独运行。
