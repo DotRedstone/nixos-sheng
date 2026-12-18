@@ -75,6 +75,8 @@ let
       scripts/kconfig/merge_config.sh -m .config board/qualcomm/qcom-phone.config
       cp ${./sheng-uboot.env} board/qualcomm/sheng.env
       ${lib.optionalString androidDirectProbe ''
+        cp ${./sheng-uboot-handoff.c} cmd/sheng_handoff.c
+        echo 'obj-y += sheng_handoff.o' >> cmd/Makefile
         cp ${./sheng-uboot-android-direct.env} board/qualcomm/sheng-android-direct.env
       ''}
       ${lib.optionalString autoFastboot ''
@@ -134,6 +136,8 @@ let
       CONFIG_CMD_EXPORTENV=y
       CONFIG_CMD_IMPORTENV=y
       CONFIG_CMD_ITEST=y
+      CONFIG_CMD_HASH=y
+      CONFIG_HASH_VERIFY=y
       CONFIG_OF_LIBFDT_OVERLAY=y
       CONFIG_OF_EMBED=y
       # ABL passes over 1 KiB of bootargs; allow the test shell to retain them.
@@ -250,8 +254,13 @@ else
     strings ${firmwareImage} | grep -Fq '/SHENG/ANDROID.ENV'
     strings ${firmwareImage} | grep -Fq 'android_profile_version'
     strings ${firmwareImage} | grep -Fq 'preboot=setenv android_esp_dev; setenv sheng_oneshot_target; setenv sheng_next;'
-    strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${android_esp_dev}"; then'
-    strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${android_esp_dev}"; then'
+    strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${android_esp_dev}" && test -n'
+    grep -Fx 'CONFIG_HASH_VERIFY=y' ${firmware}/.config
+    grep -Fx 'CONFIG_SHA256=y' ${firmware}/.config
+    grep -Fx 'CONFIG_SAVE_PREV_BL_FDT_ADDR=y' ${firmware}/.config
+    strings ${firmwareImage} | grep -Fq 'sheng_handoff prepare'
+    strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x3000c0'
+    strings ${firmwareImage} | grep -Fq 'sheng_stage_next=if test -n "''${android_esp_dev}" && test -n'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0x100'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0'
     ! strings ${firmwareImage} | grep -Fq 'sheng_oneshot_target}" = shell'
