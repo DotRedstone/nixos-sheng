@@ -1,81 +1,31 @@
 #!/usr/bin/env bash
-# 每次仅在临时源码树上应用一个候选。只读使用固定的 Nix store 源码。
+# 每轮从同一源码按顺序应用补丁，逆序还原后再测试下一组。
 set -euo pipefail
-export LC_ALL=C GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0
 cd "$(dirname "$0")/.."
-# 固定审计起点，防止三个 profile 同时漂移仍然通过。
-base=65a5910b3d61b4540fa70e9a3f4d4486fcd91410
-lock=$(git show "$base:nixos/flake.lock" | jq -ce '.nodes.shengKernelSrc.locked')
-rev=$(jq -er .rev <<<"$lock")
-[[ $rev == 125eb0c0bfb52e1ce3e15c1b8c976031fba09501 ]]
-jq -e --argjson lock "$lock" '.nodes.shengKernelSrc.locked == $lock' nixos/flake.lock >/dev/null
-kernel=$(nix eval --offline --no-write-lock-file --json \
-    ./nixos#nixosConfigurations.sheng-minimal.config.mobile.boot.stage-1.kernel.package \
-    --apply 'k: { inherit (k) drvPath; src = toString k.src; inherit (k.src) rev; }')
-src=$(jq -er .src <<<"$kernel")
-[[ $src == /nix/store/* && -f $src/Makefile && $(jq -er .rev <<<"$kernel") == "$rev" ]]
-[[ $(jq -er .drvPath <<<"$kernel") == /nix/store/4c4rgf0704cvbhmdpil056ringjmlbqq-linux-7.3.0.drv ]]
-nix path-info --offline --json --json-format 1 "$src" | \
-    jq -e --arg src "$src" --argjson lock "$lock" '.[$src].narHash == $lock.narHash' >/dev/null
+source scripts/sheng-7.3-test-lib.sh
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
-tree=$tmp/src
-out=$tmp/build
-mkdir "$tree" "$out"
-printf 'Kernel source: %s\n' "$src"
-clang --version | head -n1
 shopt -s nullglob
 patches=("$PWD"/docs/patches/sheng-7.3-*.patch)
 printf '%s\n' "${patches[@]##*/}" | sed -E 's/^sheng-7\.3-([a-z][0-9]+)-.+\.patch$/\1/' >"$tmp/inventory"
-diff -u <(printf '%s\n' a1 a2 a3 d1 d2 g1 g2 l1 u1 w1 w2) "$tmp/inventory"
+diff -u <(printf '%s\n' a1 a2 a3 a4 d1 d2 g1 g2 l1 u1 w1 w2) "$tmp/inventory"
+declare -A by_id
 for patch in "${patches[@]}"; do
-    [[ $(grep '^Base:' "$patch") == "Base: linux-sheng $rev" ]] || {
-        echo "Unexpected Base in $patch" >&2
-        exit 1
-    }
-    git -C "$src" apply --check --whitespace=error-all "$patch"
+    id=${patch##*/sheng-7.3-}
+    by_id[${id%%-*}]=$patch
 done
-# 仅复制待写文件和祖先目录。其余目录链接到不可变源码，Kbuild 输出另存。
-python3 -I -B - "$src" "$tree" "${patches[@]}" <<'PY'
-from pathlib import Path
-from shutil import copyfile
-import sys
-src, tree, *patches = map(Path, sys.argv[1:])
-for patch in patches:
-    for line in patch.read_text().splitlines():
-        if line.startswith("--- a/"):
-            name = line[6:]
-            if not (src / name).resolve().is_relative_to(src):
-                raise ValueError(name)
-            (tree / name).parent.mkdir(parents=True, exist_ok=True)
-            copyfile(src / name, tree / name)
+by_id[fpc]=$PWD/docs/patches/fpc1553-wake-cleanup-draft.patch
+prepare_tree "$tmp" "${patches[@]}" "${by_id[fpc]}"
+configure_kernel
 
-
-def link_rest(directory):
-    for child in directory.iterdir():
-        dest = tree / child.relative_to(src)
-        if not dest.exists():
-            dest.symlink_to(child)
-        elif dest.is_dir():
-            link_rest(child)
-
-
-link_rest(src)
-PY
-cp nixos/hardware/xiaomi-sheng/kernel/config.aarch64 "$out/.config"
-kmake() {
-    make -s -j"${JOBS:-6}" -C "$tree" O="$out" ARCH=arm64 LLVM=1 HOSTCC=gcc "$@"
-}
-kmake olddefconfig
-dtb=arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dtb
 check_dtb() {
     local variant=$1
-    rm -f "$out/$dtb"
-    kmake qcom/sm8550-xiaomi-sheng.dtb
+    build_dtb
     python3 -I -B - "$out/$dtb" "$variant" <<'PY'
 from subprocess import check_output
 import sys
 dtb, variant = sys.argv[1:]
+ids = variant.split("+")
 
 
 def expect(prop, result, fmt="s"):
@@ -94,45 +44,26 @@ for path, speakers in [
         expect("reg", str(addr), "u")
         expect("sound-name-prefix", prefix)
         expect("interrupts", f"{gpio} 8", "u")
-        expect("cirrus,vpbr-enable", "" if variant == "a1" else "0 0 0 1", "bx")
+        expect("cirrus,vpbr-enable", "" if "a1" in ids else "0 0 0 1", "bx")
         props = check_output(["fdtget", "-p", dtb, node], text=True).splitlines()
         standby = "cirrus,low-pwr-mode-standby"
-        if variant == "a2":
+        if "a2" in ids:
             expect(standby, "", "bx")
         elif standby in props:
             raise ValueError(node)
 PY
     echo "$variant DTB: six amplifiers verified"
 }
-check_dtb base
-for patch in "${patches[@]}"; do
-    id=${patch##*/sheng-7.3-}
-    id=${id%%-*}
-    echo "Checking ${patch##*/}"
-    mapfile -t paths < <(sed -n 's|^--- a/||p' "$patch")
-    git -C "$tree" apply --whitespace=error-all "$patch"
-    case $id in
-        a1|a2) check_dtb "$id" ;;
-        *)
-            objects=()
-            for path in "${paths[@]}"; do
-                [[ $path != *.c ]] || objects+=("${path%.c}.o")
-            done
-            case $id in
-                a3) objects+=(sound/soc/codecs/cs35l43-{i2c,tables}.o) ;;
-                w1|w2) objects+=(drivers/net/wireless/ath/ath12k/wifi7/pci.o) ;;
-            esac
-            [[ ${#objects[@]} -gt 0 ]]
-            rm -f -- "${objects[@]/#/$out/}"
-            kmake "${objects[@]}"
-            for obj in "${objects[@]}"; do
-                readelf -h "$out/$obj" | grep -E 'Machine: +AArch64'
-                echo "$obj"
-            done
-            ;;
-    esac
-    # 从各自的独立版本抽取函数，避免在宿主机测试中另写一套实现。
-    ath="$tree/drivers/net/wireless/ath/ath12k"
+
+check_amp() {
+    local source=$tree/sound/soc/codecs/cs35l43.c
+    sed -n -E '/^static void cs35l43_(mask_events|stop_events|free_queues)\(/,/^}/p
+        /^int cs35l43_(probe|remove)\(/,/^}/p' "$source" >"$tmp/a4.h"
+    check_host_c "$tmp/check-amp" "-DWITH_A3=$1" -I"$tmp" scripts/test-sheng-7.3-amp.c
+}
+
+extract_functions() {
+    local id=$1 ath=$tree/drivers/net/wireless/ath/ath12k
     case $id in
         a3) sed -n '/^int cs35l43_remove(/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3.h"
             sed -n '/^err_pm:$/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3-err.h" ;;
@@ -156,11 +87,57 @@ for patch in "${patches[@]}"; do
                 /^static struct glink_channel \*qcom_glink_create_local\(/,/^}/p' \
                 "$tree/drivers/rpmsg/qcom_glink_native.c" >"$tmp/g2.h" ;;
     esac
-    git -C "$tree" apply -R "$patch"
-    for path in "${paths[@]}"; do
-        cmp "$src/$path" "$tree/$path"
+}
+
+check_stack() {
+    local id variant patch path i
+    variant=$(IFS=+; echo "$*")
+    local -a stack=() paths=() objects=()
+    echo "Checking $variant"
+    for id in "$@"; do stack+=("${by_id[$id]}"); done
+    git -C "$tree" apply --check --whitespace=error-all "${stack[@]}"
+    for patch in "${stack[@]}"; do
+        git -C "$tree" apply --check --whitespace=error-all "$patch"
+        git -C "$tree" apply --whitespace=error-all "$patch"
     done
+    mapfile -t paths < <(sed -n 's|^+++ b/||p' "${stack[@]}" | sort -u)
+    for path in "${paths[@]}"; do
+        [[ $path != *.c ]] || objects+=("${path%.c}.o")
+    done
+    case "+$variant+" in
+        *+a3+*|*+a4+*) objects+=(sound/soc/codecs/cs35l43-{i2c,tables}.o) ;;
+    esac
+    case "+$variant+" in
+        *+w1+*|*+w2+*) objects+=(drivers/net/wireless/ath/ath12k/wifi7/pci.o) ;;
+    esac
+
+    if [[ +$variant+ == *+fpc+* ]]; then configure_kernel; fi
+    if (( $# > 1 )) || [[ $1 == a1 || $1 == a2 ]]; then check_dtb "$variant"; fi
+    if [[ +$variant+ == *+fpc+* ]]; then check_fpc; fi
+    if (( ${#objects[@]} )); then check_objects "${objects[@]}"; fi
+    if [[ +$variant+ == *+a4+* ]]; then
+        if [[ +$variant+ == *+a3+* ]]; then check_amp 1; else check_amp 0; fi
+    fi
+    if (( $# == 1 )); then extract_functions "$1"; fi
+
+    for ((i=${#stack[@]}-1; i>=0; i--)); do
+        git -C "$tree" apply --check -R "${stack[i]}"
+        git -C "$tree" apply -R "${stack[i]}"
+    done
+    for path in "${paths[@]}"; do
+        if [[ -f $src/$path ]]; then
+            cmp "$src/$path" "$tree/$path"
+        else
+            [[ ! -e $tree/$path ]]
+        fi
+    done
+}
+
+check_dtb base
+for patch in "${patches[@]}"; do
+    id=${patch##*/sheng-7.3-}
+    check_stack "${id%%-*}"
 done
-gcc -pthread -std=gnu11 -Wall -Werror -I"$tmp" scripts/test-sheng-7.3-{pm,glink,panel}.c -o "$tmp/check-pm"
-timeout 30s "$tmp/check-pm"
-echo 'sheng 7.3 independent patch, DTC, AArch64 and PM mock checks passed'
+check_host_c "$tmp/check-pm" -I"$tmp" scripts/test-sheng-7.3-{pm,glink,panel}.c
+
+echo 'sheng 7.3 independent patch checks passed'
