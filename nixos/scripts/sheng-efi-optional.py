@@ -109,8 +109,7 @@ def removal(esp, filename):
     return {name: None}
 
 
-def restore_plan(esp, journal, interrupted):
-    records = json.loads(journal.read_bytes())
+def restore_plan(esp, records, interrupted):
     check(isinstance(records, dict) and records, "Missing optional backup records")
     changes = {}
     for name, record in records.items():
@@ -133,8 +132,14 @@ def prepare(esp, state, stage, command, argument=None):
     previous = state / "optional-previous"
     interrupted = pending.exists()
     restoring = command == "rollback-optional"
+    baseline = None
     if restoring:
-        changes = restore_plan(esp, pending if interrupted else previous, interrupted)
+        journal = json.loads((pending if interrupted else previous).read_bytes())
+        # 旧版快照只有文件记录，恢复仍需 ESP 上完整的清单。
+        if interrupted:
+            baseline = journal.get("manifest")
+        changes_backup = journal.get("files", journal)
+        changes = restore_plan(esp, changes_backup, interrupted)
     elif command == "install-optional":
         source = Path(argument).resolve(strict=True)
         check(source.is_dir() and not source.is_relative_to(esp.resolve()),
@@ -146,11 +151,14 @@ def prepare(esp, state, stage, command, argument=None):
         raise ValueError("Unknown optional EFI operation")
 
     # 中断后只放行本事务涉及的差异，防止重建清单时掩盖其他文件的损坏。
-    def unchanged(path):
-        return sorted(line for line in path.read_text().splitlines()
+    def unchanged(lines):
+        return sorted(line for line in lines
                       if not (interrupted and line.partition("  ")[2] in changes))
 
-    check(unchanged(esp / "manifest.sha256") == unchanged(stage / "actual.sha256"),
+    if baseline is None:
+        baseline = (esp / "manifest.sha256").read_text().splitlines()
+    actual = (stage / "actual.sha256").read_text().splitlines()
+    check(unchanged(baseline) == unchanged(actual),
           "ESP manifest mismatch outside the optional transaction")
     snapshot = {}
     for name, data in changes.items():
@@ -178,13 +186,16 @@ def prepare(esp, state, stage, command, argument=None):
             print(snapshot[name]["after"] or "remove", name, file=plan)
     if not snapshot:
         return
-    if restoring:
-        if not interrupted:
-            previous.replace(pending)
-    else:
+    if not interrupted:
+        # 正常回退前可能已同步过世代，按本次事务开始时的清单保护无关文件。
         temp = state / "optional-new"
-        temp.write_text(json.dumps(snapshot))
-        temp.replace(pending)
+        temp.write_text(json.dumps({"files": changes_backup if restoring else snapshot,
+                                    "manifest": baseline}))
+        if restoring:
+            temp.replace(previous)
+            previous.replace(pending)
+        else:
+            temp.replace(pending)
 
 
 if __name__ == "__main__":

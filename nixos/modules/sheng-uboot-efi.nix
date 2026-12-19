@@ -15,9 +15,12 @@ let
   shengEfiGenerations = pkgs.writeShellApplication {
     name = "sheng-efi-generations";
     inherit runtimeInputs;
+    extraShellCheckFlags = [ "-x" ];
     text = ''
+      # shellcheck source=${generations}
+      source ${generations}
       state=${lib.escapeShellArg cfg.statePath}
-      ${builtins.readFile generations}
+      standalone_generations "$@"
     '';
   };
   shengEfi = pkgs.writeShellApplication {
