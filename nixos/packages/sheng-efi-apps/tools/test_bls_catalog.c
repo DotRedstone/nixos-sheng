@@ -20,17 +20,13 @@ static UINTN fixture_count, dir_pos, text_pos, file_size;
 static UINTN fault_pos = (UINTN)-1;
 static EFI_STATUS fault;
 static BOOLEAN malformed_record;
-static const char *probe;
-static const char *sidecar;
-static UINTN probe_size, sidecar_size;
-static BOOLEAN probe_dir, sidecar_dir;
 static unsigned allocations, open_count;
 static const char *loader_conf, *text;
 static EFI_FILE_PROTOCOL root, loader, entries, file;
 static UINT8 linux_image[512], dtb[40], manager_image[512];
 static UINTN initrd_size = 1;
 static BOOLEAN missing_initrd, short_read, dtb_directory;
-static const char *short_text;
+static const char *short_text, *android_profile;
 
 static EFI_STATUS opened(EFI_FILE_PROTOCOL **out, const void *data, UINTN size)
 {
@@ -71,10 +67,8 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **out,
                             CHAR16 *name, UINT64 mode, UINT64 attrs)
 {
     assert(mode == EFI_FILE_MODE_READ && attrs == 0);
-    if (self == &root && name_matches(name, "\\SHENG\\UNIXNU-UEFI.bin"))
-        return opened(out, probe, probe_size);
-    if (self == &root && name_matches(name, "\\SHENG\\UNIXNU-UEFI.sha256"))
-        return opened(out, sidecar, sidecar_size);
+    if (self == &root && name_matches(name, "\\SHENG\\ANDROID.ENV") && android_profile)
+        return opened_text(out, android_profile);
     if (self == &root && name_matches(name, "loader")) {
         *out = &loader;
         open_count++;
@@ -147,8 +141,7 @@ static EFI_STATUS get_info(EFI_FILE_PROTOCOL *self, const EFI_GUID *guid, UINTN 
     EFI_FILE_INFO *info = data;
     info->Size = *size;
     info->FileSize = file_size;
-    info->Attribute = (probe_dir && text == probe) || (sidecar_dir && text == sidecar) ||
-                      (dtb_directory && text == (const char *)dtb) ? EFI_FILE_DIRECTORY : 0;
+    info->Attribute = dtb_directory && text == (const char *)dtb ? EFI_FILE_DIRECTORY : 0;
     return EFI_SUCCESS;
 }
 
@@ -776,29 +769,21 @@ static void linux_handoff_checks(void)
 
 int main(void)
 {
+    SHENG_BLS_ENTRY entry;
+    const char *duplicates[] = {"linux /a\nlinux /b\n", "efi /a\nefi /b\n",
+                                "architecture x64\narchitecture aa64\nlinux /a\n"};
+    for (UINTN i = 0; i < sizeof(duplicates)/sizeof(duplicates[0]); i++)
+        assert(!sheng_bls_parse_entry_buf(&entry, "nixos-sheng-x.conf", duplicates[i], strlen(duplicates[i])));
     SHENG_BLS_DISCOVERY discovery = {0};
-    probe = "image";
-    probe_size = 0x3000c0;
-    assert(load("", &discovery) == EFI_SUCCESS && catalog.unixnu_present && !catalog.unixnu_ready);
-    sidecar = "digest";
-    for (sidecar_size = 31; sidecar_size <= 33; sidecar_size++) {
-        assert(load("", &discovery) == EFI_SUCCESS && catalog.unixnu_ready == (sidecar_size == 32));
-    }
-    sidecar_size = 32;
-    sidecar_dir = TRUE;
-    assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_ready);
-    sidecar_dir = FALSE;
-    for (probe_size = 0x3000bf; probe_size <= 0x3000c1; probe_size++) {
-        assert(load("", &discovery) == EFI_SUCCESS && catalog.unixnu_ready == (probe_size == 0x3000c0));
-    }
-    probe_size = 0x3000c0;
-    probe_dir = TRUE;
-    assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_present);
-    probe_dir = FALSE;
-    probe_size = 0;
-    assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_present);
-    probe = NULL;
-    assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_present);
+    android_profile = "x";
+    assert(load("", &discovery) == EFI_SUCCESS && !catalog.android_a_configured);
+    android_profile = "android_profile_version=1\nandroid_profile_board=sheng\nandroid_profile_slot=_a\n"
+                      "android_boot_devices=soc/test\nandroid_bootdevice=test\nandroid_fstab_suffix=test\n"
+                      "android_dynamic_partitions=true\nandroid_verifiedbootstate=orange\n";
+    assert(load("", &discovery) == EFI_SUCCESS && catalog.android_a_configured);
+    short_text = android_profile;
+    assert(load("", &discovery) == EFI_SUCCESS && !catalog.android_a_configured);
+    short_text = android_profile = NULL;
     capacity_checks();
     multisystem_checks();
     error_checks();

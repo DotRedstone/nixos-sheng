@@ -3,6 +3,7 @@ name: Build Sheng U-Boot EFI boot image
 on:
   push:
     branches:
+      - sheng
       - exp/uboot-efi
       - "*/feat-uboot-dualboot-release"
       - feat/uboot-dualboot-release
@@ -11,6 +12,8 @@ on:
       - nixos/flake.lock
       - nixos/packages/sheng-uboot-android-bootimg.nix
       - nixos/packages/sheng-uboot-android-direct-v4-bootimg.nix
+      - nixos/packages/sheng-uboot-esp.c
+      - nixos/packages/sheng-uboot-esp.h
       - nixos/packages/sheng-uboot.env
       - nixos/packages/sheng-uboot-android-direct.env
       - scripts/sheng-android-rom-config.py
@@ -23,6 +26,8 @@ on:
       - nixos/flake.lock
       - nixos/packages/sheng-uboot-android-bootimg.nix
       - nixos/packages/sheng-uboot-android-direct-v4-bootimg.nix
+      - nixos/packages/sheng-uboot-esp.c
+      - nixos/packages/sheng-uboot-esp.h
       - nixos/packages/sheng-uboot.env
       - nixos/packages/sheng-uboot-android-direct.env
       - scripts/sheng-android-rom-config.py
@@ -39,6 +44,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
       - uses: cachix/install-nix-action@v31
         with:
           github_access_token: ${{ secrets.GITHUB_TOKEN }}
@@ -47,18 +54,18 @@ jobs:
         run: python3 -B scripts/test-sheng-android-rom-config.py
       - name: Build U-Boot Android boot image
         run: |
-          nix build ./nixos#shengUbootAndroidBootimg \
-            --print-build-logs \
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 out
+          nix build --no-update-lock-file ./nixos#shengUbootAndroidBootimg \
             --out-link out/sheng-u-boot-experimental-boot_b.img
-          file out/sheng-u-boot-experimental-boot_b.img
+          test -s out/sheng-u-boot-experimental-boot_b.img
           (cd out && sha256sum sheng-u-boot-experimental-boot_b.img > sheng-u-boot-experimental-boot_b.img.sha256)
           printf '%s\n' "$GITHUB_SHA" > out/sheng-u-boot-experimental-boot_b.img.source-revision
       - name: Build Android A direct-entry RC image
         run: |
-          nix build ./nixos#shengUbootAndroidDirectV4ProbeBootimg \
-            --print-build-logs \
+          nix build --no-update-lock-file ./nixos#shengUbootAndroidDirectV4ProbeBootimg \
             --out-link out/sheng-u-boot-android-direct-v4-boot_b.img
-          file out/sheng-u-boot-android-direct-v4-boot_b.img
+          test -s out/sheng-u-boot-android-direct-v4-boot_b.img
           (cd out && sha256sum sheng-u-boot-android-direct-v4-boot_b.img > sheng-u-boot-android-direct-v4-boot_b.img.sha256)
           printf '%s\n' "$GITHUB_SHA" > out/sheng-u-boot-android-direct-v4-boot_b.img.source-revision
       - name: Upload experimental boot image

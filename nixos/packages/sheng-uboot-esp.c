@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0+
 /* linux-boot 的 GPT 检查和本次启动的写入边界。仅用于 sheng Direct 和 Preview。 */
 #include <blk.h>
+#include <command.h>
 #include <dm.h>
 #include <dm/device-internal.h>
 #include <env.h>
@@ -321,25 +322,18 @@ struct udevice *sheng_esp_partition(void)
 	return NULL;
 }
 
-/* 仅在同一 ESP 上确认请求已消费且目标不存在后创建一次。失败不重写或删除。 */
-int sheng_esp_save_report(void *data, size_t len)
+static int do_sheng_esp(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
-	static const char path[] = "/SHENG/UXFDT.TXT";
-	loff_t size, done;
-	void *copy;
-	int ret = 1;
-
-	if (sheng_esp_check(true) || !env_get("sheng_pending") ||
-	    strcmp(env_get("sheng_pending"), "empty") ||
-	    sheng_fat_file_size("UXFDT.TXT", &size) != -ENOENT)
-		return 1;
-	copy = malloc_cache_aligned(len);
-	if (!copy)
-		return 1;
-	if (!file_fat_write(path, data, 0, len, &done) && done == len &&
-	    !sheng_fat_file_size("UXFDT.TXT", &size) && size == len &&
-	    !fat_read_file(path, copy, 0, len, &done) && done == len && !memcmp(data, copy, len))
-		ret = 0;
-	free(copy);
-	return ret;
+	if (argc != 2)
+		return CMD_RET_USAGE;
+	if (!strcmp(argv[1], "select"))
+		return sheng_esp_select();
+	if (!strcmp(argv[1], "check"))
+		return sheng_esp_check(false);
+	if (!strcmp(argv[1], "pending"))
+		return sheng_esp_check(true);
+	return CMD_RET_USAGE;
 }
+
+U_BOOT_CMD(sheng_esp, 2, 0, do_sheng_esp,
+	   "verify the unique Sheng ESP and inspect NEXT.ENV", "select|check|pending");

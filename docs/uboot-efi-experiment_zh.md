@@ -657,11 +657,17 @@ bootctl --esp-path=/boot list
 sudo sheng-efi status
 ```
 
-同步先发布新世代条目并写入默认项，再删除已失效的数字世代条目，最后重建
-`manifest.sha256`。固定的 NixOS EFI 条目、社区条目、Android 配置及其文件仍会保留。
-对旧系统直接执行 `bash nixos/scripts/sheng-efi-generations.sh /boot` 时，需要 root 权限，
-并应先确认 ESP 安装或回退已经完成。独立脚本和已安装的管理命令共用一把 ESP 锁，
-但独立脚本只读取 ESP 和系统 profile。
+自动服务、`sheng-efi sync-generations` 和 `sheng-efi-generations /boot` 共用 ESP 锁和
+配置的持久状态目录。直接执行源码脚本仅适用于默认的 `/var/lib/sheng-efi`。
+锁内先检查安装、回退和可选事务标记，再按原 `manifest.sha256` 核对文件集合与内容。
+随后保存同步快照，发布数字世代、切换默认项、清理失效世代，最后复核无关文件并发布清单。
+`loader/random-seed`、暂存的 `*.new` 和 `SHENG/` 下的设备文件不计入该清单。
+
+空 ESP 可从可信的完整载荷初装。旧系统迁移或增加社区文件时，先备份 ESP 和状态目录，
+在没有并发写入的维护环境中，用可信旧清单和独立校验过的新增文件清单组成新基线。
+核对没有遗漏、额外文件或路径冲突后再部署清单，运行 `sheng-efi status` 和同步。
+清单丢失或旧文件不符时先还原匹配备份，禁止直接按当前磁盘内容接管。
+系统安装只接受内容为 `type1` 加一个 LF 的 `loader/entries.srel`，已有其他布局时拒绝覆盖。
 
 需要更新固定载荷时，构建 ESP 文件树并显式安装。
 
@@ -692,8 +698,9 @@ stage-2 配置，先选择匹配的旧系统 profile，再同步菜单。
 ### 中断恢复与实机验收
 
 管理命令串行更新 ESP，定期将文件写回设备。FAT 缺少跨文件事务；断电或 I/O 错误后，
-boot manager、`loader.conf` 与 manifest 可能来自不同更新阶段。同步报告错误后可先看
-`loader.conf` 指向的条目及载荷是否齐全，再重跑同步修复条目和清单。若 `status` 报告
+boot manager、`loader.conf` 与 manifest 可能来自不同更新阶段。世代同步中断时保留
+`generations-pending`，核对固定载荷及无关文件后重跑同步。重试使用快照中的基础条目和
+配置重建菜单，清单尚未落盘也可恢复。若无关文件发生变化，先还原可信备份。若 `status` 报告
 安装中断，重跑同一份 ESP 产物的安装，或在旧载荷和内核仍配对时执行回退。若报告回退
 中断，重跑回退。更早版本遗留的悬空默认项需要从有效备份恢复或明确选定已知可用的
 固定条目。若 FAT 损坏或已无法进入 stage-2，应使用留存的 ESP 备份与已知可启动的
@@ -737,7 +744,7 @@ SHA-256、ESP manifest 和所有列入 manifest 的文件、默认 EFI 条目及
 
 同一候选的最短设备验收顺序是：确认 B 槽及已知可启动的 `boot_b` 备份，安装对应 ESP 载荷，临时启动或刷入对应 U-Boot 镜像；验证普通启动、真实关机插线的画面顺序及有无世代菜单、断电后的冷启动、恢复键进入可用恢复路径；最后从 ABL fastboot 刷回备份 `boot_b` 并再次启动稳定系统。每次记录屏幕画面和实际启动目标，且运行 `systemctl is-system-running`、`systemctl --failed`。关闭图标的候选已完成这组实机检查，充电与冷启动仍出现短暂白屏。
 
-成功到达 `multi-user.target` 后，`sheng-efi-mark-successful.service` 会记录当时配置的 EFI 默认项和时间。
+成功到达 `multi-user.target` 后，`sheng-efi-mark-successful.service` 会记录时间和当时的 `configured-default`，并清除安装待检查标记。
 它是运行时健康记录，不能单独证明用户没有从 systemd-boot 菜单手动选择旧条目；它不会自动清理旧载荷，也不会修改 Android 分区。
 
 `uefi_a`、`uefi_b`、`rescue`、`userdata` 与 Android 固件分区仍不可复用，也没有被写入。
@@ -771,3 +778,57 @@ NixOS 7.3.0 再次启动。B 槽完整哈希与原始备份一致，A 槽关键�
 尚未具备可日常使用的桌面、服务与更新支持。
 实际分区边界和验收记录见 [存储迁移预案](uboot-efi-storage-plan_zh.md)。
 Android A 槽与更多 Linux 的可行性及验收边界见[多系统路线图](uboot-multiboot-roadmap_zh.md)。
+
+## NT36532E 触控实验
+
+QUP1 SE4 的 CPU FIFO 被禁用时，实验 U-Boot 通过 GPI DMA 访问 NT36532E。
+关机充电路径跳过触控初始化。普通启动时，驱动从 `linux-boot:/SHENG/NVTFW.BIN`
+读取设备已安装的 Novatek 固件并下载到 SRAM，随后提供
+`EFI_ABSOLUTE_POINTER_PROTOCOL`。构建产物不内置固件。
+
+在运行 NixOS 的 B 槽验证时，先确认 `/boot` 是 `linux-boot`，且没有待消费的
+`NEXT.ENV` 请求。已安装固件的源文件为
+`/lib/firmware/novatek/novatek_nt36532e_fw.bin`，复制至 `/boot/SHENG/NVTFW.BIN`
+后核对两份文件的 SHA-256。以 root 身份触发一次自检：
+
+```bash
+esp=/dev/disk/by-partlabel/linux-boot
+test -b "$esp" &&
+  test "$(findmnt -n -t vfat -o SOURCE --target /boot/SHENG)" = "$(readlink -f "$esp")" &&
+  test ! -s /boot/SHENG/NEXT.ENV &&
+  printf 'sheng_next=touch-fw\n' > /boot/SHENG/NEXT.ENV &&
+  sync &&
+  systemctl reboot
+```
+
+提交 `10c87b5` 的实验 `boot_b` 于 2026-12-12 完成实机自检。
+`/boot/SHENG/TOUCHFW.TXT` 识别到 NT36532E Cascade，固件下载及初始化总耗时
+124 ms，硬件 CRC 状态无错误，固件与 EFI 的坐标上限均为 `30480 × 20320`，
+10 次静默轮询未报告触点。`NEXT.ENV` 被清空，回到 NixOS 7.3.0 后
+`systemctl is-system-running` 为 `running`，且 Linux 枚举了
+`NVTCapacitiveTouchScreen`。ESP 卸载后 `fsck.vfat -n` 通过。
+
+静默轮询仅覆盖无触点场景。图形引导界面的按下与抬起、全屏坐标及选定系统的实际交接
+需要点按验收。图形预览从 systemd-boot 的 `Sheng Boot UI (Preview)` 条目进入。
+
+### GPI DMA 交接与验收
+
+`common/0009` 将 TX/RX/事件环限定在 SPI claim 至 release 期间。正常完成事件必须对应本次提交的末尾 TRE。传输超时或完成事件异常时，先停止并释放整组 DMA，再释放 bounce buffer，并在本次启动中禁用该 SPI 总线。CPU 侧分配失败发生在提交 GPI 命令之前，可以释放已分配的内存并返回错误。
+
+SPI release 先确认两个通道均 STOP，再依次 RESET 两通道、DE_ALLOC 两通道及事件环，之后关闭 GPI 中断、释放三个环和 GPII 软件占用。Linux `drivers/dma/qcom/gpi.c` 说明 DE_ALLOC 完成后 `CNTXT0` 可能保留原值，因此以对应通道或事件环的控制 IRQ 确认为准。ALLOCATE、START、STOP 或 RESET 还需要匹配的硬件状态。控制命令未获确认时，固件保留本次 DMA 对象，在 U-Boot 停机等待恢复。屏幕或串口可能出现 `GPII… cmd … unconfirmed` 和 `Please RESET the board`。
+
+U-Boot `a06e89ab05eaa` 的 `lib/efi_loader/efi_boottime.c` 在校验 map key 后调用退出事件，再尝试 DM 移除。DM 移除的返回值无法阻止 EFI 交接。`sheng/0012` 先禁止继续轮询，再在退出事件内释放 SPI 和 GPIO。`DM_FLAG_OS_PREPARE` 仍负责兜底处理原生启动和未通过触控退出回调释放的 SPI 总线。Linux `bb2af7b1bcd7` 的 GPI 驱动为自身的活动通道申请 IRQ 和 DMA ring，SPI GENI 驱动负责时钟、运行时电源管理和 SPI IRQ。U-Boot 在 GPI 停机期间保留访问所需的 QUP 时钟，设备移除时清理 SE 中断及串行时钟配置。QUP wrapper 的时钟投票由接手系统管理。
+
+SPI4 的 GPI 控制器通过 `apps_smmu` 使用 SID `0xb6`。上游 `qcom-hyp-smmu.c` 只建立恒等地址访问，允许复用已有映射，移除回调无解除映射操作。环与 bounce buffer 使用物理地址，没有逐缓冲区映射可撤销。保留堆块只能防止 U-Boot 分配器重用该内存。上游 `efi_memory.c` 将普通 U-Boot 内存交给 EFI boot services，Linux `drivers/firmware/efi/efi-init.c` 将 EFI boot-services code/data 视为可用 RAM。因此只保留堆块或屏蔽中断均不能保护交接后的内存。当前候选依赖完整硬件确认或停止交接，无需推测 GPI、GCC 或 SMMU 复位寄存器。
+
+| 场景 | 源码行为与实机验收 |
+| --- | --- |
+| 无固件或文件头校验失败 | 在申请 SPI 前返回，EFI 保留按键输入。临时移走 `NVTFW.BIN`，确认没有触控注册日志，并使用实体按键启动旧条目。 |
+| 无触屏、ID 不匹配或固件信息无法读取 | 在可确认安全停机的情况下，释放 DMA 后返回按键路径。用临时测试镜像在芯片识别处返回 `-ENODEV` 模拟无触屏，无需拆机。 |
+| 关机插线充电 | `sheng_charger_boot=1` 跳过固件加载，直启配置也跳过一次性触控探针。确认直接显示电池界面，且无触控初始化日志。 |
+| 静默轮询、点按和误触 | 自检要求 10 次有效样本均无触点，轮询错误计入失败。在预览中验证四角、中心、按下和抬起，确认静默及滑过时未误选旧系统或 Android。触控驱动只上报输入，菜单选择由 EFI 应用处理。 |
+| 正常交接及旧系统回退 | 在同一 RAM 启动中先执行 `sheng_touch_probe --fw-test --save`，再进入 EFI 触控菜单，覆盖 GPII 释放后重分配。分别用实体键和触屏进入已知可启动的旧条目，核对启动目标、Linux 触屏重新枚举和 GPI/SMMU 日志。 |
+
+实机优先使用 RAM 镜像，保留已验证的 `boot_b` 及 SHA-256。可在单独、不发布的测试构建中忽略单个目标控制 IRQ，依次模拟 START、STOP、RESET 和事件环 DE_ALLOC 的确认超时。该方法验证 U-Boot 是否停止交接，实际硬件命令仍可能已完成。记录串口、当前 GPII/通道/命令及目标系统是否启动。若出现错误目标、进入下一系统、SMMU fault、环异常或冷启动无法恢复，结束试验并从 ABL 恢复已知可启动镜像。确认冷恢复能力前，勿依赖热重启消除 DMA 状态。恢复后可临时移走 `NVTFW.BIN` 使用实体键，其他分区无需刷写。
+
+离线验证使用 `nix build --offline --no-write-lock-file --no-link --print-out-paths -L ./nixos#packages.x86_64-linux.shengUbootAndroidBootimg ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg`，两份 U-Boot 镜像均从 x86_64 交叉构建成功。宿主机 MMIO 模拟测试覆盖 28 种控制命令、分配和传输组合，包括带活跃 bounce buffer 的停机失败。构建与模拟只验证软件控制流，实机命令时序、触控点按和冷恢复仍待验收。本改动对应 U-Boot `boot_b`，无需重建 rootfs。

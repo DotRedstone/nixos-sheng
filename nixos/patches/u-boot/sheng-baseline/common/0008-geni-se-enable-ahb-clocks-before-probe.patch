@@ -14,11 +14,25 @@ and enabled before reading its GENI_FW_REVISION_RO.
 
 --- a/drivers/misc/qcom_geni.c
 +++ b/drivers/misc/qcom_geni.c
-@@ -10,0 +11 @@
+@@ -8,6 +8,7 @@
+ 
+ #include <blk.h>
+ #include <part.h>
 +#include <clk.h>
-@@ -36,0 +38 @@
+ #include <dm/device.h>
+ #include <dm/read.h>
+ #include <dm/device-internal.h>
+@@ -34,6 +35,7 @@ struct qup_se_rsc {
+ 
+ struct geni_se_plat {
+ 	bool need_firmware_load;
 +	struct clk_bulk clks;
-@@ -396,0 +399,9 @@
+ };
+ 
+ /**
+@@ -395,19 +397,58 @@ int qcom_geni_load_firmware(phys_addr_t qup_base,
+ static int geni_se_of_to_plat(struct udevice *dev)
+ {
 +	struct geni_se_plat *plat = dev_get_plat(dev);
 +
 +	plat->need_firmware_load = false;
@@ -28,9 +42,14 @@ and enabled before reading its GENI_FW_REVISION_RO.
 +
 +static int geni_se_probe(struct udevice *dev)
 +{
-@@ -399,0 +411 @@
+ 	ofnode child;
+ 	struct resource res;
+ 	u32 proto;
 +	int ret;
-@@ -403,0 +416,13 @@
+ 	struct geni_se_plat *plat = dev_get_plat(dev);
+ 
+ 	plat->need_firmware_load = false;
+ 
 +	ret = clk_get_bulk(dev, &plat->clks);
 +	if (!ret && plat->clks.count) {
 +		ret = clk_enable_bulk(&plat->clks);
@@ -44,11 +63,15 @@ and enabled before reading its GENI_FW_REVISION_RO.
 +		return 0;
 +	}
 +
-@@ -404,0 +430,2 @@
+ 	dev_for_each_subnode(child, dev) {
 +		struct clk se_clk;
 +
-@@ -409,0 +437,14 @@
-+
+ 		if (!ofnode_is_enabled(child))
+ 			continue;
+ 
+ 		if (ofnode_read_resource(child, 0, &res))
+ 			continue;
+ 
 +		ret = clk_get_by_name_nodev(child, "se", &se_clk);
 +		if (ret) {
 +			dev_warn(dev, "Skip %s: se clk unavailable: %d\n",
@@ -62,5 +85,15 @@ and enabled before reading its GENI_FW_REVISION_RO.
 +			continue;
 +		}
 +		udelay(10);
-@@ -577,0 +619 @@
++
+ 		proto = readl(res.start + GENI_FW_REVISION_RO);
+ 		proto &= FW_REV_PROTOCOL_MSK;
+ 		proto >>= FW_REV_PROTOCOL_SHFT;
+@@ -575,6 +617,7 @@ U_BOOT_DRIVER(geni_se_qup) = {
+ 	.id = UCLASS_MISC,
+ 	.of_match = geni_ids,
+ 	.of_to_plat = geni_se_of_to_plat,
 +	.probe = geni_se_probe,
+ 	.plat_auto = sizeof(struct geni_se_plat),
+ 	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
+ };

@@ -14,6 +14,39 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 此前构建，不能外推至本候选。当前分支不得视为已发布版本，正式发布前须完成下列
 构建和实机验收，并解决或明确接受硬件回归。
 
+### 可选 EFI 图形菜单
+
+单独构建 `nix build ./nixos#packages.x86_64-linux.shengBootUi -o out/sheng-boot-ui`，
+产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏上 NixOS 与 Android 的整块色面均可点按。
+按下时，触点周围出现沿色面轮廓裁切的短暂扩散反馈。在同一色面抬起即启动，
+在另一面、接缝或空白处抬起会取消。
+有效按压或实体键会暂停倒计时。已解析的 NixOS 默认项在其名称下显示计时，否则计时独立显示。
+触摸空白处时，原倒计时继续。
+音量键移动独立焦点，电源键确认。
+
+Generations 页可点选条目，再点 Start 启动；Default 标明已配置的默认项。
+自定义标题按可用宽度折行，标题相同的条目显示各自的 BLS 文件名。多页时显示当前页码及
+可用方向的翻页按钮，首尾不循环。往返翻页和离开该子页再返回会保留页内选择。
+Tools 提供重启。图形菜单最多保留 48 个 NixOS 条目，包括可解析的默认世代。
+点选 NixOS 和倒计时结束使用同一默认策略。配置或条目未读全、默认项无法确定时，
+清除一次性选择并交给 systemd-boot 决定。明确选定的世代仍按其文件名交接。
+一次性选择写入或清除失败时留在图形菜单。标准入口默认静默，已有的加载器超时策略会保留。
+目录超量或需要选择其他 EFI 条目时，
+从实体音量减键打开 U-Boot 的维护菜单并选择 **System boot entries (recovery)**。
+详细的默认匹配、目录容量和发行版身份规则见[图形菜单的只读目录](community-linux-efi-entry_zh.md#图形菜单的只读目录)。
+
+主屏在两个系统时使用曲面，系统更多时使用按页浏览的大触控区域。只在系统具有多个条目
+时提供版本选择，NixOS 保留 Generations 入口。其他发行版通过各自的 Linux Type #1 条目
+加载。Android A 仍使用专用交接。USB 和外部介质的发现依赖固件的设备支持。
+
+包构建会运行主机预览及模拟输入检查。预览器
+`nixos/packages/sheng-efi-apps/tools/preview_boot_ui.c` 与 EFI 共用绘制代码。
+三个输出文件名依次对应主屏、Android 按键焦点和世代页。可继续指定宽、高、
+`--long-catalog`（或 `--sample`），Android 按下态的输出文件名和从 1 开始的世代页码。
+`--multiboot` 和 `--debian-android` 各输出一张对应组合的首页。
+[一级图形入口](uboot-ui-entry-preview_zh.md)说明 Preview 镜像的默认启动路径、可选应用管理与回退。
+普通 DirectV4 保留文本入口，安装应用不会切换固件。实机需检查触点映射、实体键和系统交接。
+
 ## 内核与用户态兼容性
 
 | 项目 | 源码审计 | 候选处理及验收 |
@@ -50,7 +83,7 @@ nix build ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
 
 对应 workflow：Build Sheng U-Boot EFI boot image、Build Sheng U-Boot EFI payload、
 Build NixOS RootFS、Build Sheng Kernel、Check Public Flake；存储恢复按需单独运行。
-在分支手动触发并保持 skip_release=true；现有正式 release 打包流程针对旧启动链，
+在分支手动触发，Kernel 和 RootFS 保留 `upload_artifact=true`。正式发布流程针对传统启动链，
 本候选不触发 tag 或发布。各附件先核对 `source-revision`，再核对 SHA-256：
 
 ```sh

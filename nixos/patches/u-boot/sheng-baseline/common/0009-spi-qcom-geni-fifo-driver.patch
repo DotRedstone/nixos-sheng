@@ -22,8 +22,10 @@ drivers/dma/qcom/gpi.c:
 
 --- a/drivers/spi/Kconfig
 +++ b/drivers/spi/Kconfig
-@@ -464,0 +465,9 @@
-+
+@@ -463,6 +463,15 @@ config SPI_QUP
+ 	  mode supports up to 50MHz, up to four chip selects, programmable
+ 	  data path from 4 bits to 32 bits and numerous protocol variants.
+ 
 +config SPI_QCOM_GENI
 +	bool "Qualcomm GENI SPI controller driver"
 +	depends on DM_SPI && ARCH_SNAPDRAGON
@@ -32,10 +34,20 @@ drivers/dma/qcom/gpi.c:
 +	  (GENI) QUPv3 SPI controller (compatible = "qcom,geni-spi"). Supports
 +	  standard SPI transfers using hardware chip select lines and polling
 +	  GSI/GPI DMA when TrustZone disables the SE FIFO interface.
++
+ config RENESAS_RPC_SPI
+ 	bool "Renesas RPC SPI driver"
+ 	depends on RCAR_64 || RZA1
 --- a/drivers/spi/Makefile
 +++ b/drivers/spi/Makefile
-@@ -70,0 +71 @@
+@@ -68,6 +68,7 @@ obj-$(CONFIG_OMAP3_SPI) += omap3_spi.o
+ obj-$(CONFIG_PIC32_SPI) += pic32_spi.o
+ obj-$(CONFIG_PL022_SPI) += pl022_spi.o
+ obj-$(CONFIG_SPI_QUP) += spi-qup.o
 +obj-$(CONFIG_SPI_QCOM_GENI) += spi-geni-qcom.o
+ obj-$(CONFIG_SPI_MXIC) += spi-mxic.o
+ obj-$(CONFIG_RENESAS_RPC_SPI) += renesas_rpc_spi.o
+ obj-$(CONFIG_ROCKCHIP_SFC) += rockchip_sfc.o
 --- /dev/null
 +++ b/drivers/spi/spi-geni-qcom.c
 @@ -0,0 +1,1641 @@

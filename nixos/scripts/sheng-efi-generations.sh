@@ -35,6 +35,33 @@ lock_esp() {
   loader_conf=$esp/loader/loader.conf
 }
 
+backup_directory() {
+  if [[ -L $state/previous || -e $state/previous ]]; then
+    [[ -d $state/previous ]] || efi_error 'Missing previous EFI snapshot.'
+    printf '%s\n' "$state/previous"
+  else
+    # 兼容已安装系统的平铺备份。
+    printf '%s\n' "$state"
+  fi
+}
+
+verify_esp_manifest() (
+  local temp
+  [[ -s $esp/manifest.sha256 ]] || efi_error 'Missing ESP manifest. Restore a verified baseline before continuing.'
+  temp=$(mktemp -d)
+  trap 'rm -rf -- "$temp"' EXIT
+  write_manifest "$esp" | LC_ALL=C sort > "$temp/actual"
+  LC_ALL=C sort -- "$esp/manifest.sha256" > "$temp/expected"
+  cmp -- "$temp/actual" "$temp/expected"
+)
+
+require_settled() {
+  local backup
+  backup=$(backup_directory)
+  [[ ! -e $backup/installing && ! -e $state/installing && ! -e $state/rollback-in-progress ]] ||
+    efi_error 'An EFI update is incomplete. Retry install or rollback before continuing.'
+}
+
 resolve_base() {
   local default_entry=$1 selected_linux base
   [[ $default_entry =~ ^nixos-sheng-[A-Za-z0-9._-]+\.conf$ && -f $entries/$default_entry ]] ||
@@ -177,25 +204,73 @@ publish_generations() {
   done
 
   write_manifest "$esp" > "$staging/manifest.sha256"
+  if [[ -n ${2:-} ]]; then
+    protected_files < "$staging/manifest.sha256" | cmp -- "$2" -
+  fi
   mv -T -- "$staging/manifest.sha256" "$esp/manifest.sha256"
   sync -f "$esp"
   echo "Synced NixOS generations; default is $selected."
 }
 
+# 同步只拥有数字世代和 loader.conf。中断时从已校验的配置重新生成，
+# 不把可能只发布了一半的菜单当作下一次同步的输入。
+protected_files() {
+  LC_ALL=C awk '
+    $2 == "loader/loader.conf" && NF == 2 {next}
+    $2 ~ /^loader\/entries\/nixos-sheng-generation-[0-9]+\.conf$/ && NF == 2 {next}
+    {print}
+  ' | LC_ALL=C sort
+}
+
 sync_generations() {
-  local base
-  base=$(resolve_base "$(field default "$loader_conf")")
+  local base pending=$state/generations-pending
+  require_settled
+  [[ ! -e $state/optional-pending ]] ||
+    efi_error 'Run sheng-efi rollback-optional before syncing generations.'
+  if [[ -d $pending ]]; then
+    base=$(<"$pending/base")
+    [[ $base =~ ^nixos-sheng-[A-Za-z0-9._-]+\.conf$ ]] || efi_error 'Invalid sync snapshot.'
+    write_manifest "$esp" | protected_files | cmp -- "$pending/protected" -
+  else
+    verify_esp_manifest
+    base=$(resolve_base "$(field default "$loader_conf")")
+  fi
   read_payload "$entries/$base" "$esp"
   start_staging
   prepare_generations "$entries/$base"
-  publish_generations "$loader_conf"
+  commit_generations "$base"
 }
 
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
-  set -euo pipefail
+commit_generations() {
+  local base=$1 pending=$state/generations-pending transaction
+  if [[ ! -d $pending ]]; then
+    install -d -m 0700 -- "$state"
+    transaction=$(mktemp -d "$state/generations.XXXXXXXX")
+    printf '%s\n' "$base" > "$transaction/base"
+    install -m 0600 -- "$loader_conf" "$transaction/loader.conf"
+    protected_files < "$esp/manifest.sha256" > "$transaction/protected"
+    sync -f "$state"
+    mv -T -- "$transaction" "$pending"
+    sync -f "$state"
+  fi
+  publish_generations "$pending/loader.conf" "$pending/protected"
+  # 先移走事务指针，清理中断也不会留下残缺的活动快照。
+  transaction=$(mktemp -d "$state/finished.XXXXXXXX")
+  mv -T -- "$pending" "$transaction"
+  sync -f "$state"
+  rm -rf -- "$transaction"
+}
+
+standalone_generations() {
   esp=${1:?ESP path required}
   profiles=${2:-/nix/var/nix/profiles}
   nix_store=/nix/store
   lock_esp
   sync_generations
+}
+
+if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
+  set -euo pipefail
+  state=/var/lib/sheng-efi
+  standalone_generations "$@"
 fi

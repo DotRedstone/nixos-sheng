@@ -49,6 +49,8 @@ create_image() {
   # mkfs.ext4 -d 读取源树的 inode 属主。fakeroot 将 chown 和 mkfs 放在
   # 同一个会话中，避免把宿主构建用户写入镜像，也不需要真实 root 权限。
   # 使用 e2fsprogs 自带的假时间，避免叠加两套 LD_PRELOAD。
+  # 位置参数由 fakeroot 内部的 Bash 展开。
+  # shellcheck disable=SC2016
   fakeroot -- bash -eu -c '
     chown -hR 0:0 .
     chown 0:"$2" nix/store
@@ -88,6 +90,8 @@ resize_image() (
 
 check_ownership() {
   local root=$1 store_gid=${2:-30000} path expected actual bad
+  # find -P 不跟随起始路径的符号链接，必须先确认递归检查的根。
+  [[ -d $root/nix && ! -L $root/nix ]] || die "invalid rootfs Nix directory"
   for path in / /nix /nix/store /nix/var/nix /nix/var/nix/profiles \
       /nix/var/nix/profiles/system-1-link /nix/var/nix/profiles/system \
       /nix-path-registration; do
@@ -100,6 +104,7 @@ check_ownership() {
   done
   [[ -d $root/nix/store && ! -L $root/nix/store ]] ||
     die "invalid rootfs store directory"
+  [[ $(stat -c %a -- "$root/nix/store") == 1775 ]] || die "invalid rootfs store mode"
   [[ -n $(find "$root/nix/store" -mindepth 1 -maxdepth 1 -print -quit) ]] ||
     die "empty rootfs store"
   # 不跟随符号链接（包括 profile 和 store 中的绝对链接）。

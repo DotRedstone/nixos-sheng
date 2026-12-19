@@ -21,21 +21,42 @@ on:
       release_name:
         description: "Optional title; defaults to the tag and built kernel version"
         required: false
-      kernel_run_id:
-        description: "Boot run ID (optional, for the selected commit)"
-        required: false
-      minimal_rootfs_run_id:
-        description: "Minimal rootfs run ID (optional, for the selected commit)"
-        required: false
-      gnome_rootfs_run_id:
-        description: "GNOME rootfs run ID (optional, for the selected commit)"
-        required: false
+      create_tag_only:
+        description: "Only create a new approved tag from sheng (no release)"
+        type: boolean
+        default: false
 
 concurrency:
   group: publish-release-${{ inputs.tag_name || github.ref_name }}
 
 jobs:
+  create-tag:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.create_tag_only &&
+      github.ref == 'refs/heads/sheng' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Create a new tag only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+          CREATE_TAG_ONLY: ${{ inputs.create_tag_only }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sheng-release-artifacts.py check
+          bash scripts/sheng-release-tag.sh create
+
   release:
+    if: >-
+      (github.event_name == 'push' && github.event.deleted == false) ||
+      (github.event_name == 'workflow_dispatch' && !inputs.create_tag_only && inputs.tag_name != '')
     name: Publish Combined Release
     runs-on: ubuntu-latest
     permissions:
@@ -44,6 +65,18 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Check approved runs and existing tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/sheng-release-tag.sh verify
+          python3 scripts/sheng-release-artifacts.py check
 
       - name: Install release packaging tools
         run: |
@@ -55,100 +88,45 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
-          INPUT_KERNEL_RUN: ${{ inputs.kernel_run_id }}
-          INPUT_MINIMAL_RUN: ${{ inputs.minimal_rootfs_run_id }}
-          INPUT_GNOME_RUN: ${{ inputs.gnome_rootfs_run_id }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-
           die() { echo "$*" >&2; exit 1; }
-
-          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]] ||
-            die "Invalid release tag: $RELEASE_TAG"
-          expected_sha="$(git rev-parse HEAD)"
-          test "$expected_sha" = "$GITHUB_SHA" || die "Checkout differs from the workflow SHA"
-
-          find_run() {
-            local workflow=$1 artifact=$2 runs run_id matches
-            runs="$(gh run list --workflow "$workflow" --commit "$expected_sha" \
-              --status success --limit 30 --json databaseId --jq '.[].databaseId')" || return
-            for run_id in $runs; do
-              matches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" \
-                --jq ".artifacts[] | select(.name == \"$artifact\" and .expired == false) | .name")" || return
-              if [[ $matches == "$artifact" ]]; then
-                printf '%s\n' "$run_id"
-                return 0
-              fi
-            done
-            return 1
-          }
-
-          download_artifact() {
-            local workflow=$1 artifact=$2 run_id=$3 destination=$4
-            if [[ -z $run_id ]]; then
-              run_id="$(find_run "$workflow" "$artifact")" ||
-                die "No successful $workflow run with $artifact for $expected_sha"
-            fi
-            [[ $run_id =~ ^[1-9][0-9]*$ ]] || die "Invalid run ID: $run_id"
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" |
-              jq -e --arg sha "$expected_sha" --arg workflow ".github/workflows/$workflow" \
-                '.head_sha == $sha and .conclusion == "success" and (.path | split("@")[0]) == $workflow' \
-                >/dev/null || die "Run $run_id must be a successful $workflow run for $expected_sha"
-            echo "Downloading $artifact from run $run_id" >&2
-            gh run download "$run_id" --name "$artifact" --dir "$destination" >&2 || return
-            printf '%s\n' "$run_id"
-          }
-
-          mkdir release-artifacts
+          expected_sha="$GITHUB_SHA"
+          mkdir release-artifacts release-upload
+          provenance=release-upload/build-provenance.txt
           boot_dir=release-artifacts/boot
-          boot_run="$(download_artifact kernel.yml sheng-mobile-nixos-boot "$INPUT_KERNEL_RUN" "$boot_dir")"
-          kernel_version="$(sed -n 's/^[[:space:]]*version = "\([^"]*\)";/\1/p' \
-            nixos/hardware/xiaomi-sheng/kernel/default.nix)"
-          [[ $kernel_version =~ ^[A-Za-z0-9._+-]+$ ]] || die "Invalid kernel version in source"
-          boot_kernel="$(cat "$boot_dir/kernel.store-path")"
-          [[ $boot_kernel =~ ^/nix/store/[0-9a-z]{32}-linux-([A-Za-z0-9._+-]+)$ && ${BASH_REMATCH[1]} == "$kernel_version" ]] ||
-            die "Boot kernel identity does not match $kernel_version"
-          test "$(cat "$boot_dir/source-revision")" = "$expected_sha" || die "Boot artifact SHA mismatch"
-          test -s "$boot_dir/boot_sheng_nixos.img" || die "Missing Mobile NixOS boot image"
-          (
-            cd "$boot_dir"
-            sha256sum -- boot.sha256 boot_sheng_nixos.img kernel.store-path \
-              "sheng-linux-$kernel_version-modules.tar.gz" source-revision | LC_ALL=C sort |
-              cmp - <(LC_ALL=C sort sha256sums.txt)
-          ) || die "Boot artifact checksum manifest mismatch"
+          python3 scripts/sheng-release-artifacts.py download boot > "$provenance"
+          boot_kernel="$(bash scripts/sheng-verify-boot-artifact.sh "$boot_dir" "$expected_sha")"
+          kernel_version=${boot_kernel#*-linux-}
 
           prefix="nixos-sheng-${RELEASE_TAG}-kernel-${kernel_version}"
-          mkdir release-upload
           mv "$boot_dir/boot_sheng_nixos.img" "release-upload/${prefix}-boot.img"
-          printf 'source_revision=%s\nkernel_version=%s\nkernel_store_path=%s\nboot_run=%s\n' \
-            "$expected_sha" "$kernel_version" "$boot_kernel" "$boot_run" > release-upload/build-provenance.txt
+          printf 'source_revision=%s\nkernel_version=%s\nkernel_store_path=%s\n' \
+            "$expected_sha" "$kernel_version" "$boot_kernel" >> "$provenance"
 
-          # Download and package one rootfs at a time to limit scratch usage.
+          # 每次只展开一个 rootfs，缩容前核对签收的原始镜像摘要。
           for flavor in minimal gnome; do
-            if [[ $flavor == minimal ]]; then
-              artifact=nixos-sheng-rootfs-mobileRootfsImage
-              requested_run=$INPUT_MINIMAL_RUN
-            else
-              artifact=nixos-sheng-rootfs-mobileRootfsImageGnome
-              requested_run=$INPUT_GNOME_RUN
-            fi
             directory="release-artifacts/rootfs-$flavor"
-            run_id="$(download_artifact nixos-rootfs.yml "$artifact" "$requested_run" "$directory")"
-            test "$(cat "$directory/rootfs.source-revision")" = "$expected_sha" ||
+            python3 scripts/sheng-release-artifacts.py download "$flavor" >> "$provenance"
+            for file in rootfs.source-revision rootfs.kernel.store-path rootfs.sha256; do
+              [[ -f $directory/$file && ! -L $directory/$file ]] || die "Invalid $flavor $file"
+            done
+            printf '%s\n' "$expected_sha" | cmp -s - "$directory/rootfs.source-revision" ||
               die "$flavor artifact SHA mismatch"
-            test "$(cat "$directory/rootfs.kernel.store-path")" = "$boot_kernel" ||
+            printf '%s\n' "$boot_kernel" | cmp -s - "$directory/rootfs.kernel.store-path" ||
               die "$flavor rootfs kernel closure differs from boot"
             images=("$directory"/*.img)
-            [[ ${#images[@]} == 1 && ${images[0]##*/} == nixos-sheng-"$flavor"-*.img && -s ${images[0]} ]] ||
+            [[ ${#images[@]} == 1 && ${images[0]##*/} == nixos-sheng-"$flavor"-*.img && -s ${images[0]} && -f ${images[0]} && ! -L ${images[0]} ]] ||
               die "Expected exactly one $flavor rootfs image"
             (cd "$directory" && sha256sum -- "${images[0]##*/}" | cmp - rootfs.sha256) ||
               die "$flavor rootfs image checksum mismatch"
-            printf '%s_rootfs_run=%s\n' "$flavor" "$run_id" >> release-upload/build-provenance.txt
 
             # Stage-1 grows this filesystem to fill linux on first boot.
             output="release-upload/${prefix}-rootfs-${flavor}.img"
             mv "${images[0]}" "$output"
+            chmod u+w "$output"
             bash scripts/sheng-rootfs-image.sh geometry "$output"
             e2fsck -fn "$output"
             resize2fs -M "$output"
@@ -179,21 +157,46 @@ jobs:
         run: |
           set -euo pipefail
           notes_file="docs/releases/${RELEASE_TAG}.md"
-          if [ -f "$notes_file" ]; then
-            cp "$notes_file" release-body.md
-          else
-            cat > release-body.md <<EOF
-          Mobile NixOS images for Xiaomi Pad 6S Pro 12.4 (sheng), Linux $KERNEL_VERSION.
-          Use the matching boot image in \`boot_b\` and either rootfs in \`linux\`.
-          Check that the extracted image fits the existing partition. Stage-1
-          expands ext4 on first boot. Keep Android on slot A and preserve userdata.
-          See the [flashing and rollback guide](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_SHA/docs/install-dualboot.md)
-          and the [hardware status and known issues](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_SHA/README.md#status).
-          EOF
+          exec > release-body.md
+          if [[ -s $notes_file ]]; then
+            cat "$notes_file"
           fi
 
+          # 专版说明与通用说明共用同一份安全提示和本提交的硬件状态。
+          cat <<EOF
+
+          ## 适用设备与已知问题 / Known issues
+
+          Xiaomi Pad 6S Pro 12.4 (sheng), Mobile NixOS, Linux $KERNEL_VERSION.
+          下表区分既往验证结果、本版本不可用的功能和待验收项目。
+
+          EOF
+          awk '/^## Status$/ { status=1; next }
+               status && /^## / { exit }
+               status && /^\|/ { print; rows++ }
+               END { if (rows < 3) exit 1 }' README.md
+          cat <<EOF
+
+          ## 刷写与回滚 / Flashing and rollback
+
+          - 备份数据和原镜像，保留 Android A 槽。不要刷写 \`userdata\`。
+          - 选择 minimal 或 GNOME，下载同一版本的所有分卷，从最后的 \`.zip\` 解出 \`.img\`。
+          - 专用 \`linux\` 分区足够容纳解压后的镜像时无需扩容，首次启动由 stage-1 扩展 ext4。
+            容量不足时停止刷写，先备份并安全扩容。
+          - 完整安装或跨版本升级时须配对刷写本版 boot 到 \`boot_b\` 和 rootfs 到 \`linux\`。
+          - 启动失败时切回保留的 Android A 槽，或恢复上一套匹配的 boot 和 rootfs 备份。
+            参见[安装指南](https://github.com/$GITHUB_REPOSITORY/blob/$RELEASE_SHA/docs/install-dualboot_zh.md)。
+          EOF
+
           printf "\n## Build provenance\n\nSource commit: \`%s\`. See \`build-provenance.txt\` and \`sha256sums.txt\`.\n" \
-            "$RELEASE_SHA" >> release-body.md
+            "$RELEASE_SHA"
+
+      - name: Recheck artifact IDs after packaging
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: python3 scripts/sheng-release-artifacts.py check
 
       - name: Create Combined Release
         env:
@@ -204,16 +207,8 @@ jobs:
           RELEASE_SHA: ${{ steps.artifacts.outputs.head_sha }}
         run: |
           set -euo pipefail
-          # GitHub ignores --target when a tag already exists. Check both
-          # lightweight and annotated tags before attaching any files.
-          tag_refs="$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
-          if [[ -n $tag_refs ]]; then
-            tag_commit="$(awk 'NR == 1 { commit=$1 } $2 ~ /\^\{\}$/ { commit=$1 } END { print commit }' <<< "$tag_refs")"
-            test "$tag_commit" = "$RELEASE_SHA" || {
-              echo "Tag $RELEASE_TAG points to $tag_commit, expected $RELEASE_SHA" >&2
-              exit 1
-            }
-          fi
-          gh release create "$RELEASE_TAG" release-upload/* --target "$RELEASE_SHA" \
+          test "$RELEASE_SHA" = "$GITHUB_SHA"
+          bash scripts/sheng-release-tag.sh verify
+          gh release create "$RELEASE_TAG" release-upload/* --verify-tag \
             --title "${RELEASE_NAME:-NixOS Sheng $RELEASE_TAG (kernel $KERNEL_VERSION)}" \
             --notes-file release-body.md

@@ -17,8 +17,10 @@ Support SPI4 (spi@a90000 on QUPv3 WRAP1 SE4) on SM8550:
 
 --- a/drivers/clk/qcom/clock-sm8550.c
 +++ b/drivers/clk/qcom/clock-sm8550.c
-@@ -24,0 +25,47 @@
-+
+@@ -23,6 +23,53 @@
+ /* bi_tcxo_div2 divided after RPMh output */
+ #define TCXO_DIV2_RATE	(TCXO_RATE / 2)
+ 
 +#define GPLL0_OUT_MAIN_RATE	600000000UL
 +#define GPLL0_OUT_EVEN_RATE	300000000UL
 +
@@ -65,16 +67,32 @@ Support SPI4 (spi@a90000 on QUPv3 WRAP1 SE4) on SM8550:
 +
 +	return rate ? rate : TCXO_DIV2_RATE;
 +}
-@@ -96,0 +144,8 @@
-+				     freq->pre_div, freq->m, freq->n, freq->src, 16);
-+		return freq->freq;
++
+ static const struct freq_tbl ftbl_gcc_qupv3_wrap1_s2_clk_src[] = {
+ 	F(7372800, CFG_CLK_SRC_GPLL0_EVEN, 1, 384, 15625),
+ 	F(14745600, CFG_CLK_SRC_GPLL0_EVEN, 1, 768, 15625),
+@@ -94,8 +137,16 @@ static ulong sm8550_set_rate(struct clk *clk, ulong rate)
+ 	case GCC_QUPV3_WRAP1_S7_CLK: /* UART7 */
+ 		freq = qcom_find_freq(ftbl_gcc_qupv3_wrap1_s2_clk_src, rate);
+ 		clk_rcg_set_rate_mnd(priv->base, 0x18898,
+ 				     freq->pre_div, freq->m, freq->n, freq->src, 16);
+ 		return freq->freq;
 +	case GCC_QUPV3_WRAP1_S4_CLK: /* SPI4 */
 +		if (readl(priv->base + QUPV3_WRAP1_S4_CMD_RCGR + SE_CMD_DFSR_OFFSET) &
 +		    SE_CMD_DFS_EN)
 +			return sm8550_qup_dfs_level0_rate(priv->base, QUPV3_WRAP1_S4_CMD_RCGR);
 +		freq = qcom_find_freq(ftbl_gcc_qupv3_wrap1_s2_clk_src, rate);
 +		clk_rcg_set_rate_mnd(priv->base, QUPV3_WRAP1_S4_CMD_RCGR,
-@@ -240,0 +296,18 @@
++				     freq->pre_div, freq->m, freq->n, freq->src, 16);
++		return freq->freq;
+ 	case GCC_SDCC2_APPS_CLK:
+ 		freq = qcom_find_freq(ftbl_gcc_sdcc2_apps_clk_src, rate);
+ 		clk_rcg_set_rate_mnd(priv->base, 0x14018,
+@@ -237,7 +287,25 @@ static int sm8550_enable(struct clk *clk)
+ 	case GCC_PCIE_1_PIPE_CLK:
+ 		// GCC_PCIE_1_PIPE_CLK_SRC
+ 		clk_phy_mux_enable(priv->base, 0x8d078, true);
+ 		break;
 +	case GCC_QUPV3_WRAP1_S4_CLK: {
 +		int ret;
 +
@@ -93,7 +111,16 @@ Support SPI4 (spi@a90000 on QUPv3 WRAP1 SE4) on SM8550:
 +		udelay(10);
 +		break;
 +	}
+ 	}
+ 
+ 	return qcom_gate_clk_en(priv, clk->id);
 --- a/drivers/pinctrl/qcom/pinctrl-sm8550.c
 +++ b/drivers/pinctrl/qcom/pinctrl-sm8550.c
-@@ -16,0 +17 @@
+@@ -14,6 +14,7 @@
+ static char pin_name[MAX_PIN_NAME_LEN] __section(".data");
+ 
+ static const struct pinctrl_function msm_pinctrl_functions[] = {
 +	{"qup1_se4", 1},
+ 	{"qup1_se7", 1},
+ 	{"gpio", 0},
+ 	{"pcie1_clk_req_n", 1},

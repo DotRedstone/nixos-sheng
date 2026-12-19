@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0+
-/* 仅编入 sheng Direct 与 Preview。控制台和 booti 由环境脚本负责。 */
+/* 仅编入绑定 FD 的 sheng Preview 与回归沙盒。控制台和 booti 由环境脚本负责。 */
 #include <blk.h>
 #include <command.h>
 #include <part.h>
@@ -56,6 +56,8 @@ static int next_request(bool encode)
 {
 	static const char ui[] = "sheng_next=boot-ui\n";
 	static const char android[] = "sheng_next=android-a\n";
+	static const char touch[] = "sheng_next=touch-probe\n";
+	static const char firmware[] = "sheng_next=touch-fw\n";
 	static const char diagnostic[] = "sheng_next=unixnu-fdt\n";
 	static const char unixnu[] = "sheng_next=unixnu\n";
 	ulong addr = env_get_hex("scriptaddr", 0);
@@ -79,6 +81,10 @@ static int next_request(bool encode)
 		env_set("sheng_next", NULL);
 		if (len == sizeof(unixnu) - 1 && !memcmp(buf, unixnu, len))
 			ret = env_set("sheng_next", "unixnu");
+		else if (len == sizeof(touch) - 1 && !memcmp(buf, touch, len))
+			ret = env_set("sheng_next", "touch-probe");
+		else if (len == sizeof(firmware) - 1 && !memcmp(buf, firmware, len))
+			ret = env_set("sheng_next", "touch-fw");
 		else if (len == sizeof(diagnostic) - 1 && !memcmp(buf, diagnostic, len))
 			ret = env_set("sheng_next", "unixnu-fdt");
 		else if (len == sizeof(ui) - 1 && !memcmp(buf, ui, len))
@@ -506,6 +512,29 @@ out:
 	unmap_sysmem(dst);
 out_src:
 	unmap_sysmem(src);
+	return ret;
+}
+
+/* 仅在同一 ESP 上确认请求已消费且目标不存在后创建一次。失败不重写或删除。 */
+static int sheng_esp_save_report(void *data, size_t len)
+{
+	static const char path[] = "/SHENG/UXFDT.TXT";
+	loff_t size, done;
+	void *copy;
+	int ret = 1;
+
+	if (sheng_esp_check(true) || !env_get("sheng_pending") ||
+	    strcmp(env_get("sheng_pending"), "empty") ||
+	    sheng_fat_file_size("UXFDT.TXT", &size) != -ENOENT)
+		return 1;
+	copy = malloc_cache_aligned(len);
+	if (!copy)
+		return 1;
+	if (!file_fat_write(path, data, 0, len, &done) && done == len &&
+	    !sheng_fat_file_size("UXFDT.TXT", &size) && size == len &&
+	    !fat_read_file(path, copy, 0, len, &done) && done == len && !memcmp(data, copy, len))
+		ret = 0;
+	free(copy);
 	return ret;
 }
 

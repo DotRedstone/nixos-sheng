@@ -10,8 +10,8 @@ extern void __real_sheng_ui_build_cards(SHENG_UI_STATE *, const SHENG_BLS_CATALO
 
 static SHENG_UI_STATE *menu;
 static UINT32 fixture_count = 9;
-static BOOLEAN partial_catalog, probe_present, reject_probe, incomplete_probe;
-static EFI_STATUS entry_write_status, entry_clear_status;
+static BOOLEAN partial_catalog, inherited_timeout;
+static EFI_STATUS entry_write_status, entry_clear_status, timeout_status;
 static BOOLEAN menu_suppressed;
 static unsigned loader_clears;
 static unsigned quiet_handoffs;
@@ -48,8 +48,6 @@ EFI_STATUS __wrap_sheng_bls_load_catalog_from_esp(EFI_BOOT_SERVICES *bs, EFI_HAN
 {
     (void)bs; (void)device; (void)discovery;
     sample_catalog(cat, fixture_count);
-    cat->unixnu_present = probe_present;
-    cat->unixnu_ready = probe_present && !incomplete_probe;
     if (partial_catalog) {
         cat->nixos_total = 113;
         cat->nixos_entries[cat->default_nixos_idx].is_default = FALSE;
@@ -140,18 +138,6 @@ static void multiboot_layout_checks(UINT32 w, UINT32 h)
     sheng_ui_set_systems(&ui, &cat, &additional);
     assert(!ui.curved_home && ui.system_count == 8 && ui.system_pages > 1);
     assert(ui.boot_systems[1].count == 2);
-    cat.unixnu_present = TRUE;
-    sheng_ui_set_systems(&ui, &cat, &additional);
-    assert(ui.system_count == 9 && ui.boot_systems[3].count == 2);
-    assert(ui.boot_systems[0].action == SHENG_CARD_BOOT_DEFAULT_NIXOS);
-    assert(ui.boot_systems[1].action == SHENG_CARD_BOOT_ANDROID_A);
-    assert(ui.boot_systems[2].action == SHENG_CARD_BOOT_UNIXNU);
-    ui.nested_mode = TRUE;
-    sheng_ui_set_systems(&ui, &cat, NULL);
-    assert(ui.curved_home && ui.system_count == 2);
-    ui.nested_mode = FALSE;
-    cat.unixnu_present = FALSE;
-    sheng_ui_set_systems(&ui, &cat, &additional);
     for (UINT32 page = 0; page < ui.system_pages; page++) {
         ui.system_page = page;
         sheng_ui_build_cards(&ui, &cat);
@@ -232,14 +218,25 @@ static EFI_STATUS load(BOOLEAN policy, EFI_HANDLE parent, void *dp, void *buf, U
 static EFI_STATUS start(EFI_HANDLE h, UINTN *size, CHAR16 **data)
 {
     (void)h; (void)size; (void)data;
-    assert(menu_suppressed);
+    assert(menu_suppressed || inherited_timeout);
     quiet_handoffs++;
+    return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS get_var(CHAR16 *name, const EFI_GUID *guid, UINT32 *attr, UINTN *n, VOID *data)
+{
+    (void)guid; (void)attr; (void)n; (void)data;
+    if (inherited_timeout && name[0] == 'L' && name[6] == 'C')
+        return EFI_BUFFER_TOO_SMALL;
     return EFI_NOT_FOUND;
 }
 
 static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN n, const void *data)
 {
+    (void)guid; (void)attr;
     if (name[0] == 'L' && name[6] == 'C') {
+        assert(!inherited_timeout);
+        if (EFI_ERROR(timeout_status)) { assert(n); return timeout_status; }
         assert(!memcmp(name, L"LoaderConfigTimeout", sizeof(L"LoaderConfigTimeout")));
         if (n) {
             assert(n == sizeof(L"menu-disabled") && !memcmp(data, L"menu-disabled", n));
@@ -248,10 +245,7 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
         return EFI_SUCCESS;
     }
     if (!n) {
-        if (name[0] == 'L') {
-            loader_clears++;
-            return entry_clear_status;
-        }
+        if (name[0] == 'L') { loader_clears++; return entry_clear_status; }
         return EFI_SUCCESS;
     }
     if (name[0] == 'L') {
@@ -264,14 +258,6 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
         }
         last_target[i] = '\0';
     } else {
-        assert(!memcmp(name, L"ShengOneShotTarget", sizeof(L"ShengOneShotTarget")));
-        assert(!memcmp(guid, &SHENG_VENDOR_GUID, sizeof(*guid)));
-        assert(attr == EFI_VARIABLE_BOOTSERVICE_ACCESS);
-        if (n == 6 && !memcmp(data, "unixnu", 6)) {
-            if (reject_probe) return EFI_WRITE_PROTECTED;
-        } else {
-            assert(n == 9 && !memcmp(data, "android-a", 9));
-        }
         assert(n < sizeof(last_target));
         memcpy(last_target, data, n);
         last_target[n] = '\0';
@@ -415,7 +401,7 @@ static void exercise(const STEP *steps, const char *target, unsigned expected_re
 {
     EFI_BOOT_SERVICES bs = {.HandleProtocol=handle, .LocateProtocol=locate, .AllocatePool=alloc,
                             .FreePool=release, .LoadImage=load, .StartImage=start};
-    EFI_RUNTIME_SERVICES rt = {.ResetSystem=reset, .SetVariable=set_var};
+    EFI_RUNTIME_SERVICES rt = {.ResetSystem=reset, .GetVariable=get_var, .SetVariable=set_var};
     EFI_SYSTEM_TABLE st = {.BootServices=&bs, .RuntimeServices=&rt};
     image.DeviceHandle = &image;
     full_frames = blits = resets = ticks = step = loader_clears = 0;
@@ -579,6 +565,9 @@ int main(void)
     exercise(touch_flow, "android-a", 1);
     exercise(keys_flow, "android-a", 1);
     exercise(timeout_flow, "android-a", 1);
+    const UINT32 counts[] = {1,5,6,9,48};
+    for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++)
+        if (counts[i] > 1) pagination(counts[i]);
     const STEP rejected[] = {
         {PRESS,MAIN,0}, {LIFT,MAIN,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
     };
@@ -586,35 +575,18 @@ int main(void)
     exercise(rejected, "android-a", 0);
     assert(!quiet_handoffs);
     entry_write_status = EFI_SUCCESS;
-    probe_present = TRUE;
-    const STEP tap[] = {
-        {INITIAL,MAIN,0}, {PRESS,MAIN,2}, {PRESSED,MAIN,2}, {LIFT,MAIN,2}, {END,MAIN,0}
-    };
-    const STEP keys[] = {
-        {DOWN,MAIN,0}, {DOWN,MAIN,1}, {FOCUS,MAIN,2}, {CONFIRM,MAIN,2}, {END,MAIN,0}
-    };
-    const STEP failed[] = {
-        {PRESS,MAIN,2}, {LIFT,MAIN,2}, {NO_HANDOFF,MAIN,0},
-        {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
-    };
-    const STEP default_boot[] = {
-        {TICK,MAIN,3}, {TICK,MAIN,2}, {TICK,MAIN,1}, {DEFAULT_SENT,MAIN,0},
-        {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
-    };
-    exercise(default_boot, "android-a", 0);
-    exercise(tap, "unixnu", 0);
-    exercise(keys, "unixnu", 0);
-    incomplete_probe = TRUE;
-    exercise(failed, "android-a", 0);
-    incomplete_probe = FALSE;
-    reject_probe = TRUE;
-    exercise(failed, "android-a", 0);
-    reject_probe = probe_present = FALSE;
-    const UINT32 counts[] = {1,5,6,9,48};
-    for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++)
-        if (counts[i] > 1) pagination(counts[i]);
-    partial_catalog = TRUE;
+    inherited_timeout = TRUE;
+    exercise(rejected, "android-a", 0);
+    assert(quiet_handoffs == 1);
+    inherited_timeout = FALSE;
+    timeout_status = EFI_WRITE_PROTECTED;
+    exercise(rejected, "android-a", 0);
+    assert(!quiet_handoffs);
+    timeout_status = EFI_SUCCESS;
     entry_clear_status = EFI_WRITE_PROTECTED;
+    exercise(rejected, "android-a", 0);
+    assert(!quiet_handoffs);
+    partial_catalog = TRUE;
     exercise(rejected, "android-a", 0);
     assert(loader_clears == 1 && !quiet_handoffs);
     entry_clear_status = EFI_NOT_FOUND;

@@ -7,18 +7,12 @@ Usage:
   sheng-efi status
   sheng-efi install /path/to/sheng-uboot-efi-esp/esp
   sheng-efi rollback
+  sheng-efi install-optional /path/to/efi-package
+  sheng-efi remove-optional sheng-<name>.conf|<application>.efi
+  sheng-efi rollback-optional
   sheng-efi sync-generations
 USAGE
   exit 2
-}
-
-backup_directory() {
-  if [[ -L $state/previous ]]; then
-    printf '%s\n' "$state/previous"
-  else
-    # 兼容已安装系统的平铺备份。
-    printf '%s\n' "$state"
-  fi
 }
 
 status() {
@@ -30,8 +24,11 @@ status() {
     echo "Previous default: $(field default "$backup/previous-loader.conf")"
   fi
   if [[ -f $state/last-boot-success ]]; then
-    echo "Last boot marked successful:"
+    echo "Last system health mark (configured default only):"
     cat "$state/last-boot-success"
+  fi
+  if [[ -s $state/pending-version ]]; then
+    echo "Pending payload: $(<"$state/pending-version")"
   fi
   if [[ -f $state/rollback-in-progress ]]; then
     efi_error 'The previous EFI rollback was interrupted. Retry sheng-efi rollback.'
@@ -41,9 +38,52 @@ status() {
   fi
   base=$(resolve_base "$(field default "$loader_conf")")
   read_payload "$entries/$base" "$esp"
+  # 完整比对也能发现清单中遗漏的应用。保留原有逐文件校验输出。
+  verify_esp_manifest
   (cd "$esp" && sha256sum --strict -c manifest.sha256)
   echo "Entries:"
   find "$entries" -maxdepth 1 -type f -name 'nixos-sheng-*.conf' -printf '  %f\n' | sort
+  echo "Optional applications and entries:"
+  if [[ -d $esp/EFI/sheng ]]; then
+    find "$esp/EFI/sheng" -maxdepth 1 -type f -name '*.efi' -printf '  %f\n' | sort
+  fi
+  find "$entries" -maxdepth 1 -type f -name 'sheng-*.conf' -printf '  %f\n' | sort
+}
+
+update_optional() {
+  local operation=$1 base rel expected
+  require_settled
+  base=$(resolve_base "$(field default "$loader_conf")")
+  read_payload "$entries/$base" "$esp"
+  start_staging
+  install -d -m 0700 -- "$state"
+  write_manifest "$esp" > "$staging/actual.sha256"
+  python3 -I "$optional_helper" "$esp" "$state" "$staging" "$@"
+  [[ -s $staging/plan ]] || return 0
+
+  # 快照与系统载荷快照相互独立。清单落盘前失败时保留恢复记录。
+  sync -f "$state"
+  sync -f "$esp"
+  while read -r expected rel; do
+    if [[ $expected == remove ]]; then
+      rm -f -- "$esp/$rel"
+    else
+      install -d -m 0755 -- "$esp/${rel%/*}"
+      mv -T -- "$staging/${rel##*/}" "$esp/$rel"
+      printf '%s  %s\n' "$expected" "$esp/$rel" | sha256sum --strict -c -
+    fi
+    sync -f "$esp"
+  done < "$staging/plan"
+  write_manifest "$esp" > "$staging/manifest.sha256"
+  mv -T -- "$staging/manifest.sha256" "$esp/manifest.sha256"
+  sync -f "$esp"
+  if [[ $operation == rollback-optional ]]; then
+    rm -- "$state/optional-pending"
+  else
+    mv -T -- "$state/optional-pending" "$state/optional-previous"
+  fi
+  sync -f "$state"
+  echo "Completed $operation."
 }
 
 snapshot_previous() {
@@ -58,6 +98,11 @@ snapshot_previous() {
     [[ -s $snapshot/previous-BOOTAA64.EFI ]] || efi_error 'Cannot back up an empty EFI boot manager.'
     cmp -- "$esp/EFI/BOOT/BOOTAA64.EFI" "$snapshot/previous-BOOTAA64.EFI"
   fi
+  if [[ -f $esp/manifest.sha256 ]]; then
+    install -m 0600 -- "$esp/manifest.sha256" "$snapshot/before.sha256"
+  else
+    : > "$snapshot/before.sha256"
+  fi
   install -m 0600 -- "$staging/actual.sha256" "$snapshot/install-manifest.sha256"
   printf '%s\n' "$entry" > "$snapshot/installing"
   previous_snapshot=$(readlink -- "$state/previous" || true)
@@ -69,6 +114,31 @@ snapshot_previous() {
   if [[ $previous_snapshot =~ ^previous\.[A-Za-z0-9]{8}$ ]]; then
     rm -rf -- "${state:?}/$previous_snapshot"
   fi
+}
+
+# 安装或回退重试不得把无关应用或旧内核的变动并入新清单。
+system_protected() {
+  local stem=${1#nixos-}
+  protected_files | LC_ALL=C awk -v entry="$1" -v payload="EFI/NixOS/${stem%.conf}/" '
+    $2 == "EFI/BOOT/BOOTAA64.EFI" && NF == 2 {next}
+    entry && NF == 2 {
+      if ($2 == "loader/loader.conf.previous" || $2 == "EFI/BOOT/BOOTAA64.EFI.previous" ||
+          $2 == "loader/entries.srel" || $2 == "loader/entries/" entry) next
+      if (index($2, payload) == 1 &&
+          substr($2, length(payload)+1) ~ /^(linux|initrd|sm8550-xiaomi-sheng\.dtb|kernel\.store-path)$/) next
+    }
+    {print}
+  '
+}
+
+verify_interrupted_install() {
+  local backup=$1 baseline=$esp/manifest.sha256
+  if [[ -f $backup/before.sha256 ]]; then
+    baseline=$backup/before.sha256
+  fi
+  system_protected "$(<"$backup/installing")" < "$baseline" > "$staging/protected"
+  if [[ ! -e $esp/EFI && ! -e $esp/loader && ! -s $baseline ]]; then return; fi
+  write_manifest "$esp" | system_protected "$(<"$backup/installing")" | cmp -- "$staging/protected" -
 }
 
 require_matching_kernel() {
@@ -119,6 +189,12 @@ install_payload() {
   cmp -- "$staging/actual.sha256" "$staging/supplied.sha256"
   if [[ -f $backup/installing ]]; then
     cmp -- "$staging/actual.sha256" "$backup/install-manifest.sha256"
+    verify_interrupted_install "$backup"
+  fi
+  # entries.srel 只支持固定的 type1。现有布局不同时不能覆盖后再假定可回退。
+  printf 'type1\n' | cmp -- "$staging/esp/loader/entries.srel" -
+  if [[ -e $esp/loader/entries.srel ]]; then
+    cmp -- "$staging/esp/loader/entries.srel" "$esp/loader/entries.srel"
   fi
   config=$staging/esp/loader/loader.conf
   [[ $(field default "$config") == "$entry" ]] ||
@@ -138,11 +214,16 @@ install_payload() {
   fi
 
   if [[ ! -f $backup/installing ]]; then
+    if [[ -f $loader_conf || -e $esp/manifest.sha256 ]]; then
+      verify_esp_manifest
+    elif [[ -e $esp/EFI || -e $esp/loader ]]; then
+      efi_error 'Verify existing ESP files and restore the trusted manifest before installing.'
+    fi
     if [[ -f $loader_conf && $(resolve_base "$(field default "$loader_conf")") == "$entry" ]]; then
-      # 重装已激活的同一载荷只修复世代和清单，保留原有回退快照。
+      # 重装已激活的同一载荷仅同步世代，保留原有回退快照。
       (read_payload "$entries/$entry" "$esp")
       cmp -- "$staging/esp/EFI/BOOT/BOOTAA64.EFI" "$esp/EFI/BOOT/BOOTAA64.EFI"
-      publish_generations "$loader_conf"
+      commit_generations "$entry"
       return
     fi
     install -d -m 0700 -- "$state"
@@ -164,7 +245,9 @@ install_payload() {
     mv -T -- "$staging/manager.previous" "$esp/EFI/BOOT/BOOTAA64.EFI.previous"
   fi
 
-  mv -T -- "$staging/esp/loader/entries.srel" "$esp/loader/entries.srel"
+  if [[ ! -e $esp/loader/entries.srel ]]; then
+    mv -T -- "$staging/esp/loader/entries.srel" "$esp/loader/entries.srel"
+  fi
   activate_payload "$config" "$entry" "$staging/esp/EFI/BOOT/BOOTAA64.EFI"
   printf '%s\n' "$version" > "$state/pending-version"
   rm -- "$backup/installing"
@@ -187,6 +270,9 @@ activate_payload() {
 rollback() {
   local backup previous_loader previous_manager base
   backup=$(backup_directory)
+  if [[ ! -e $state/rollback-in-progress && ! -e $backup/installing ]]; then
+    verify_esp_manifest
+  fi
   previous_loader=$backup/previous-loader.conf
   previous_manager=$backup/previous-BOOTAA64.EFI
   [[ -s $previous_loader ]] || efi_error 'No previous EFI loader configuration has been recorded.'
@@ -207,7 +293,19 @@ rollback() {
   prepare_generations "$entries/$base"
   install -m 0644 -- "$previous_manager" "$staging/manager.efi"
   cmp -- "$previous_manager" "$staging/manager.efi"
-  touch -- "$state/rollback-in-progress"
+  if [[ -s $state/rollback-in-progress ]]; then
+    write_manifest "$esp" | system_protected "" | cmp -- "$state/rollback-in-progress" -
+  else
+    if [[ -e $backup/installing ]]; then
+      verify_interrupted_install "$backup"
+    elif [[ -e $state/rollback-in-progress ]]; then
+      # 旧版只有空标记，按当时清单核对回退不应修改的文件。
+      system_protected "" < "$esp/manifest.sha256" > "$staging/protected"
+      write_manifest "$esp" | system_protected "" | cmp -- "$staging/protected" -
+    fi
+    write_manifest "$esp" | system_protected "" > "$state/rollback.new"
+    mv -T -- "$state/rollback.new" "$state/rollback-in-progress"
+  fi
   sync -f "$state"
   activate_payload "$previous_loader" "$base" "$staging/manager.efi"
   rm -f -- "$state/pending-version" "$backup/installing" "$state/rollback-in-progress"
@@ -215,35 +313,34 @@ rollback() {
   echo "Restored the previous EFI boot manager and payload."
 }
 
-require_settled() {
-  local backup
-  backup=$(backup_directory)
-  [[ ! -f $backup/installing && ! -f $state/rollback-in-progress ]] ||
-    efi_error 'An EFI update is incomplete. Retry install or rollback before continuing.'
-}
-
 mark_successful() {
   require_settled
+  verify_esp_manifest
   install -d -m 0700 -- "$state"
   {
     date --iso-8601=seconds
-    field default "$loader_conf"
+    printf 'configured-default=%s\n' "$(field default "$loader_conf")"
   } > "$state/last-boot-success"
   rm -f -- "$state/pending-version"
 }
 
 main() {
   case "${1:-}" in
-    install) [[ $# -eq 2 ]] || usage ;;
-    status | rollback | sync-generations | mark-successful) [[ $# -eq 1 ]] || usage ;;
+    install | install-optional | remove-optional) [[ $# -eq 2 ]] || usage ;;
+    status | rollback | rollback-optional | sync-generations | mark-successful) [[ $# -eq 1 ]] || usage ;;
     *) usage ;;
   esac
   lock_esp
+  [[ $1 == sync-generations || ! -e $state/generations-pending ]] ||
+    efi_error 'Generation sync interrupted. Retry sheng-efi sync-generations first.'
+  [[ $1 == rollback-optional || ! -e $state/optional-pending ]] ||
+    efi_error 'Optional EFI update interrupted. Run sheng-efi rollback-optional first.'
   case "$1" in
+    install-optional | remove-optional | rollback-optional) update_optional "$@" ;;
     install) install_payload "$2" ;;
     status) status ;;
     rollback) rollback ;;
-    sync-generations) require_settled; sync_generations ;;
+    sync-generations) sync_generations ;;
     mark-successful) mark_successful ;;
   esac
 }

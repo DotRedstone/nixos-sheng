@@ -48,11 +48,15 @@ sed -i '/Zero the RAM buffer if we didn/,+2d' arch/sandbox/cpu/start.c
 make sandbox64_defconfig
 # sandbox64 以虚拟 RAM 覆盖探针的实际物理地址。
 scripts/config --disable PYLIBFDT --disable TOOLS_MKEFICAPSULE \
+    --disable MAC_PARTITION --disable AMIGA_PARTITION \
     --enable FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH \
     --enable CMD_ITEST --enable CMD_IMPORTENV --enable CMD_EXPORTENV \
     --set-val SYS_CBSIZE 4096 --set-val SANDBOX_RAM_SIZE_MB 3584
 make olddefconfig
 grep -qx CONFIG_SYS_BOOT_RAMDISK_HIGH=y .config
+for option in MAC_PARTITION AMIGA_PARTITION; do
+    grep -Fx "# CONFIG_${option} is not set" .config
+done
 sed -i '1i#include "sheng_pins.h"' cmd/sheng_handoff.c
 build_sandbox() {
     printf '#define SHENG_UNIXNU_FD_SHA256 "%s"\n#define SHENG_INITRD_SHA256 "%s"\n#define SHENG_INITRD_SIZE %sUL\n' \

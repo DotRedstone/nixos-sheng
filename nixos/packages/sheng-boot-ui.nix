@@ -10,39 +10,39 @@
 {
   buildPackages,
   callPackage,
+  unixnu ? false,
 }:
 let
   mkShengEfiApp = callPackage ./mk-sheng-efi-app.nix { };
-  assetPython = buildPackages.python3.withPackages (ps: [ ps.pillow ]);
-  # 固定预览与 EFI 共享的字形输入，允许离线复用相同内容的 Inter 4.1。
-  interTtc = buildPackages.runCommand "Inter.ttc" {
-    outputHashMode = "flat";
-    outputHashAlgo = "sha256";
-    outputHash = "sha256-6k49mXC5trVmEQobDhNjX+I1KAuD3SRD3LP6yh4kVu8=";
-  } ''
-    cp ${buildPackages.inter}/share/fonts/truetype/Inter.ttc "$out"
-  '';
+  # 将可选适配器限定在显式构建的应用内，标准 EFI 沿用原始源码。
+  srcdir = if unixnu then buildPackages.applyPatches {
+    name = "sheng-efi-apps-unixnu";
+    src = ./sheng-efi-apps;
+    patches = [ ../patches/unixnu/0002-sheng-optional-efi.patch ];
+  } else ./sheng-efi-apps;
+  assetPython = buildPackages.python3.withPackages (ps: [ ps.pillow ps.fonttools ]);
 in
 mkShengEfiApp {
   pname = "sheng-boot-ui";
-  version = "0.3.0";
+  version = "0.2.0";
   efiFileName = "sheng-boot-ui.efi";
+  includeDirs = [ (srcdir + "/include") ];
+  extraOutputs = if unixnu then [ "preview" ] else [ ];
   sources = [
-    ./sheng-efi-apps/src/sheng_input.c
-    ./sheng-efi-apps/src/sheng_bls.c
-    ./sheng-efi-apps/src/sheng_gfx.c
-    ./sheng-efi-apps/src/sheng_ui.c
-    ./sheng-efi-apps/src/sheng_boot_ui.c
+    (srcdir + "/src/sheng_input.c")
+    (srcdir + "/src/sheng_bls.c")
+    (srcdir + "/src/sheng_gfx.c")
+    (srcdir + "/src/sheng_ui.c")
+    (srcdir + "/src/sheng_boot_ui.c")
   ];
   extraNativeBuildInputs = [ assetPython ];
-  extraOutputs = [ "preview" ];
   preBuild = ''
     ${assetPython}/bin/python3 ${./sheng-efi-apps/tools}/build_ui_assets.py \
-      ${interTtc} \
+      ${buildPackages.inter}/share/fonts/truetype/Inter.ttc \
       "$work/gen-include/sheng_ui_assets.h"
   '';
   extraCheck = ''
-    srcdir=${./sheng-efi-apps}
+    srcdir=${srcdir}
     hostcc=${buildPackages.stdenv.cc}/bin/cc
     flags=(-std=c11 -O2 -Wall -Wextra -Werror -fshort-wchar -fno-builtin
            "-I$work/gen-include" "-I$srcdir/include")
@@ -50,6 +50,7 @@ mkShengEfiApp {
     boot=("$srcdir"/src/{sheng_input,sheng_boot_ui}.c)
     "$hostcc" "''${flags[@]}" "$srcdir/tools/preview_boot_ui.c" "''${painters[@]}" -o "$work/preview"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm"
+    ${if unixnu then ''
     # 5dc6ae5 的原生分辨率双系统基线，覆盖主画面、方向键焦点与世代页。
     (cd "$work" && sha256sum -c - <<'EOF'
 67f69c208fe36f0d6312bb0bd016732f895c1992a5a82e7c33407d73f2239d85  main.ppm
@@ -68,7 +69,9 @@ for name in ("main", "three", "focus", "press"):
     with Image.open(work / f"{name}.ppm") as frame:
         frame.save(output / f"boot-ui-{name}.png")
 PY
+    '' else ""}
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm" 640 360 --long-catalog
+    "$work/preview" "$work/community.ppm" - - 640 360 --debian-android
     "$hostcc" "''${flags[@]}" "$srcdir/tools/test_boot_ui.c" "''${painters[@]}" "''${boot[@]}" \
       -Wl,--wrap=sheng_input_wait_ex,--wrap=sheng_ui_build_cards,--wrap=sheng_bls_load_catalog_from_esp \
       -o "$work/input-check"
@@ -91,8 +94,6 @@ assert "LoaderEntryOneShot".encode("utf-16le") in data, "missing LoaderEntryOneS
 assert "\\EFI\\BOOT\\BOOTAA64.EFI".encode("utf-16le") in data, "missing BOOTAA64.EFI chainload path"
 assert b"sheng_next=android-a\n" in data, "missing nested NEXT.ENV Android A fallback payload"
 assert b"Android" in data and b"NixOS" in data, "missing launch action"
-assert "\\SHENG\\UNIXNU-UEFI.bin".encode("utf-16le") in data and b"UniXNU" in data
-assert b"unixnu" in data and b"sheng_next=unixnu" not in data
 assert b"Generations" in data, "missing generation menu"
 ' "$efi_out"
   '';

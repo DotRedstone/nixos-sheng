@@ -8,6 +8,7 @@ source "$repo/nixos/scripts/sheng-efi-generations.sh"
 # shellcheck source=nixos/scripts/sheng-efi.sh
 source "$repo/nixos/scripts/sheng-efi.sh"
 
+optional_helper=$repo/nixos/scripts/sheng-efi-optional.py
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 esp=$fixture/esp
@@ -116,6 +117,14 @@ if [[ ${1:-} == fixture-action ]]; then
   nix_store=$fixture/store
   failure_target=$3
   shift 3
+  if [[ $1 == standalone ]]; then
+    # 使用独立 CLI 的真实入口，仅替换固定 store 路径和宿主机检测。
+    export -f id findmnt blkid
+    sed -e "s|^  nix_store=/nix/store$|  nix_store=$nix_store|" \
+        -e "s|^  state=/var/lib/sheng-efi$|  state=$state|" \
+      "$repo/nixos/scripts/sheng-efi-generations.sh" > "$fixture/standalone"
+    exec bash "$fixture/standalone" "$esp" "$profiles"
+  fi
   main "$@"
   exit
 fi
@@ -135,12 +144,182 @@ printf 'Community binary\n' > "$esp/EFI/Community/BOOTAA64.EFI"
 printf 'Community entry\n' > "$entries/nixos-sheng-generation-community.conf"
 printf 'random seed\n' > "$esp/loader/random-seed"
 
+# 社区文件由维护者核对后显式纳入基线。
+write_manifest "$esp" > "$esp/manifest.sha256"
 run sync-generations
+bash -- "$0" fixture-action "$fixture" "" standalone
 assert_default nixos-sheng-generation-1.conf
 assert_manifest
 if grep -qE 'random-seed|ANDROID\.ENV' "$esp/manifest.sha256"; then
   efi_error 'The EFI manifest covered the random seed or Android ROM profile.'
 fi
+
+# 使用无 BLS 的图形应用与带 BLS 的 Android 垫片。也可以传入 Nix 的实际输出。
+ui_package=$fixture/ui
+shim_package=$fixture/shim
+ui=EFI/sheng/sheng-boot-ui.efi
+shim=EFI/sheng/android-a.efi
+bls=loader/entries/sheng-android-a.conf
+mkdir -p "$esp/SHENG"
+printf 'test profile\n' > "$esp/SHENG/ANDROID.ENV"
+printf 'sheng_next=android-a\n' > "$esp/SHENG/NEXT.ENV"
+make_application() {
+  local root=$1 path=$2
+  mkdir -p "$root/EFI/sheng"
+  # 合成 PE 签名、AA64、PE32+ 及 EFI_APPLICATION 字段，不执行该文件。
+  python3 - "$root/$path" <<'PY'
+from pathlib import Path
+import struct, sys
+data = bytearray(512)
+data[:2] = b"MZ"
+struct.pack_into("<I", data, 60, 128)
+struct.pack_into("<4sH", data, 128, b"PE\0\0", 0xaa64)
+struct.pack_into("<H", data, 152, 0x20b)
+struct.pack_into("<H", data, 220, 10)
+Path(sys.argv[1]).write_bytes(data)
+PY
+}
+if [[ -n ${SHENG_TEST_EFI_DIR:-} ]]; then
+  cp -rL "$SHENG_TEST_EFI_DIR/sheng-boot-ui" "$ui_package"
+  cp -rL "$SHENG_TEST_EFI_DIR/sheng-android-a" "$shim_package"
+  chmod -R u+w "$ui_package" "$shim_package"
+else
+  make_application "$ui_package" "$ui"
+  make_application "$shim_package" "$shim"
+  mkdir -p "$shim_package/loader/entries"
+  printf 'title Android A\narchitecture aa64\nefi /%s\n' "$shim" > "$shim_package/$bls"
+  (cd "$ui_package"; sha256sum "$ui" > manifest.sha256)
+  (cd "$shim_package"; sha256sum "$shim" "$bls" > manifest.sha256)
+fi
+
+protect_optional() {
+  cmp "$manager" "$old_manager"
+  cmp "$loader_conf" "$fixture/original.conf"
+  cmp "$esp/SHENG/ANDROID.ENV" <(printf 'test profile\n')
+  cmp "$esp/SHENG/NEXT.ENV" <(printf 'sheng_next=android-a\n')
+  assert_manifest
+}
+cp "$loader_conf" "$fixture/original.conf"
+# 服务与独立 CLI 都必须在锁内拒绝未完成的事务。
+reject_sync() {
+  local digest
+  digest=$(sha256sum "$loader_conf" "$esp/manifest.sha256")
+  reject 1 standalone
+  reject 1 sync-generations
+  [[ $(sha256sum "$loader_conf" "$esp/manifest.sha256") == "$digest" ]]
+}
+mkdir -p "$state"
+select_profile 2
+mv "$esp/manifest.sha256" "$fixture/trusted"
+reject 1 sync-generations
+reject 1 standalone
+[[ ! -e $esp/manifest.sha256 ]]
+mv "$fixture/trusted" "$esp/manifest.sha256"
+printf 'unapproved\n' > "$entries/extra.conf"
+reject_sync
+rm "$entries/extra.conf"
+touch "$state/installing"
+reject_sync
+rm "$state/installing"
+select_profile 1
+reject 1 rollback-optional
+reject 1 install-optional "$new_esp"
+cp -r "$shim_package" "$fixture/bad"
+bad=$fixture/bad
+sed -i '/loader/d' "$bad/manifest.sha256"
+reject 1 install-optional "$bad"
+printf 'efi /EFI/BOOT/BOOTAA64.EFI\n' >> "$bad/$bls"
+write_manifest "$bad" > "$bad/manifest.sha256"
+reject 1 install-optional "$bad"
+cp "$shim_package/$bls" "$bad/$bls"
+ln -s "$old_manager" "$bad/EFI/sheng/link.efi"
+reject 1 install-optional "$bad"
+unlink "$bad/EFI/sheng/link.efi"
+printf 'MZ' > "$bad/$shim"
+write_manifest "$bad" > "$bad/manifest.sha256"
+reject 1 install-optional "$bad"
+[[ ! -e $state/optional-pending && ! -e $esp/$shim ]]
+protect_optional
+
+run install-optional "$ui_package"
+cmp "$esp/$ui" "$ui_package/$ui"
+select_profile 2
+for protected in "$esp/$ui" "$manager" "$esp/EFI/NixOS/sheng-7.3.0-first/linux" \
+                 "$entries/nixos-sheng-7.3.0-first.conf" "$loader_conf"; do
+  cp "$protected" "$fixture/protected"
+  printf 'drift\n' >> "$protected"
+  reject 1 sync-generations
+  reject_sync
+  reject 1 install-optional "$shim_package"
+  cp "$fixture/protected" "$protected"
+done
+select_profile 1
+protect_optional
+sed -i '/sheng-boot-ui.efi/d' "$esp/manifest.sha256"
+reject 1 status
+reject 1 install-optional "$shim_package"
+write_manifest "$esp" > "$esp/manifest.sha256"
+printf 'new version' >> "$ui_package/$ui"
+reject 1 install-optional "$ui_package"
+(cd "$ui_package"; sha256sum "$ui" > manifest.sha256)
+cp "$esp/$ui" "$fixture/first.efi"
+run install-optional "$ui_package"
+run install-optional "$ui_package"
+printf 'external change' >> "$esp/$ui"
+write_manifest "$esp" > "$esp/manifest.sha256"
+reject 1 rollback-optional
+cp "$ui_package/$ui" "$esp/$ui"
+write_manifest "$esp" > "$esp/manifest.sha256"
+run rollback-optional
+cmp "$esp/$ui" "$fixture/first.efi"
+run remove-optional sheng-boot-ui.efi
+[[ ! -e $esp/$ui ]]
+run rollback-optional
+cmp "$esp/$ui" "$fixture/first.efi"
+protect_optional
+
+# 应用已落盘但条目尚未发布。不得让其他命令将中间状态记为成功。
+failure_target=$esp/$bls reject 89 install-optional "$shim_package"
+[[ -f $esp/$shim && ! -e $esp/$bls ]]
+reject_sync
+for action in status sync-generations mark-successful rollback; do
+  reject 1 "$action"
+done
+reject 1 install "$new_esp"
+reject 1 install-optional "$ui_package"
+rm "$esp/manifest.sha256"
+printf 'unexpected change' >> "$esp/$ui"
+reject 1 rollback-optional
+cp "$fixture/first.efi" "$esp/$ui"
+failure_target=$esp/manifest.sha256 reject 89 rollback-optional
+run rollback-optional
+[[ ! -e $esp/$shim && ! -e $esp/$bls ]]
+protect_optional
+
+run install-optional "$shim_package"
+run status > "$fixture/optional-status"
+grep -Fq sheng-android-a.conf "$fixture/optional-status"
+grep -Fq sheng-boot-ui.efi "$fixture/optional-status"
+reject 1 remove-optional android-a.efi
+reject 1 remove-optional ../BOOT/BOOTAA64.EFI
+reject 1 remove-optional nixos-sheng-generation-1.conf
+printf 'default sheng-android-a.conf\n' > "$loader_conf"
+write_manifest "$esp" > "$esp/manifest.sha256"
+reject 1 remove-optional sheng-android-a.conf
+cp "$fixture/original.conf" "$loader_conf"
+printf 'efi\t/EFI/sheng/ANDROID-A.efi\n' > "$entries/community.conf"
+write_manifest "$esp" > "$esp/manifest.sha256"
+run remove-optional sheng-android-a.conf
+[[ ! -e $esp/$bls && -s $esp/$shim ]]
+run rollback-optional
+cmp "$esp/$bls" "$shim_package/$bls"
+rm -- "$entries/community.conf"
+write_manifest "$esp" > "$esp/manifest.sha256"
+run remove-optional sheng-android-a.conf
+[[ ! -e $esp/$bls && ! -e $esp/$shim ]]
+run rollback-optional
+cmp "$esp/$shim" "$shim_package/$shim"
+protect_optional
 
 for number in {3..55}; do
   make_generation "$number" "$owner_kernel"
@@ -151,6 +330,9 @@ select_profile 2
 rm -- "$profiles/system-1-link"
 failure_target=$loader_conf reject 89 sync-generations
 assert_default nixos-sheng-generation-1.conf
+printf 'drift' >> "$manager"
+reject_sync
+cp "$old_manager" "$manager"
 run sync-generations
 assert_default nixos-sheng-generation-2.conf
 [[ ! -e $entries/nixos-sheng-generation-1.conf ]]
@@ -163,7 +345,8 @@ failure_target=$esp/manifest.sha256 reject 89 sync-generations
 assert_default nixos-sheng-generation-3.conf
 reject 1 status
 select_profile 2
-run sync-generations
+rm "$esp/manifest.sha256"
+bash -- "$0" fixture-action "$fixture" "" standalone
 assert_default nixos-sheng-generation-2.conf
 assert_manifest
 
@@ -180,12 +363,19 @@ assert_default nixos-sheng-generation-2.conf
 assert_manifest
 select_profile 2
 
+printf 'type2\n' > "$new_esp/loader/entries.srel"
+write_manifest "$new_esp" > "$new_esp/manifest.sha256"
+reject 1 install "$new_esp"
+printf 'type1\n' > "$new_esp/loader/entries.srel"
+write_manifest "$new_esp" > "$new_esp/manifest.sha256"
+
 # 首次安装在载荷目录发布之后、条目发布之前中断。重试时复用相同内容。
 failure_target=$entries/$new_entry reject 89 install "$new_esp"
 assert_default nixos-sheng-generation-2.conf
 [[ -d $esp/EFI/NixOS/sheng-7.3.0-next && ! -e $entries/$new_entry ]]
 reject 1 status
 reject 1 sync-generations
+reject 1 install-optional "$ui_package"
 cp -a -- "$new_esp" "$fixture/changed"
 printf 'changed manager\n' > "$fixture/changed/EFI/BOOT/BOOTAA64.EFI"
 write_manifest "$fixture/changed" > "$fixture/changed/manifest.sha256"
@@ -194,6 +384,13 @@ reject 1 install "$fixture/changed"
 failure_target=$loader_conf reject 89 install "$new_esp"
 cmp -- "$manager" "$new_manager"
 cmp -- "$state/previous/previous-BOOTAA64.EFI" "$old_manager"
+select_profile 3
+reject_sync
+printf 'drift' >> "$esp/$ui"
+reject 1 install "$new_esp"
+reject 1 rollback
+cp "$fixture/first.efi" "$esp/$ui"
+select_profile 2
 assert_default nixos-sheng-generation-2.conf
 failure_target=$entries/nixos-sheng-generation-2.conf reject 89 install "$new_esp"
 assert_default "$new_entry"
@@ -213,14 +410,30 @@ assert_manifest
 select_profile 55
 rm -- "$profiles/system-2-link"
 failure_target=$loader_conf reject 89 rollback
+reject_sync
+printf 'drift' >> "$esp/$ui"
+reject 1 rollback
+cp "$fixture/first.efi" "$esp/$ui"
 assert_default nixos-sheng-generation-2.conf
 reject 1 status
 reject 1 install "$new_esp"
+reject 1 remove-optional sheng-boot-ui.efi
 run rollback
 assert_default nixos-sheng-generation-55.conf
 [[ $(field linux "$entries/nixos-sheng-generation-55.conf") == /EFI/NixOS/sheng-7.3.0-first/linux ]]
 [[ -f $entries/$new_entry && ! -f $entries/nixos-sheng-generation-2.conf ]]
 cmp -- "$manager" "$old_manager"
+assert_manifest
+
+# 系统载荷回退与应用回退使用不同快照。
+cmp "$esp/$ui" "$fixture/first.efi"
+cmp "$esp/$shim" "$shim_package/$shim"
+previous=$(readlink "$state/previous")
+run install-optional "$ui_package"
+run rollback-optional
+cmp "$esp/$ui" "$fixture/first.efi"
+[[ $(readlink "$state/previous") == "$previous" ]]
+assert_default nixos-sheng-generation-55.conf
 assert_manifest
 
 # 安装持锁时，异步同步、状态查询及健康标记都必须等待。
@@ -250,7 +463,8 @@ wait "$mark_pid"
 assert_default nixos-sheng-generation-55.conf
 [[ $(field linux "$entries/nixos-sheng-generation-55.conf") == /EFI/NixOS/sheng-7.3.0-next/linux ]]
 assert_manifest
-[[ -s $state/last-boot-success && ! -e $state/pending-version ]]
+grep -Fxq 'configured-default=nixos-sheng-generation-55.conf' "$state/last-boot-success"
+[[ ! -e $state/pending-version ]]
 
 # 旧版平铺配置可能指向已删除的世代，并且只有 ESP 侧 manager 备份。
 command mv -- "$state" "$fixture/new-format-state"

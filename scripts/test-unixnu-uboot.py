@@ -17,10 +17,11 @@ import zlib
 
 
 KEYS = ("preboot", "sheng_dispatch_next", "sheng_consume_next", "sheng_read_next",
-        "sheng_clear_next", "sheng_owned_next", "sheng_stage_next", "efi_handle_oneshot",
-        "bootcmd", "sheng_text_entry", "boot_linux_fallback",
+        "sheng_clear_next", "sheng_owned_next", "efi_handle_oneshot",
+        "bootcmd", "sheng_load_efi", "sheng_load_legacy", "boot_linux_fallback",
         "button_cmd_0", "button_cmd_0_name")
-PREVIEW = ("sheng_boot_entry", "sheng_boot_ui", "boot_unixnu_uefi", "unixnu_load",
+PREVIEW = ("sheng_stage_next", "sheng_loader_quiet", "sheng_boot_entry",
+            "sheng_boot_ui", "boot_unixnu_uefi", "unixnu_load",
            "sheng_recovery_entries", "bootmenu_4", "unixnu_fdt")
 NEXT = "::/SHENG/NEXT.ENV"
 REPORT = "::/SHENG/UXFDT.TXT"
@@ -122,7 +123,7 @@ def environment(path, preview=True):
         assert struct.unpack_from("<I", data, 40)[0] == 4
         data = data[4096:4096 + struct.unpack_from("<I", data, 8)[0]]
     env = {}
-    for key in KEYS + PREVIEW:
+    for key in KEYS + PREVIEW + (() if preview else ("sheng_stage_android_next", "sheng_decode_next")):
         values = [item.split(b"=", 1)[1] for item in data.split(b"\0")
                   if item.startswith(key.encode() + b"=")]
         if not preview and key in PREVIEW:
@@ -267,7 +268,7 @@ def main():
     compiled = environment(args.firmware)
     direct = environment(args.direct, preview=False) if args.direct else None
     if direct:
-        assert direct["bootcmd"] == "run sheng_text_entry"
+        assert direct["bootcmd"] == "run menucmd; run boot_linux; reset"
     assert compiled["button_cmd_0_name"] == "Volume Down"
     assert compiled["button_cmd_0"] == "run menucmd"
     assert compiled["bootcmd"] == "run sheng_boot_entry"
@@ -369,7 +370,7 @@ def main():
                 snapshot = hashlib.sha256(medium.read_bytes()).digest()
             env = dict(direct if text else payload_env if pinned else compiled)
             # 仅替换硬件接口和不可返回的调用。验证消费顺序及实际 FDT 副本。
-            env.update(scriptaddr="4000000", serial_gadget="true", android_console_visible="true",
+            env.update(sheng_loader_quiet="true", scriptaddr="4000000", serial_gadget="true", android_console_visible="true",
                        android_console_quiet="true", bootargs="stale", sheng_next="unixnu",
                        android_release_usb="echo ROUTE_RELEASE" if release else "false",
                        kernel_addr_r="5000000", menucmd="echo ROUTE_MENU", boot_linux="echo ROUTE_LINUX",
@@ -385,7 +386,7 @@ def main():
             if fault == "recovery":
                 env["menucmd"] = "run sheng_recovery_entries"
             if fault == "scan":
-                env["preboot"] = env["preboot"].replace("true && sheng_handoff select", "false && sheng_handoff select")
+                env["preboot"] = env["preboot"].replace("true && sheng_esp select", "false && sheng_esp select")
             env["mock_ui"] = "echo ROUTE_UI; bootefi hello"
             if clear:
                 env["sheng_clear_next"] = clear + " && " + env["sheng_clear_next"].split(" && ", 2)[2]
@@ -410,24 +411,27 @@ def main():
             if not text:
                 env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace(
                     booti, "run verify_booti").replace("reset;", "echo ROUTE_RETURN;")
-            env["sheng_stage_next"] = env["sheng_stage_next"].replace(
+            stage = "sheng_stage_android_next" if text else "sheng_stage_next"
+            if text:
+                env["bootcmd"] = env["bootcmd"].removesuffix("; reset")
+            env[stage] = env[stage].replace(
                 "reset;", "echo ROUTE_RESET; exit;" if reset else "echo ROUTE_RESET;")
             if not readback:
-                env["sheng_stage_next"] = env["sheng_stage_next"].replace("run sheng_owned_next", "false", 1)
+                env[stage] = env[stage].replace("run sheng_owned_next", "false", 1)
             if fault == "pending":
                 env["sheng_consume_next"] = env["sheng_consume_next"].replace("sheng_handoff pending", "false")
             if fault == "read":
                 env["sheng_read_next"] = "false"
             if fault == "clear readback":
-                env["sheng_clear_next"] = env["sheng_clear_next"].replace("sheng_handoff pending", "false")
+                env["sheng_clear_next"] = env["sheng_clear_next"].replace("sheng_esp pending", "false")
             if fault == "write":
-                env["sheng_stage_next"] = re.sub("fatwrite [^;]+;", "false;", env["sheng_stage_next"])
+                env[stage] = re.sub("fatwrite [^;]+;", "false;", env[stage])
                 env["sheng_clear_next"] = "echo ROUTE_UNOWNED"
             if fault == "changed":
-                env["sheng_stage_next"] = env["sheng_stage_next"].replace(
+                env[stage] = env[stage].replace(
                     "setenv sheng_expected ${sheng_next}", "setenv sheng_expected android-a")
             if fault == "power":
-                env["sheng_stage_next"] = env["sheng_stage_next"].replace(
+                env[stage] = env[stage].replace(
                     "if run sheng_owned_next;", "echo ROUTE_POWER; exit; if run sheng_owned_next;")
             script.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
             commands = [f"host bind 0 {medium} {sector}", f"host bind 1 {second} {4096 if ufs is not None else 512}",
@@ -628,7 +632,7 @@ def main():
         case("diagnostic refuses NUL", DIAG + b"\0", ["LEGACY"], entry=True)
         case("diagnostic refuses extra target", DIAG + UNIXNU, ["LEGACY"], entry=True)
         if direct:
-            case("Direct consumes diagnostic without logging", DIAG, ["LEGACY"], text=True, entry=True)
+            case("Direct consumes diagnostic without logging", DIAG, ["MENU", "LINUX"], text=True, entry=True)
         case("ABL dynamic and exact pstore", UNIXNU, ["RELEASE", "BOOTI", "RETURN"], dts=ABL)
         case("ABL handoff on UFS ESP 31", UNIXNU, ["RELEASE", "BOOTI", "RETURN"],
              dts=ABL, entry=True, sector=4096, ufs="stale")
@@ -704,7 +708,7 @@ def main():
         if direct:
             case("Direct text entry", b"", ["MENU", "LINUX"], text=True, entry=True)
             case("Direct rejects UniXNU variable", b"", [], text=True, target="unixnu")
-            case("Direct consumes unsupported marker safely", UNIXNU, ["LEGACY"], text=True, entry=True)
+            case("Direct consumes unsupported marker safely", UNIXNU, ["MENU", "LINUX"], text=True, entry=True)
             case("Direct Android remains available", ANDROID, ["ANDROID"], text=True)
             case("Direct charger bypass", UNIXNU, ["LEGACY"], text=True, entry=True, charger=True, remaining=UNIXNU)
         case("top-level UI returns Android", b"", ["UI", "RESET"], entry=True, target="android-a", remaining=ANDROID)

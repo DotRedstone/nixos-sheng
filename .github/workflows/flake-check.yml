@@ -1,6 +1,6 @@
 # ---
 # Module: Flake Check Workflow
-# Description: Validates the public flake interface and produces the repository lock file
+# Description: Validates the public flake interface and verifies the committed lock file
 # Scope: CI
 # ---
 
@@ -16,6 +16,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   check:
     name: Validate public Mobile NixOS interface
@@ -23,6 +26,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: cachix/install-nix-action@v27
@@ -30,24 +35,17 @@ jobs:
           extra_nix_config: |
             experimental-features = nix-command flakes
 
-      - name: Generate or verify lock file
+      - name: Verify committed lock file
         run: |
-          lock_was_tracked=false
-          if git ls-files --error-unmatch nixos/flake.lock >/dev/null 2>&1; then
-            lock_was_tracked=true
-          fi
-
-          nix flake lock ./nixos
-          if [ "$lock_was_tracked" = true ]; then
-            git diff --exit-code -- nixos/flake.lock
-          fi
+          git ls-files --error-unmatch nixos/flake.lock
+          nix flake metadata ./nixos --no-update-lock-file >/dev/null
 
       - name: Evaluate public constructors
         run: |
-          nix eval ./nixos#lib.aarch64-linux \
+          nix eval --no-update-lock-file ./nixos#lib.aarch64-linux \
             --apply 'lib: builtins.attrNames lib' \
             --json
-          nix flake check ./nixos --no-build
+          nix flake check ./nixos --no-build --no-update-lock-file
 
       - name: Validate offline charging mode
         run: |
@@ -55,15 +53,16 @@ jobs:
             './nixos#checks.aarch64-linux.offlineCharging' \
             './nixos#checks.aarch64-linux.bootAnimation' \
             './nixos#checks.aarch64-linux.bluetoothAddressOrdering' \
-            --no-link
+            --no-link --no-update-lock-file
 
       - name: Build Sheng touch and stylus processor
         run: |
-          nix build ./nixos#xiaomiShengThp --no-link
+          nix build ./nixos#xiaomiShengThp --no-link --no-update-lock-file
 
-      - name: Upload generated lock file
+      - name: Upload verified lock file
         uses: actions/upload-artifact@v7
         with:
           name: nixos-flake-lock
           path: nixos/flake.lock
+          if-no-files-found: error
           retention-days: 7

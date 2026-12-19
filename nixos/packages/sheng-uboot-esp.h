@@ -11,6 +11,5 @@ struct udevice *sheng_esp_partition(void);
 int sheng_esp_select(void);
 int sheng_esp_check(bool pending);
 int sheng_fat_file_size(const char *name, loff_t *size);
-int sheng_esp_save_report(void *data, size_t len);
 
 #endif

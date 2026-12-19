@@ -10,8 +10,8 @@
  * - Supports both 3-button navigation (Vol+/Vol-/Power) and EFI_ABSOLUTE_POINTER_PROTOCOL
  *   touchscreen tap hit-testing.
  * - Boots NixOS generations via non-persistent LoaderEntryOneShot + LoadImage/StartImage
- *   of /EFI/BOOT/BOOTAA64.EFI. Android A and the optional UniXNU probe return via
- *   ShengOneShotTarget. Only Android A supports nested /SHENG/NEXT.ENV fallback.
+ *   of /EFI/BOOT/BOOTAA64.EFI; hands off Android A via Phase 1 0010
+ *   ShengOneShotTarget (with nested /SHENG/NEXT.ENV + EfiResetCold fallback).
  */
 #include "efi_min.h"
 #include "sheng_input.h"
@@ -170,7 +170,8 @@ static EFI_STATUS set_volatile_var(
         return EFI_UNSUPPORTED;
     }
     /* Clear any pre-existing variable first so differing attributes never cause INVALID_PARAMETER. */
-    (VOID)rt->SetVariable((CHAR16 *)name, guid, 0, 0, NULL);
+    EFI_STATUS status = rt->SetVariable((CHAR16 *)name, guid, 0, 0, NULL);
+    if (EFI_ERROR(status) && status != EFI_NOT_FOUND) return status;
     return rt->SetVariable((CHAR16 *)name, guid, attributes, data_size, data);
 }
 
@@ -189,6 +190,7 @@ static EFI_STATUS set_loader_entry_oneshot(EFI_RUNTIME_SERVICES *rt, const char 
         u16[i] = (CHAR16)(UINT8)entry_filename[i];
         i++;
     }
+    if (entry_filename[i]) return EFI_BAD_BUFFER_SIZE;
     u16[i] = 0;
 
     return set_volatile_var(
@@ -527,8 +529,9 @@ EFI_STATUS sheng_boot_linux_once(EFI_SYSTEM_TABLE *st, EFI_HANDLE image,
                              EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
                              i * sizeof(id[0]), id);
     if (!EFI_ERROR(status)) {
+        EFI_STATUS timeout_write = EFI_SUCCESS;
         if (set_timeout) {
-            status = rt->SetVariable(timeout, &EFI_LOADER_GUID,
+            timeout_write = status = rt->SetVariable(timeout, &EFI_LOADER_GUID,
                 EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
                 sizeof(hidden_menu), hidden_menu);
         }
@@ -536,7 +539,7 @@ EFI_STATUS sheng_boot_linux_once(EFI_SYSTEM_TABLE *st, EFI_HANDLE image,
             status = bs->StartImage(child, NULL, NULL);
             if (!EFI_ERROR(status)) status = EFI_ABORTED;
         }
-        if (set_timeout) {
+        if (set_timeout && !EFI_ERROR(timeout_write)) {
             EFI_STATUS cleared = rt->SetVariable(timeout, &EFI_LOADER_GUID, 0, 0, NULL);
             if (EFI_ERROR(cleared) && cleared != EFI_NOT_FOUND) status = cleared;
         }
@@ -576,7 +579,7 @@ static EFI_STATUS handoff_nixos_entry(
     UINTN fallback_size = 0;
     EFI_STATUS status;
     /* TimeoutOneShot forces systemd-boot to open its menu even for menu-disabled. */
-    static const CHAR16 timeout_name[] = L"LoaderConfigTimeout";
+    static CHAR16 timeout_name[] = L"LoaderConfigTimeout";
     static const CHAR16 hidden_menu[] = L"menu-disabled";
 
     if (!self_image || !self_image->DeviceHandle || !bs->LoadImage || !bs->StartImage) {
@@ -586,14 +589,13 @@ static EFI_STATUS handoff_nixos_entry(
     /* 选择写入失败或旧选择无法清除时，静默启动可能进入另一个世代。 */
     status = set_loader_entry_oneshot(st->RuntimeServices, entry_filename);
     if (EFI_ERROR(status)) {
-        if (entry_filename) (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
         return status;
     }
 
     dp = build_file_device_path(bs, self_image->DeviceHandle, systemd_boot_path);
     if (!dp) {
-        (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
-        return EFI_NOT_FOUND;
+        status = set_loader_entry_oneshot(st->RuntimeServices, NULL);
+        return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
     }
 
     status = bs->LoadImage(TRUE, image_handle, dp, NULL, 0, &child_handle);
@@ -606,17 +608,33 @@ static EFI_STATUS handoff_nixos_entry(
     }
 
     if (!EFI_ERROR(status) && child_handle != NULL) {
-        (VOID)set_volatile_var(st->RuntimeServices, timeout_name, &EFI_LOADER_GUID,
-                              EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-                              sizeof(hidden_menu), hidden_menu);
-        status = bs->StartImage(child_handle, NULL, NULL);
-        if (st->RuntimeServices && st->RuntimeServices->SetVariable) {
-            (VOID)st->RuntimeServices->SetVariable((CHAR16 *)timeout_name, &EFI_LOADER_GUID, 0, 0, NULL);
+        /* 嵌套启动时保留调用者的超时策略。仅清理由本次交接创建的变量。 */
+        EFI_RUNTIME_SERVICES *rt = st->RuntimeServices;
+        UINTN size = 0;
+        status = rt->GetVariable ? rt->GetVariable(timeout_name, &EFI_LOADER_GUID,
+                                                   NULL, &size, NULL) : EFI_UNSUPPORTED;
+        BOOLEAN created = FALSE;
+        if (status == EFI_NOT_FOUND) {
+            status = rt->SetVariable(timeout_name, &EFI_LOADER_GUID,
+                                     EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                                     sizeof(hidden_menu), hidden_menu);
+            created = !EFI_ERROR(status);
+        } else if (status == EFI_BUFFER_TOO_SMALL) {
+            status = EFI_SUCCESS;
+        }
+        if (!EFI_ERROR(status)) {
+            status = bs->StartImage(child_handle, NULL, NULL);
+        } else if (bs->UnloadImage) {
+            (VOID)bs->UnloadImage(child_handle);
+        }
+        if (created) {
+            EFI_STATUS cleared = rt->SetVariable(timeout_name, &EFI_LOADER_GUID, 0, 0, NULL);
+            if (EFI_ERROR(cleared) && cleared != EFI_NOT_FOUND) status = cleared;
         }
     }
 
-    /* Always clear LoaderEntryOneShot on any return path so no stale one-shot remains. */
-    (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
+    EFI_STATUS cleanup = set_loader_entry_oneshot(st->RuntimeServices, NULL);
+    if (EFI_ERROR(cleanup)) status = cleanup;
 
     if (fallback_buf && bs->FreePool) {
         bs->FreePool(fallback_buf);
@@ -627,7 +645,7 @@ static EFI_STATUS handoff_nixos_entry(
     return status;
 }
 
-/* 一级入口通过易失变量交还 U-Boot，由 preboot 跨复位接管。 */
+/* [Handoff 2: Phase 1 0010 U-Boot OneShotTarget ("android-a")] */
 static EFI_STATUS handoff_uboot_oneshot(
     EFI_SYSTEM_TABLE *st,
     EFI_HANDLE image_handle,
@@ -838,16 +856,6 @@ static BOOLEAN execute_card(
         sheng_ui_draw_full(gfx, ui);
         return FALSE;
     }
-
-    case SHENG_CARD_BOOT_UNIXNU:
-        if (!ui->nested_mode && cat->unixnu_present && cat->unixnu_ready &&
-            !EFI_ERROR(handoff_uboot_oneshot(st, image_handle, "unixnu", 6U, gfx->surface.pixels))) {
-            *exit_status = EFI_SUCCESS;
-            return TRUE;
-        }
-        set_status_msg(ui, cat->unixnu_ready ? "UniXNU handoff failed" : "Check UniXNU image and digest", TRUE);
-        sheng_ui_draw_footer(gfx, ui);
-        return FALSE;
 
     case SHENG_CARD_BOOT_ANDROID_A:
         set_status_msg(ui, "Handing off to Android A...", FALSE);
@@ -1060,7 +1068,6 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     /* 5. Compute responsive layout and allocate single local-Blt scratch surface. */
     memset(&ui, 0, sizeof(ui));
     sheng_ui_compute_layout(&ui, screen_w, screen_h);
-    ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
     sheng_ui_set_systems(&ui, &catalog, &discovery);
     ui.view = SHENG_VIEW_MAIN;
     ui.gen_page = 0;
@@ -1069,6 +1076,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     ui.countdown_secs = catalog.timeout_secs;
     input.accept_event = menu_event;
     input.accept_context = &ui;
+    ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
     sheng_ui_build_cards(&ui, &catalog);
 
     scratch_pixels = sheng_ui_required_scratch_pixels(&ui);

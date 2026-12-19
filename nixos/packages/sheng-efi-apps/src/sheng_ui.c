@@ -73,16 +73,6 @@ VOID sheng_ui_set_systems(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat,
         ui->boot_systems[ui->system_count++] = (SHENG_UI_SYSTEM){
             "NixOS", SHENG_CARD_BOOT_DEFAULT_NIXOS, cat->nixos_entries,
             cat->nixos_count, cat->default_nixos_idx};
-    /* 仅一级入口能把变量直接交还 U-Boot。缺探针时保留原有系统排序。 */
-    BOOLEAN unixnu = cat->unixnu_present && !ui->nested_mode;
-    const SHENG_UI_SYSTEM android = {"Android", SHENG_CARD_BOOT_ANDROID_A, NULL, 0, -1};
-    if (unixnu) {
-        if (cat->android_a_configured)
-            ui->boot_systems[ui->system_count++] = android;
-        ui->boot_systems[ui->system_count++] =
-            (SHENG_UI_SYSTEM){cat->unixnu_ready ? "UniXNU" : "UniXNU (unavailable)",
-                              SHENG_CARD_BOOT_UNIXNU, NULL, 0, -1};
-    }
     if (discovery) {
         for (UINT32 i = 0; i < discovery->count;) {
             const SHENG_BLS_ENTRY *first = &discovery->entries[i++];
@@ -100,8 +90,9 @@ VOID sheng_ui_set_systems(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat,
                     first->title, SHENG_CARD_BOOT_LINUX_ENTRY, first, i-start, preferred};
         }
     }
-    if (!unixnu && cat->android_a_configured)
-        ui->boot_systems[ui->system_count++] = android;
+    if (cat->android_a_configured)
+        ui->boot_systems[ui->system_count++] =
+            (SHENG_UI_SYSTEM){"Android", SHENG_CARD_BOOT_ANDROID_A, NULL, 0, -1};
     ui->curved_home = ui->system_count == 2;
     ui->system_pages = (ui->system_count+ui->per_page-1)/ui->per_page;
 }

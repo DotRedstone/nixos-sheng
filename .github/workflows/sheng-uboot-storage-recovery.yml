@@ -30,6 +30,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install Nix
         uses: cachix/install-nix-action@v27
@@ -43,13 +45,16 @@ jobs:
       - name: Build RAM-only recovery image
         run: |
           set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 out
           nix --extra-experimental-features "nix-command flakes" \
-            build ./nixos#shengUbootStorageRecoveryBootimg \
+            build --no-update-lock-file ./nixos#shengUbootStorageRecoveryBootimg \
             --out-link out/sheng-u-boot-storage-recovery
-          test -f out/sheng-u-boot-storage-recovery
+          test -s out/sheng-u-boot-storage-recovery
           (
             cd out
-            sha256sum sheng-u-boot-storage-recovery > sha256sums.txt
+            printf '%s\n' "$GITHUB_SHA" > source-revision
+            sha256sum sheng-u-boot-storage-recovery source-revision > sha256sums.txt
           )
 
       - name: Upload recovery image
@@ -58,5 +63,7 @@ jobs:
           name: sheng-u-boot-storage-recovery
           path: |
             out/sheng-u-boot-storage-recovery
+            out/source-revision
             out/sha256sums.txt
+          if-no-files-found: error
           retention-days: 14

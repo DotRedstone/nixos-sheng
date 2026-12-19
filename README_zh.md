@@ -28,6 +28,7 @@ Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目�
 [候选版交接指南](docs/uboot-dualboot-rc_zh.md)。历史实现与证据见
 [U-Boot / EFI 实验记录](docs/uboot-efi-experiment_zh.md)，后续多系统范围见
 [路线图](docs/uboot-multiboot-roadmap_zh.md)。
+[一级图形入口](docs/uboot-ui-entry-preview_zh.md)使用独立实验镜像，正常启动时自动加载 `linux-boot` 上的图形应用。普通 DirectV4 仍使用文本菜单。
 
 如果这个项目帮到了你，或者你只是想看到 NixOS 在移动设备上变得更真实，
 欢迎给仓库点一个 star。它能帮助更多 sheng 用户找到这个移植项目，也能让深夜
@@ -210,7 +211,10 @@ Home Manager profile，用户配置必须由下游模块提供。
 - `Build NixOS RootFS`：构建可刷入的 `nixos-sheng-*.img`。
 - `Check Public Flake`：验证公开构造器与仓库锁文件。
 
-对于测试构建，请保持开启 `Skip GitHub release`，这样工作流就只会上传产物而不会发布 Release。
+Kernel 和 RootFS 只上传构建产物，关闭 `upload_artifact` 可仅做构建检查。
+正式发布前，将三组已验收的构建记录写入仓库变量 `SHENG_RELEASE_APPROVAL`。
+推送版本 tag 或手动运行 `Publish Release` 时，远端 tag 必须指向签收提交。
+单独选择 `create_tag_only` 只建 tag，不发布。
 Linux 7.3 的 boot 和两种 rootfs 从同一提交构建。工作流参数、可选 EFI 配对和
 回退步骤见 [Mobile NixOS 候选版指南](docs/mobile-nixos-7.3-rc_zh.md)。
 
@@ -218,6 +222,12 @@ Linux 7.3 的 boot 和两种 rootfs 从同一提交构建。工作流参数、�
 7-Zip、WinRAR 等图形解压工具。请下载所选版本的全部分卷，例如
 `rootfs-minimal.z01`、`rootfs-minimal.z02` 和 `rootfs-minimal.zip`，
 然后打开最后的 `.zip` 文件，解压得到可直接刷入的 `.img`。
+
+## 本地回归
+
+`bash scripts/sheng-local-ci.sh --quick` 串行运行宿主测试，
+`bash scripts/sheng-local-ci.sh` 额外运行 [DirectV4 与 Preview 的 sandbox64 测试](docs/ci-merge-readiness_zh.md)和本机离线 flake 检查。
+两种模式均排除真机测试。依赖、退出码与发布检查见 [CI 审计](docs/ci-audit-2026-12-19_zh.md)。
 
 ## 本地构建
 
@@ -352,19 +362,10 @@ scripts/inspect-bootimg.sh out/mobile-bootimg
 
 ## 测试镜像凭据
 
-本仓库构建的 rootfs 是公开测试镜像；下游用户和凭据应由私人 flake 定义。
-Actions 不再接收明文密码，也不再使用公开的弱密码生成候选版。运行
-`Build NixOS RootFS` 前先在可信本机生成 yescrypt hash：
-
-```bash
-mkpasswd -m yescrypt
-```
-
-工作流只接收该 hash，并写入 `initialHashedPassword`。Hash 仍可能被离线猜测，必须使用
-强随机密码。仓库默认不设置密码：本地开发求值使用自动登录与 passwordless sudo，
-同时关闭 SSH 密码和 root 登录。正式构建必须提供随机 hash 来锁住未知密码入口，但
-公开测试用户仍保留设备本地自动登录和免密 sudo；SSH 密码登录与 root 登录保持关闭。
-长期使用应通过私人下游 flake 替换这个测试用户配置。
+RootFS 工作流分别为测试账户和 root 生成一次性随机密码，丢弃明文，仅将
+yescrypt 哈希写入公开镜像。不要提交个人凭据。仓库本地默认不设密码。
+两种配置都保留测试用户的本地自动登录和免密 sudo，同时关闭 SSH 密码认证和
+SSH root 登录。长期使用时应通过私人下游 flake 替换测试用户配置。
 
 ## 免责声明
 

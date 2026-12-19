@@ -29,7 +29,11 @@ such as sheng-boot-ui.efi:
 
 --- a/drivers/input/Kconfig
 +++ b/drivers/input/Kconfig
-@@ -110,0 +111,9 @@
+@@ -107,4 +107,13 @@ config TWL4030_INPUT
+ config TWL4030_INPUT
+ 	bool "Enable TWL4030 Input controller"
+ 	help
+ 	  Enable TWL4030 Input controller
 +
 +config SHENG_NT36532E_TOUCH
 +	bool "Xiaomi Pad 6S Pro (sheng) Novatek NT36532E SPI4 touchscreen"
@@ -41,16 +45,29 @@ such as sheng-boot-ui.efi:
 +	  No proprietary firmware is embedded in U-Boot.
 --- a/drivers/input/Makefile
 +++ b/drivers/input/Makefile
-@@ -17,0 +18 @@
+@@ -15,4 +15,5 @@ obj-$(CONFIG_APPLE_SPI_KEYB) += apple_spi_kbd.o
+ obj-$(CONFIG_I8042_KEYB) += i8042.o
+ obj-$(CONFIG_TEGRA_KEYBOARD) += input.o tegra-kbc.o
+ obj-$(CONFIG_TWL4030_INPUT) += twl4030.o
 +obj-$(CONFIG_SHENG_NT36532E_TOUCH) += sheng_nt36532e.o
+ endif
 --- a/include/efi_loader.h
 +++ b/include/efi_loader.h
-@@ -691,0 +692,2 @@
+@@ -687,6 +687,8 @@ int efi_disk_create_partitions(efi_handle_t parent, struct blk_desc *desc,
+ 			       const char *pdevname);
+ /* Called by bootefi to make GOP (graphical) interface available */
+ efi_status_t efi_gop_register(void);
 +/* Called by efi_init_obj_list() to install Sheng NT36532E AbsolutePointer */
 +efi_status_t efi_sheng_touch_register(void);
+ /* Called by bootefi to make the network interface available */
+ efi_status_t efi_net_register(struct udevice *dev);
+ efi_status_t efi_net_do_start(struct udevice *dev);
 --- a/lib/efi_loader/Kconfig
 +++ b/lib/efi_loader/Kconfig
-@@ -471,0 +472,9 @@
+@@ -469,6 +469,15 @@ config EFI_RNG_PROTOCOL
+ 	  Provide a EFI_RNG_PROTOCOL implementation using the hardware random
+ 	  number generator of the platform.
+ 
 +config EFI_SHENG_ABSOLUTE_POINTER
 +	bool "Sheng NT36532E EFI_ABSOLUTE_POINTER_PROTOCOL support"
 +	depends on EFI_LOADER && SHENG_NT36532E_TOUCH
@@ -60,18 +77,33 @@ such as sheng-boot-ui.efi:
 +	  Skipped during off-mode charger boot and gracefully omitted if
 +	  /SHENG/NVTFW.BIN is absent from the linux-boot ESP.
 +
+ config EFI_TCG2_PROTOCOL
+ 	bool "EFI_TCG2_PROTOCOL support"
+ 	default y
 --- a/lib/efi_loader/Makefile
 +++ b/lib/efi_loader/Makefile
-@@ -63,0 +64 @@
+@@ -60,6 +60,7 @@ obj-y += efi_watchdog.o
+ obj-y += efi_esrt.o
+ obj-$(CONFIG_VIDEO) += efi_gop.o
+ obj-$(CONFIG_BLK) += efi_disk.o
 +obj-$(CONFIG_EFI_SHENG_ABSOLUTE_POINTER) += efi_sheng_touch.o
+ obj-$(CONFIG_NETDEVICES) += efi_net.o
+ obj-$(CONFIG_EFI_IP4_CONFIG2_PROTOCOL) += efi_ipconfig.o
+ obj-$(CONFIG_EFI_HTTP_PROTOCOL) += efi_http.o
 --- a/lib/efi_loader/efi_setup.c
 +++ b/lib/efi_loader/efi_setup.c
-@@ -363,0 +364,5 @@
+@@ -355,6 +355,11 @@ efi_status_t efi_init_obj_list(void)
+ 		if (ret != EFI_SUCCESS)
+ 			goto out;
+ 	}
 +	if (IS_ENABLED(CONFIG_EFI_SHENG_ABSOLUTE_POINTER)) {
 +		ret = efi_sheng_touch_register();
 +		if (ret != EFI_SUCCESS)
 +			goto out;
 +	}
+ 	if (IS_ENABLED(CONFIG_NETDEVICES)) {
+ 		ret = efi_net_register(eth_get_dev());
+ 		if (ret != EFI_SUCCESS)
 --- /dev/null
 +++ b/include/sheng_nt36532e.h
 @@ -0,0 +1,63 @@
@@ -1535,3 +1567,216 @@ such as sheng-boot-ui.efi:
 +		    (unsigned long)ret);
 +	return EFI_SUCCESS;
 +}
+--- a/cmd/sheng_touch_probe.c
++++ b/cmd/sheng_touch_probe.c
+@@ -23,6 +23,7 @@
+ #include <mapmem.h>
+ #include <part.h>
+ #include <soc/qcom/geni-se.h>
++#include <sheng_nt36532e.h>
+ #include <spi.h>
+ #include <stdarg.h>
+ #include <vsprintf.h>
+@@ -34,6 +35,7 @@
+ #define SHENG_TOUCH_LOG_CAP		8192U
+ #define SHENG_TOUCH_LOG_DIR		"/SHENG"
+ #define SHENG_TOUCH_LOG_PATH		"/SHENG/TOUCH.TXT"
++#define SHENG_TOUCH_FW_LOG_PATH		"/SHENG/TOUCHFW.TXT"
+ 
+ #define NVT_SPI_WRITE_MASK(a)		((u8)((a) | 0x80U))
+ #define NVT_SPI_READ_MASK(a)		((u8)((a) & 0x7fU))
+@@ -530,7 +532,7 @@
+ 	return -ENOENT;
+ }
+ 
+-static int sheng_touch_save_log(struct probe_log *log)
++static int sheng_touch_save_log(struct probe_log *log, const char *path)
+ {
+ 	char dev_part[16];
+ 	loff_t actwrite = 0;
+@@ -549,35 +551,114 @@
+ 		return ret;
+ 	}
+ 
+-	ret = fs_write(SHENG_TOUCH_LOG_PATH, (ulong)map_to_sysmem(log->buf),
++	ret = fs_write(path, (ulong)map_to_sysmem(log->buf),
+ 		       0, (loff_t)log->len, &actwrite);
+ 	if (ret) {
+ 		/* Ensure /SHENG exists and retry once. */
+ 		if (!fs_set_blk_dev("scsi", dev_part, FS_TYPE_FAT))
+ 			(void)fs_mkdir(SHENG_TOUCH_LOG_DIR);
+ 		if (!fs_set_blk_dev("scsi", dev_part, FS_TYPE_FAT))
+-			ret = fs_write(SHENG_TOUCH_LOG_PATH,
++			ret = fs_write(path,
+ 				       (ulong)map_to_sysmem(log->buf),
+ 				       0, (loff_t)log->len, &actwrite);
+ 	}
+ 
+ 	if (ret) {
+ 		printf("sheng_touch_probe: failed to write scsi %s:%s (err=%d)\n",
+-		       dev_part, SHENG_TOUCH_LOG_PATH, ret);
++		       dev_part, path, ret);
+ 		return ret;
+ 	}
+ 
+ 	printf("sheng_touch_probe: saved %llu bytes to scsi %s:%s\n",
+-	       (unsigned long long)actwrite, dev_part, SHENG_TOUCH_LOG_PATH);
++	       (unsigned long long)actwrite, dev_part, path);
+ 	return 0;
+ }
+ #else
+-static int sheng_touch_save_log(struct probe_log *log)
++static int sheng_touch_save_log(struct probe_log *log, const char *path)
+ {
+ 	printf("sheng_touch_probe: CONFIG_FAT_WRITE disabled; log not saved\n");
+ 	return -ENOSYS;
+ }
+ #endif
++
++#if IS_ENABLED(CONFIG_SHENG_NT36532E_TOUCH)
++static int sheng_touch_run_fw_test(struct probe_log *log)
++{
++	struct sheng_nvt_info info = { 0 };
++	struct sheng_nvt_sample sample;
++	struct udevice *bus = NULL;
++	unsigned int false_triggers = 0, poll_errors = 0;
++	unsigned int i;
++	int ret;
++
++	probe_printf(log, "=== Sheng U-Boot NT36532E Stage-2 FW & Silent Poll Test ===\n");
++	probe_printf(log, "Policy: gpio133 untouched; runtime FW from %s\n", SHENG_NVT_FW_PATH);
++
++	ret = sheng_nvt_init(&info);
++	if (ret) {
++		probe_printf(log, "sheng_nvt_init FAILED (err=%d, fat_ms=%lu, dl_ms=%lu, total_ms=%lu)\n",
++			     ret, info.fat_read_ms, info.dl_ms, info.total_ms);
++		return ret;
++	}
++
++	probe_printf(log, "chip_id=%02x %02x %02x %02x %02x %02x ENB_CASC=%#04x (%s) casc_2nd=%u\n",
++		     info.chip_id[0], info.chip_id[1], info.chip_id[2],
++		     info.chip_id[3], info.chip_id[4], info.chip_id[5],
++		     info.enb_casc, info.cascade ? "Cascade" : "Single",
++		     info.cascade_2nd_hdr);
++	probe_printf(log, "fw_size=%u write_size=%u partitions=%u\n",
++		     info.fw_size, info.fw_write_size, info.partitions);
++	probe_printf(log, "timing_ms: fat_read=%lu sram_dl=%lu rek=%lu total=%lu\n",
++		     info.fat_read_ms, info.dl_ms, info.rek_ms, info.total_ms);
++	probe_printf(log, "crc: reg=%#04x done=%u ilm_err=%u dlm_err=%u (%s)\n",
++		     info.crc_reg, info.crc_done, info.ilm_crc_err, info.dlm_crc_err,
++		     (info.crc_done && !info.ilm_crc_err && !info.dlm_crc_err) ? "PASS" : "FAIL");
++	probe_printf(log, "crc_ilm: bin=%#010x res=%#010x (%s)\n",
++		     info.ilm_crc_bin, info.ilm_crc_res,
++		     (info.ilm_crc_bin == info.ilm_crc_res) ? "MATCH" : "POST-BOOT-CHANGED");
++	probe_printf(log, "crc_dlm: bin=%#010x res=%#010x (%s)\n",
++		     info.dlm_crc_bin, info.dlm_crc_res,
++		     (info.dlm_crc_bin == info.dlm_crc_res) ? "MATCH" : "POST-BOOT-OVERLAY");
++	probe_printf(log, "fw_info: fw_ver=%#04x pid=%#06x x_num=%u y_num=%u raw_max=%ux%u super_max=%ux%u\n",
++		     info.fw_ver, info.nvt_pid, info.x_num, info.y_num,
++		     info.abs_x_max, info.abs_y_max,
++		     info.super_max_x, info.super_max_y);
++
++	probe_printf(log, "\n--- [10x silent poll verification (15 ms interval)] ---\n");
++	for (i = 0; i < 10; i++) {
++		int pret = sheng_nvt_poll(&sample);
++
++		if (pret)
++			poll_errors++;
++		else if (sample.pressed || sample.finger_cnt > 0)
++			false_triggers++;
++		probe_printf(log, "poll[%u]: ret=%d irq=%d pressed=%u fingers=%u xy=(%u,%u) fw_st=%02x%02x%02x%02x%02x%02x s0=%02x%02x%02x%02x\n",
++			     i, pret, sample.irq_level, sample.pressed,
++			     sample.finger_cnt, sample.x, sample.y,
++			     sample.fw_state[0], sample.fw_state[1], sample.fw_state[2],
++			     sample.fw_state[3], sample.fw_state[4], sample.fw_state[5],
++			     sample.raw_slot0[0], sample.raw_slot0[1],
++			     sample.raw_slot0[2], sample.raw_slot0[3]);
++		mdelay(15);
++	}
++
++	sheng_nvt_shutdown();
++
++	probe_printf(log, "\n--- [post-shutdown gpi_dma1 status] ---\n");
++	if (!uclass_get_device_by_seq(UCLASS_SPI, SHENG_TOUCH_SPI_BUS, &bus) && bus)
++		sheng_touch_dump_gpi_regs(log, bus, "post-shutdown ");
++
++	probe_printf(log, "\n=== Summary: fw_ok=YES total_ms=%lu false_triggers=%u/10 poll_errors=%u/10 ===\n",
++		     info.total_ms, false_triggers, poll_errors);
++	return (false_triggers || poll_errors) ? -EIO : 0;
++}
++#else
++static int sheng_touch_run_fw_test(struct probe_log *log)
++{
++	probe_printf(log, "CONFIG_SHENG_NT36532E_TOUCH is disabled\n");
++	return -ENOSYS;
++}
++#endif
+ 
+ static int do_sheng_touch_probe(struct cmd_tbl *cmdtp, int flag,
+ 				int argc, char *const argv[])
+@@ -584,6 +660,7 @@
+ 	bool do_spi_soft_reset = false;
+ 	bool save_log = false;
+ 	bool auto_log = false;
++	bool fw_test = false;
+ 	struct probe_log *log = NULL;
+ 	bool matched = false;
+ 	int i, ret;
+@@ -596,6 +673,8 @@
+ 		} else if (!strcmp(argv[i], "--auto-log")) {
+ 			auto_log = true;
+ 			save_log = true;
++		} else if (!strcmp(argv[i], "--fw-test")) {
++			fw_test = true;
+ 		} else {
+ 			ulong parsed = simple_strtoul(argv[i], NULL, 0);
+ 
+@@ -615,6 +694,15 @@
+ 			return CMD_RET_FAILURE;
+ 		}
+ 	}
++
++	if (fw_test) {
++		ret = sheng_touch_run_fw_test(log);
++		if (save_log) {
++			(void)sheng_touch_save_log(log, SHENG_TOUCH_FW_LOG_PATH);
++			free(log);
++		}
++		return !ret ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
++	}
+ 
+ 	if (auto_log) {
+ 		bool match_1m = false, match_19m = false, match_rst = false;
+@@ -644,7 +733,7 @@
+ 			     (!match_1m && !match_19m) ? (match_rst ? "MATCH" : "NO") : "SKIP",
+ 			     ret_rst);
+ 
+-		(void)sheng_touch_save_log(log);
++		(void)sheng_touch_save_log(log, SHENG_TOUCH_LOG_PATH);
+ 		free(log);
+ 		return (match_1m || match_19m || match_rst) ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
+ 	}
+@@ -652,18 +741,19 @@
+ 	ret = sheng_touch_run_pass(log, NULL, speed, do_spi_soft_reset,
+ 				   true, &matched);
+ 	if (save_log) {
+-		(void)sheng_touch_save_log(log);
++		(void)sheng_touch_save_log(log, SHENG_TOUCH_LOG_PATH);
+ 		free(log);
+ 	}
+ 
+ 	return (!ret && matched) ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
+ }
+ 
+ U_BOOT_CMD(sheng_touch_probe, 5, 0, do_sheng_touch_probe,
+ 	   "Probe GENI SPI4 and read Novatek NT36532E chip ID (no gpio133 toggle)",
+-	   "[freq_hz] [--reset] [--save] [--auto-log]\n"
++	   "[freq_hz] [--reset] [--save] [--auto-log] [--fw-test]\n"
+ 	   "  freq_hz    : SPI clock in Hz (default 1000000, max 19200000)\n"
+ 	   "  --reset    : issue SPI-only bootloader reset (0x1FB43E=0x69) before ID read\n"
+-	   "  --save     : save output to linux-boot:/SHENG/TOUCH.TXT\n"
+-	   "  --auto-log : run 1 MHz RO + 19.2 MHz RO (+ SPI-only reset if needed) and save"
++	   "  --save     : save output to linux-boot:/SHENG/TOUCH.TXT (or TOUCHFW.TXT)\n"
++	   "  --auto-log : run 1 MHz RO + 19.2 MHz RO (+ SPI-only reset if needed) and save\n"
++	   "  --fw-test  : load /SHENG/NVTFW.BIN, verify CRC/info + 10x silent poll"
+ );

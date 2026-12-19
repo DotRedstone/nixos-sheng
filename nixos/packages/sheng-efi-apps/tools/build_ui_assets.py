@@ -9,18 +9,18 @@ with freestanding AArch64 C11 (-mgeneral-regs-only, no FP/NEON).
 import sys
 from pathlib import Path
 
+from fontTools.ttLib import TTCollection
 from PIL import Image, ImageDraw, ImageFont
 
 
 # [Font Face Lookup]
 def find_ttc_index(ttc_path: Path, family: str, style: str) -> int:
-    # FreeType 返回排版族名与样式，避免第二套字体解析依赖。
-    for idx in range(64):
-        try:
-            face = ImageFont.truetype(str(ttc_path), 12, index=idx)
-        except OSError:
-            break
-        if face.getname() == (family, style):
+    ttc = TTCollection(str(ttc_path))
+    for idx, font in enumerate(ttc.fonts):
+        name = font["name"]
+        fam = name.getDebugName(1) or ""
+        sub = name.getDebugName(17) or name.getDebugName(2) or ""
+        if fam == family and sub == style:
             return idx
     sys.exit(
         f"Requested Inter face not found in {ttc_path}: "
@@ -31,15 +31,15 @@ def find_ttc_index(ttc_path: Path, family: str, style: str) -> int:
 # [Inter Font Baking]
 def bake_fonts(ttc_path: Path):
     specs = [
-        ("POSTER", "Inter Display", "Medium", 168),
-        ("MEDIUM_DISPLAY", "Inter Display", "Medium", 70),
-        ("DISPLAY", "Inter Display", "Medium", 104),
-        ("TITLE",   "Inter", "SemiBold", 50),
-        ("BODY",    "Inter", "Medium", 38),
-        ("LABEL",   "Inter", "Medium", 30),
-        ("COMPACT_TITLE", "Inter", "SemiBold", 26),
-        ("CAPTION", "Inter", "Medium", 21),
-        ("MICRO",   "Inter", "Medium", 16),
+        ("POSTER", "Inter Display Medium", "Medium", 168),
+        ("MEDIUM_DISPLAY", "Inter Display Medium", "Medium", 70),
+        ("DISPLAY", "Inter Display Medium", "Medium", 104),
+        ("TITLE",   "Inter SemiBold",       "SemiBold", 50),
+        ("BODY",    "Inter Medium",         "Medium", 38),
+        ("LABEL",   "Inter Medium",         "Medium", 30),
+        ("COMPACT_TITLE", "Inter SemiBold", "SemiBold", 26),
+        ("CAPTION", "Inter Medium",         "Medium", 21),
+        ("MICRO",   "Inter Medium",         "Medium", 16),
     ]
 
     # ASCII 32..126 (95 glyphs) + index 95 = middle dot U+00B7
