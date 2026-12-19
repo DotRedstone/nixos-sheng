@@ -6,7 +6,15 @@ For isolated testing only. Not part of the distribution kernel.
 diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36532e.c b/drivers/gpu/drm/panel/panel-novatek-nt36532e.c
 --- a/drivers/gpu/drm/panel/panel-novatek-nt36532e.c
 +++ b/drivers/gpu/drm/panel/panel-novatek-nt36532e.c
-@@ -360,13 +360,18 @@
+@@ -35,6 +35,7 @@
+ 
+ 	struct gpio_desc *reset_gpio;
+ 	struct regulator_bulk_data supplies[3];
++	int shutdown_error;
+ };
+ 
+ struct panel_desc {
+@@ -360,23 +361,46 @@
  
  	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
  
@@ -16,27 +24,56 @@ diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36532e.c b/drivers/gpu/drm/pa
  	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
  
 -	mipi_dsi_msleep(&dsi_ctx, 120);
--
--	return dsi_ctx.accum_err;
 +	msleep(120);
-+
-+	/* Backlight is off. Full unprepare will assert reset and cut power. */
-+	if (dsi_ctx.accum_err)
-+		dev_warn(panel->dev, "DCS shutdown failed (%d), relying on reset\n",
-+			 dsi_ctx.accum_err);
+ 
+-	return dsi_ctx.accum_err;
++	/* Defer the error to unprepare. Block re-enable until shutdown completes. */
++	if (dsi_ctx.accum_err) {
++		if (!pinfo->shutdown_error)
++			pinfo->shutdown_error = dsi_ctx.accum_err;
++		dev_warn(panel->dev, "DCS shutdown failed: %d\n", dsi_ctx.accum_err);
++	}
 +
 +	return 0;
  }
  
  static int nt36532e_unprepare(struct drm_panel *panel)
-@@ -426,7 +431,18 @@
+ {
+ 	struct panel_info *pinfo = to_panel_info(panel);
++	int ret;
+ 
+-	gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
+-	regulator_bulk_disable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
++	ret = gpiod_set_value_cansleep(pinfo->reset_gpio, 1);
++	if (ret) {
++		dev_err(panel->dev, "reset assertion failed: %d\n", ret);
++		goto failed;
++	}
+ 
++	ret = regulator_bulk_disable(ARRAY_SIZE(pinfo->supplies), pinfo->supplies);
++	if (ret) {
++		dev_err(panel->dev, "regulator disable failed: %d\n", ret);
++		goto failed;
++	}
++
++	pinfo->shutdown_error = 0;
+ 	return 0;
++
++failed:
++	if (!pinfo->shutdown_error)
++		pinfo->shutdown_error = ret;
++	return pinfo->shutdown_error;
+ }
+ 
+ static void nt36532e_remove(struct mipi_dsi_device *dsi)
+@@ -426,7 +450,18 @@
  	return pinfo->orientation;
  }
  
 +static int nt36532e_enable(struct drm_panel *panel)
 +{
-+	if (!panel->prepared) {
-+		dev_err(panel->dev, "panel not prepared, keeping backlight off\n");
++	if (!panel->prepared || to_panel_info(panel)->shutdown_error) {
++		dev_err(panel->dev, "incomplete panel transition, refusing enable\n");
 +		return -EIO;
 +	}
 +
