@@ -54,7 +54,7 @@ Direct and Preview require CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH.
 +	return ret;
 @@ -1342,0 +1358,28 @@
 +/* Directory iteration normally conflates I/O failure and end of directory. */
-+int sheng_fat_next_size(loff_t *size)
++int sheng_fat_file_size(const char *name, loff_t *size)
 +{
 +	fsdata fsdata;
 +	fat_itr *itr = malloc_cache_aligned(sizeof(*itr));
@@ -69,7 +69,7 @@ Direct and Preview require CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH.
 +		if (ret || itr->is_root) {
 +			ret = -EIO;
 +		} else {
-+			ret = fat_itr_resolve(itr, "NEXT.ENV", TYPE_ANY);
++			ret = fat_itr_resolve(itr, name, TYPE_ANY);
 +			if (!ret && !itr->dent)
 +				ret = -EISDIR;
 +			if (!ret)

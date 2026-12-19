@@ -269,7 +269,7 @@ int sheng_esp_check(bool pending)
 		return 0;
 	if (fat_set_blk_dev(found.desc, &info))
 		return 1;
-	ret = sheng_fat_next_size(&size);
+	ret = sheng_fat_file_size("NEXT.ENV", &size);
 	if (ret == -ENOENT)
 		return env_set("sheng_pending", "absent");
 	if (ret)
@@ -292,4 +292,27 @@ struct udevice *sheng_esp_partition(void)
 			return child;
 	}
 	return NULL;
+}
+
+/* 仅在同一 ESP 上确认请求已消费且目标不存在后创建一次。失败不重写或删除。 */
+int sheng_esp_save_report(void *data, size_t len)
+{
+	static const char path[] = "/SHENG/UXFDT.TXT";
+	loff_t size, done;
+	void *copy;
+	int ret = 1;
+
+	if (sheng_esp_check(true) || !env_get("sheng_pending") ||
+	    strcmp(env_get("sheng_pending"), "empty") ||
+	    sheng_fat_file_size("UXFDT.TXT", &size) != -ENOENT)
+		return 1;
+	copy = malloc_cache_aligned(len);
+	if (!copy)
+		return 1;
+	if (!file_fat_write(path, data, 0, len, &done) && done == len &&
+	    !sheng_fat_file_size("UXFDT.TXT", &size) && size == len &&
+	    !fat_read_file(path, copy, 0, len, &done) && done == len && !memcmp(data, copy, len))
+		ret = 0;
+	free(copy);
+	return ret;
 }

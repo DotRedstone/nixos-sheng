@@ -12,6 +12,9 @@
 #include <init.h>
 #include <lmb.h>
 #include <mapmem.h>
+#include <malloc.h>
+#include <memalign.h>
+#include <vsprintf.h>
 #include <asm/global_data.h>
 #include <asm/unaligned.h>
 #include <linux/libfdt.h>
@@ -37,6 +40,7 @@ static int next_request(bool encode)
 {
 	static const char ui[] = "sheng_next=boot-ui\n";
 	static const char android[] = "sheng_next=android-a\n";
+	static const char diagnostic[] = "sheng_next=unixnu-fdt\n";
 	static const char unixnu[] = "sheng_next=unixnu\n";
 	ulong addr = env_get_hex("scriptaddr", 0);
 	ulong len = env_get_hex("filesize", 0);
@@ -46,7 +50,7 @@ static int next_request(bool encode)
 
 	if (!addr)
 		return CMD_RET_FAILURE;
-	buf = map_sysmem(addr, sizeof(android));
+	buf = map_sysmem(addr, max(sizeof(android), sizeof(diagnostic)));
 	if (encode) {
 		if (target && !strcmp(target, "unixnu")) {
 			memcpy(buf, unixnu, sizeof(unixnu) - 1);
@@ -59,6 +63,8 @@ static int next_request(bool encode)
 		env_set("sheng_next", NULL);
 		if (len == sizeof(unixnu) - 1 && !memcmp(buf, unixnu, len))
 			ret = env_set("sheng_next", "unixnu");
+		else if (len == sizeof(diagnostic) - 1 && !memcmp(buf, diagnostic, len))
+			ret = env_set("sheng_next", "unixnu-fdt");
 		else if (len == sizeof(ui) - 1 && !memcmp(buf, ui, len))
 			ret = env_set("sheng_next", "boot-ui");
 		else if ((len == sizeof(android) - 1 || len == sizeof(android)) &&
@@ -105,62 +111,275 @@ static bool two_cells(const void *tree, int node, const char *name)
 	return value && len == sizeof(*value) && fdt32_ld(value) == 2;
 }
 
-static bool safe_layout(const void *tree)
+/* 日志只记布局和判定，不复制 bootargs、FDT 原文、内存内容或设备标识。 */
+#define REPORT_MAX SZ_32K
+
+struct layout_log {
+	char *data;
+	size_t used;
+	bool overflow;
+};
+
+static void __printf(2, 3) record(struct layout_log *log, const char *fmt, ...)
 {
-	int memory = fdt_path_offset(tree, "/memory");
-	int reserved = fdt_path_offset(tree, "/reserved-memory");
-	int splash = fdt_path_offset(tree, "/reserved-memory/splash_region");
-	bool image_ok = false, tree_ok = false;
-	const fdt64_t *reg;
-	int len, i, node;
-	u64 start, size;
+	va_list args;
+	int n;
 
-	if (memory < 0 || reserved < 0 || splash < 0 ||
-	    !two_cells(tree, 0, "#address-cells") || !two_cells(tree, 0, "#size-cells") ||
-	    !two_cells(tree, reserved, "#address-cells") || !two_cells(tree, reserved, "#size-cells") ||
-	    !fdt_getprop(tree, reserved, "ranges", &len) || len)
-		return false;
+	if (!log || log->overflow)
+		return;
+	va_start(args, fmt);
+	n = vsnprintf(log->data + log->used, REPORT_MAX - log->used, fmt, args);
+	va_end(args);
+	if (n < 0 || n >= REPORT_MAX - log->used)
+		log->overflow = true;
+	else
+		log->used += n;
+}
 
-	reg = fdt_getprop(tree, memory, "reg", &len);
-	if (!reg || len % 16)
+static bool listed(const char *name, const char *const *names, int count)
+{
+	int i;
+
+	for (i = 0; i < count; i++)
+		if (!strcmp(name, names[i]))
+			return true;
+	return false;
+}
+
+/* 仅接受单个、完整的兼容字符串，不能匹配列表中的任意一项。 */
+static bool exact_string(const void *tree, int node, const char *prop, const char *value)
+{
+	int len;
+	const char *s = fdt_getprop(tree, node, prop, &len);
+
+	return s && len == strlen(value) + 1 && !memcmp(s, value, len);
+}
+
+static bool pstore_window(const void *tree, int node, const char *name, u64 start, u64 size)
+{
+	/* 仅同一块 sheng Linux pstore。其他用途的标志或额外描述一律不借用。 */
+	static const char *const props[] = {
+		"compatible", "reg", "console-size", "pmsg-size", "record-size",
+		"ecc-size", "mem-type", "phandle", "linux,phandle", "status",
+	};
+	int offset;
+
+	if ((strcmp(name, "ramoops@0xa7000000") && strcmp(name, "ramoops@a7000000")) ||
+	    start != 0xa7000000 || size != SZ_4M || start + size != FD_BASE + FD_SIZE ||
+	    !exact_string(tree, node, "compatible", "ramoops") ||
+	    (fdt_getprop(tree, node, "status", NULL) && !exact_string(tree, node, "status", "okay")))
 		return false;
-	for (i = 0; i < len / 8; i += 2) {
-		start = fdt64_ld(reg + i);
-		size = fdt64_ld(reg + i + 1);
-		if (!size || start + size < start)
+	fdt_for_each_property_offset(offset, tree, node) {
+		const char *key;
+
+		if (!fdt_getprop_by_offset(tree, offset, &key, NULL) ||
+		    !listed(key, props, ARRAY_SIZE(props)))
 			return false;
-		image_ok |= start <= FD_BASE && start + size >= IMAGE_END;
-		tree_ok |= start <= TREE_BASE && start + size >= TREE_END;
-	}
-	if (!image_ok || !tree_ok || !in_dram(FD_BASE, IMAGE_END - FD_BASE) ||
-	    !in_dram(TREE_BASE, TREE_SIZE) ||
-	    lmb_get_free_size(FD_BASE) < IMAGE_END - FD_BASE ||
-	    lmb_get_free_size(TREE_BASE) < TREE_SIZE)
-		return false;
-
-	reg = fdt_getprop(tree, splash, "reg", &len);
-	if (!reg || len != 16 || fdt64_ld(reg) != 0xb8000000 ||
-	    fdt64_ld(reg + 1) != 0x2b00000)
-		return false;
-
-	for (i = 0; i < fdt_num_mem_rsv(tree); i++)
-		if (fdt_get_mem_rsv(tree, i, &start, &size) || conflicts(start, size))
-			return false;
-	fdt_for_each_subnode(node, tree, reserved) {
-		reg = fdt_getprop(tree, node, "reg", &len);
-		/* 只接受能直接转换为物理区间的静态保留，不猜测动态分配结果。 */
-		if (!reg || !len || len % 16 || fdt_getprop(tree, node, "size", NULL))
-			return false;
-		for (i = 0; i < len / 8; i += 2) {
-			size = fdt64_ld(reg + i + 1);
-			if (!size || conflicts(fdt64_ld(reg + i), size))
-				return false;
-		}
 	}
 	return true;
 }
 
-static int prepare_tree(void)
+/* 只认历史 ABL 样本中的空描述符。动态池的 alloc-ranges 是 Linux 的选址
+ * 约束，尚无物理分配。ShengBootMemoryDxe 也只消费非零 reg。 */
+static bool unallocated(const void *tree, int node, const char *name, struct layout_log *log)
+{
+	static const char *const empty[] = {
+		"xbl_dt_log_merged@81a00000", "trust_ui_vm_region@f3800000",
+		"trust_ui_vm_dump@0xf78ee000", "trust_ui_vm_qrtr@0xf78ef000",
+		"trust_ui_vm_vblk0_ring@0xf78f8000", "trust_ui_vm_vblk1_ring@0xf78fc000",
+		"trust_ui_vm_swiotlb@0xf7900000", "oem_vm_vblk0_ring@f7afc000",
+		"oem_vm_swiotlb@f7b00000", "oem_vm_region@f7c00000",
+	};
+	static const char *const dynamic[] = {
+		"va_md_mem_region", "sp_region", "cdsp_eva_region", "adsp_heap_region",
+		"user_contig_region", "qseecom_region", "secure_cdsp_region",
+		"non_secure_display_region", "demura_heap_region", "qseecom_ta_region",
+		"qmc_dma_region", "audio_cma_region", "sdsp_region", "linux,cma",
+		"debug_kinfo_region", "mem_dump_region", "cnss_wlan_region",
+	};
+	int len, alen, rlen, i;
+	const fdt64_t *size = fdt_getprop(tree, node, "size", &len);
+	const fdt64_t *align = fdt_getprop(tree, node, "alignment", &alen);
+	const fdt64_t *ranges = fdt_getprop(tree, node, "alloc-ranges", &rlen);
+	u64 bytes = 0, alignment = 1;
+	bool fits = !ranges;
+
+	if (align) {
+		if (alen != 8)
+			return false;
+		alignment = fdt64_ld(align);
+		if (!alignment || (alignment & (alignment - 1)))
+			return false;
+	}
+	if (size) {
+		if (len != 8 || !listed(name, dynamic, ARRAY_SIZE(dynamic)))
+			return false;
+		bytes = fdt64_ld(size);
+		if (!bytes)
+			return false;
+	} else if (align || !((!ranges && listed(name, empty, ARRAY_SIZE(empty))) ||
+			      (!strcmp(name, "ramoops_region") &&
+			       exact_string(tree, node, "compatible", "ramoops")))) {
+		return false;
+	}
+	if (ranges && (!rlen || rlen % 16))
+		return false;
+	for (i = 0; ranges && i < rlen / 8; i += 2) {
+		u64 base = fdt64_ld(ranges + i), span = fdt64_ld(ranges + i + 1);
+		u64 pad = -base & (alignment - 1);
+
+		record(log, "  alloc %llx +%llx\n", base, span);
+		if (!span || base + span < base)
+			return false;
+		/* 不能把只允许落在交接窗口内的申请视作未定位的普通池。 */
+		if (pad <= span && bytes <= span - pad) {
+			u64 first = base + pad;
+			u64 last = (base + span - bytes) & ~(alignment - 1);
+
+			fits |= !bytes || !conflicts(first, bytes) || !conflicts(last, bytes);
+		}
+	}
+	record(log, "  %s size=%llx align=%llx\n", size ? "dynamic" : "placeholder",
+	       bytes, alignment);
+	return fits;
+}
+
+static bool reservation(const void *tree, int node, const char *name, bool *pstore,
+			struct layout_log *log)
+{
+	int len, i;
+	const fdt64_t *reg = fdt_getprop(tree, node, "reg", &len);
+	bool ok = true;
+
+	if (fdt_first_subnode(tree, node) != -FDT_ERR_NOTFOUND)
+		return false;
+	if (!reg)
+		return len == -FDT_ERR_NOTFOUND && unallocated(tree, node, name, log);
+	if (!len || len % 16 || fdt_getprop(tree, node, "size", NULL) ||
+	    fdt_getprop(tree, node, "alloc-ranges", NULL))
+		return false;
+	for (i = 0; i < len / 8; i += 2) {
+		u64 start = fdt64_ld(reg + i), size = fdt64_ld(reg + i + 1);
+		const char *result = "clear";
+
+		if (!size && len == 16 && !start &&
+		    (!strcmp(name, "demura_region_0") || !strcmp(name, "demura_region_1"))) {
+			result = "placeholder";
+		} else if (!size || conflicts(start, size)) {
+			if (!*pstore && len == 16 && pstore_window(tree, node, name, start, size)) {
+				result = "PERSISTENT_LOG_OVERWRITE";
+				*pstore = true;
+			} else {
+				result = "BLOCK";
+				ok = false;
+			}
+		}
+		record(log, "  reg %llx +%llx %s\n", start, size, result);
+	}
+	return ok;
+}
+
+static bool check_lmb(struct layout_log *log)
+{
+	struct lmb *lmb = lmb_get();
+	u64 image = lmb_get_free_size(FD_BASE), tree = lmb_get_free_size(TREE_BASE);
+	bool ok = in_dram(FD_BASE, IMAGE_END - FD_BASE) && in_dram(TREE_BASE, TREE_SIZE) &&
+		  image >= IMAGE_END - FD_BASE && tree >= TREE_SIZE;
+	int i;
+
+	record(log, "FD %lx..%lx free=%llx FDT %lx..%lx free=%llx\n",
+	       FD_BASE, IMAGE_END, image, TREE_BASE, TREE_END, tree);
+	for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++)
+		if (gd->dram[i].size)
+			record(log, "bank %llx +%llx\n", (u64)gd->dram[i].start, (u64)gd->dram[i].size);
+	for (i = 0; i < lmb->used_mem.count; i++) {
+		const struct lmb_region *r = alist_get(&lmb->used_mem, i, struct lmb_region);
+		bool hit = conflicts(r->base, r->size);
+
+		record(log, "LMB used %llx +%llx flags=%x %s\n", (u64)r->base, (u64)r->size,
+		       r->flags, hit ? "BLOCK" : "clear");
+		ok &= !hit;
+	}
+	record(log, "RAM/LMB %s\n", ok ? "OK" : "BLOCK");
+	return ok;
+}
+
+static bool safe_layout(const void *tree, struct layout_log *log)
+{
+	int memory = fdt_path_offset(tree, "/memory");
+	int reserved = fdt_path_offset(tree, "/reserved-memory");
+	int splash = fdt_path_offset(tree, "/reserved-memory/splash_region");
+	bool image_ok = false, tree_ok = false, pstore = false, ok = true;
+	const fdt64_t *reg;
+	int len, i, node;
+	u64 start, size;
+
+	if (memory < 0 || reserved < 0 || !two_cells(tree, 0, "#address-cells") ||
+	    !two_cells(tree, 0, "#size-cells") || !two_cells(tree, reserved, "#address-cells") ||
+	    !two_cells(tree, reserved, "#size-cells") ||
+	    !fdt_getprop(tree, reserved, "ranges", &len) || len) {
+		record(log, "BLOCK memory/reserved-memory cells or ranges\n");
+		return false;
+	}
+
+	reg = fdt_getprop(tree, memory, "reg", &len);
+	if (!reg || !len || len % 16) {
+		record(log, "BLOCK memory reg\n");
+		return false;
+	}
+	for (i = 0; i < len / 8; i += 2) {
+		start = fdt64_ld(reg + i);
+		size = fdt64_ld(reg + i + 1);
+		record(log, "memory %llx +%llx\n", start, size);
+		if (!size)
+			continue;
+		if (start + size < start)
+			ok = false;
+		image_ok |= start <= FD_BASE && start + size >= IMAGE_END;
+		tree_ok |= start <= TREE_BASE && start + size >= TREE_END;
+	}
+	if (!image_ok || !tree_ok || !ok) {
+		record(log, "BLOCK memory coverage\n");
+		ok = false;
+	}
+	reg = splash < 0 ? NULL : fdt_getprop(tree, splash, "reg", &len);
+	if (!reg || len != 16 || fdt64_ld(reg) != 0xb8000000 ||
+	    fdt64_ld(reg + 1) != 0x2b00000) {
+		record(log, "BLOCK splash\n");
+		ok = false;
+	}
+	if (fdt_path_offset(tree, "/chosen") < 0) {
+		record(log, "BLOCK chosen\n");
+		ok = false;
+	}
+	for (i = 0; i < fdt_num_mem_rsv(tree); i++) {
+		if (fdt_get_mem_rsv(tree, i, &start, &size))
+			return false;
+		record(log, "memreserve %llx +%llx %s\n", start, size,
+		       conflicts(start, size) ? "BLOCK" : "clear");
+		ok &= !conflicts(start, size);
+	}
+	fdt_for_each_subnode(node, tree, reserved) {
+		const char *name = fdt_get_name(tree, node, &len);
+		bool valid;
+
+		if (!name || len <= 0 || len > 127 || strpbrk(name, "\r\n"))
+			return false;
+		record(log, "node %s%s%s\n", name,
+		       exact_string(tree, node, "compatible", "ramoops") ? " compatible=ramoops" : "",
+		       fdt_getprop(tree, node, "no-map", NULL) ? " no-map" : "");
+		valid = reservation(tree, node, name, &pstore, log);
+		if (!valid)
+			record(log, "  BLOCK reservation\n");
+		ok &= valid;
+	}
+	if (pstore && ok && !log)
+		puts("UniXNU: FD will overwrite sheng ramoops/pstore\n");
+	return ok;
+}
+
+/* 诊断与真实路径共用所有只读检查，只有真实交接可以映射目标工作区。 */
+static int inspect_tree(struct layout_log *log)
 {
 	static const char *const stale[] = { "linux,initrd-start", "linux,initrd-end" };
 	ulong addr = env_get_hex("prevbl_fdt_addr", 0);
@@ -168,30 +387,47 @@ static int prepare_tree(void)
 	const void *src;
 	void *dst;
 	int chosen, i, err, ret = CMD_RET_FAILURE;
+	bool ok = check_lmb(log);
 
-	/* 锁定版本 efi_setup.c 中 OBJ_LIST_NOT_INITIALIZED 为 1。 */
-	if (!of_machine_is_compatible("xiaomi,sheng") || !addr || (addr & 7) ||
-	    efi_obj_list_initialized != 1 ||
-	    env_get_yesno("sheng_charger_boot") == 1)
-		return CMD_RET_FAILURE;
+	record(log, "prevbl_fdt_addr=%lx\n", addr);
 #ifdef CONFIG_ARM64
-	if (addr != get_prev_bl_fdt_addr())
+	record(log, "x0=%llx EL%u\n", (u64)get_prev_bl_fdt_addr(), current_el());
+	if (addr != get_prev_bl_fdt_addr()) {
+		record(log, "BLOCK x0 mismatch\n");
 		return CMD_RET_FAILURE;
-	printf("UniXNU preboot EL%u\n", current_el());
+	}
+	if (!log)
+		printf("UniXNU preboot EL%u\n", current_el());
 #endif
-	if (!in_dram(addr, sizeof(struct fdt_header)))
+	if (!addr || (addr & 7) || !in_dram(addr, sizeof(struct fdt_header))) {
+		record(log, "BLOCK source header\n");
 		return CMD_RET_FAILURE;
+	}
 	src = map_sysmem(addr, sizeof(struct fdt_header));
 	size = fdt_totalsize(src);
 	unmap_sysmem(src);
-	if (size < sizeof(struct fdt_header) || size > SZ_1M ||
-	    !in_dram(addr, size) || conflicts(addr, size))
+	record(log, "totalsize=%x\n", size);
+	if (size < sizeof(struct fdt_header) || size > SZ_1M || !in_dram(addr, size)) {
+		record(log, "BLOCK source length\n");
 		return CMD_RET_FAILURE;
+	}
+	if (conflicts(addr, size)) {
+		record(log, "BLOCK source overlap\n");
+		ok = false;
+	}
 	src = map_sysmem(addr, size);
-	if (fdt_check_full(src, size) || !safe_layout(src)) {
+	err = fdt_check_full(src, size);
+	if (err) {
+		record(log, "BLOCK fdt_check_full=%d\n", err);
+		goto out_src;
+	}
+	if (!safe_layout(src, log) || !ok) {
 		puts("UniXNU: unsafe ABL FDT or RAM layout\n");
-		unmap_sysmem(src);
-		return CMD_RET_FAILURE;
+		goto out_src;
+	}
+	if (log) {
+		ret = CMD_RET_SUCCESS;
+		goto out_src;
 	}
 	dst = map_sysmem(TREE_BASE, TREE_SIZE);
 	if (fdt_open_into(src, dst, TREE_SIZE - CONFIG_SYS_FDT_PAD))
@@ -207,7 +443,34 @@ static int prepare_tree(void)
 	ret = CMD_RET_SUCCESS;
 out:
 	unmap_sysmem(dst);
+out_src:
 	unmap_sysmem(src);
+	return ret;
+}
+
+static int prepare_tree(bool diagnostic)
+{
+	struct layout_log log = {};
+	int ret;
+
+	/* 锁定版本 efi_setup.c 中 OBJ_LIST_NOT_INITIALIZED 为 1。 */
+	if (!of_machine_is_compatible("xiaomi,sheng") || efi_obj_list_initialized != 1 ||
+	    env_get_yesno("sheng_charger_boot") == 1 || env_get_yesno("sheng_maintenance") == 1)
+		return CMD_RET_FAILURE;
+	if (!diagnostic)
+		return inspect_tree(NULL);
+	if (!env_get("unixnu_fdt") || !env_get("sheng_entry") ||
+	    strcmp(env_get("sheng_entry"), "fallback"))
+		return CMD_RET_FAILURE;
+	log.data = malloc_cache_aligned(REPORT_MAX);
+	if (!log.data)
+		return CMD_RET_FAILURE;
+	record(&log, "UXFDT v1 preboot layout only, no jump\n");
+	ret = inspect_tree(&log);
+	record(&log, "layout=%s\nEND UXFDT\n", ret ? "BLOCK" : "PASS");
+	/* 即使布局不合格也要保留证据。日志截断或旧文件存在时不写。 */
+	ret = log.overflow || sheng_esp_save_report(log.data, log.used);
+	free(log.data);
 	return ret;
 }
 
@@ -255,11 +518,13 @@ static int do_sheng_handoff(struct cmd_tbl *cmdtp, int flag, int argc, char *con
 	if (!strcmp(argv[1], "decode"))
 		return next_request(false);
 	if (!strcmp(argv[1], "prepare"))
-		return prepare_tree();
+		return prepare_tree(false);
+	if (!strcmp(argv[1], "diagnose"))
+		return prepare_tree(true);
 	if (!strcmp(argv[1], "fv"))
 		return check_fv();
 	return CMD_RET_USAGE;
 }
 
 U_BOOT_CMD(sheng_handoff, 2, 0, do_sheng_handoff,
-	   "Sheng one-shot request and UniXNU ABL FDT", "select|esp|pending|encode|decode|prepare|fv");
+	   "Sheng one-shot request and UniXNU ABL FDT", "select|esp|pending|encode|decode|prepare|diagnose|fv");

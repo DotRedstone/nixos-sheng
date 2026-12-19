@@ -18,8 +18,10 @@ KEYS = ("preboot", "sheng_dispatch_next", "sheng_consume_next", "sheng_read_next
         "bootcmd", "sheng_text_entry", "boot_linux_fallback",
         "button_cmd_0", "button_cmd_0_name")
 PREVIEW = ("sheng_boot_entry", "sheng_boot_ui", "boot_unixnu_uefi", "unixnu_load",
-           "sheng_recovery_entries", "bootmenu_4")
+           "sheng_recovery_entries", "bootmenu_4", "unixnu_fdt")
 NEXT = "::/SHENG/NEXT.ENV"
+REPORT = "::/SHENG/UXFDT.TXT"
+DIAG = b"sheng_next=unixnu-fdt\n"
 UNIXNU = b"sheng_next=unixnu\n"
 ANDROID = b"sheng_next=android-a\n"
 DTS = """
@@ -42,6 +44,26 @@ DTS = """
     };
 };
 """
+
+# 复现现场记录的保留区形状，不含原树、设备标识或实际内存内容。
+PSTORE = """ramoops@0xa7000000 {
+    compatible = "ramoops"; reg = <0 0xa7000000 0 0x400000>;
+    console-size = <0x200000>; pmsg-size = <0x200000>;
+};"""
+POOL = """qseecom_region {
+    size = <0 0x4000000>; alignment = <0 0x400000>;
+    alloc-ranges = <0 0 0 0xffffffff>;
+};"""
+PLACEHOLDERS = """
+    xbl_dt_log_merged@81a00000 { no-map; };
+    trust_ui_vm_region@f3800000 { no-map; };
+    ramoops_region { compatible = "ramoops"; alloc-ranges = <0 0 0xffffffff 0xffffffff>; };
+    demura_region_0 { reg = <0 0 0 0>; };
+    demura_region_1 { reg = <0 0 0 0>; };
+    linux,cma { size = <0 0x30000000>; };
+"""
+ABL = DTS.replace("0x40000000>", "0x40000000>, <0 0xd8800000 0 0>").replace(
+    "ranges;", "ranges;\n" + PSTORE + POOL + PLACEHOLDERS)
 
 
 def run(*cmd, **kwargs):
@@ -211,7 +233,8 @@ def main():
         def case(name, request, expected, *, blob=image, sha=digest, dts=DTS, target=None,
                  remaining=b"", charger=False, clear=None, release=True, reset=True, before="true",
                  attrs="-bs", entry=False, maintenance=False, ui=b"EFI", esp=True,
-                 reuse=False, readback=True, fault=None, gpt=None, text=False, sector=512, ufs=None):
+                 reuse=False, readback=True, fault=None, gpt=None, text=False, sector=512, ufs=None,
+                 report=None):
             # 复用镜像时仍启动全新的 sandbox 进程，保留 FAT 而丢弃所有易失变量。
             fat = f"{medium}@@1048576" if reuse else disk(medium, request, blob, sha, ui, esp, sector=sector)
             second = other
@@ -233,6 +256,12 @@ def main():
                 snapshots = [hashlib.sha256(path.read_bytes()).digest() for path in (medium, second)]
             if fault == "directory":
                 run("mmd", "-i", fat, NEXT)
+            if fault == "old log":
+                run("mcopy", "-i", fat, "-", REPORT, input=b"preserve")
+            if fault == "log directory":
+                run("mmd", "-i", fat, REPORT)
+            if fault == "large loader":
+                run("mcopy", "-o", "-i", fat, "-", "::/EFI/BOOT/BOOTAA64.EFI", input=bytes(0x400001))
             if fault == "unreadable":
                 # SHENG 指向分区外的簇。实际 FAT 遍历必须报告读错，不能解释为文件不存在。
                 with medium.open("r+b") as f:
@@ -264,6 +293,9 @@ def main():
             if clear:
                 env["sheng_clear_next"] = clear + " && " + env["sheng_clear_next"].split(" && ", 2)[2]
             tree.write_bytes(b"")
+            # sandbox host save 仅覆盖写入长度，不会截去上一棵较大树的尾部。
+            for saved in ("observed.dtb", "source.dtb", "copy.dtb"):
+                (root / saved).unlink(missing_ok=True)
             if dts:
                 tree.write_bytes(run("dtc", "-q", "-I", "dts", "-O", "dtb", input=dts.encode()))
                 env["prevbl_fdt_addr"] = "3000000"
@@ -299,8 +331,17 @@ def main():
                         f"host load hostfs - 4000000 {script}", "env import -t 4000000 ${filesize}"]
             if dts:
                 commands.append(f"host load hostfs - 3000000 {tree}")
-            commands.extend(["mw.l b4000000 decafbad 1", before, "run preboot"])
-            check_copy = (dts != DTS or before != "true") and "BOOTI" not in expected
+            if fault == "busy":
+                commands.append(f"host load hostfs - a7100000 {tree}")
+            commands.extend(["mw.l b4000000 decafbad 1", before])
+            if request == DIAG:
+                commands.extend(["mw.l a7100000 c001f00d 1", "mw.l a8000000 31415926 1"])
+            commands.append("run preboot")
+            if request == DIAG:
+                commands.append("itest.l *0xa7100000 -eq 0xc001f00d && itest.l *0xa8000000 -eq 0x31415926 && echo NO_PROBE")
+                if dts:
+                    commands.append(f"host save hostfs - 3000000 {root}/observed.dtb {tree.stat().st_size:x}")
+            check_copy = (request == DIAG or dts != DTS or before != "true" or fault == "busy") and "BOOTI" not in expected
             if check_copy:
                 commands.append("itest.l *0xb4000000 -eq 0xdecafbad && echo COPY_INTACT")
             if fault == "other write":
@@ -335,6 +376,20 @@ def main():
                     assert "EFI System Partition" in handle and "Simple File System" in handle, log
             if check_copy:
                 assert "COPY_INTACT" in log, (name, log)
+            if request == DIAG:
+                assert "NO_PROBE" in log and "entering booti" not in log, log
+                if dts:
+                    assert (root / "observed.dtb").read_bytes() == tree.read_bytes()
+                if report:
+                    data = run("mtype", "-i", fat, REPORT)
+                    assert data.endswith(b"END UXFDT\n") and b"bootargs" not in data and b"stale" not in data
+                    assert "UXFDT.TXT saved" in log and all(x in data for x in report), (data, log)
+                elif fault == "old log":
+                    assert run("mtype", "-i", fat, REPORT) == b"preserve"
+                elif fault == "log directory":
+                    assert re.search(rb"UXFDT\s+TXT\s+<DIR>", run("mdir", "-i", fat, "::/SHENG"))
+                else:
+                    assert b"UXFDT" not in run("mdir", "-i", fat, "::/SHENG")
             if gpt:
                 assert [hashlib.sha256(path.read_bytes()).digest() for path in (medium, second)] == snapshots
             if ufs is not None:
@@ -352,9 +407,62 @@ def main():
                 copy = root / "copy.dtb"
                 assert run("fdtget", "-ts", copy, "/chosen", "bootargs") == b"\n"
                 assert b"initrd" not in run("fdtget", "-p", copy, "/chosen")
-                assert run("fdtget", "-tx", copy, "/memory@80000000", "reg") == b"0 80000000 0 40000000\n"
+                for prop in ("/memory@80000000", "/reserved-memory/splash_region@b8000000"):
+                    assert run("fdtget", "-tx", copy, prop, "reg") == run("fdtget", "-tx", tree, prop, "reg")
+                if PSTORE in dts:
+                    assert run("fdtget", "-tx", copy, "/reserved-memory/ramoops@0xa7000000", "reg") == b"0 a7000000 0 400000\n"
             print("PASS", name, flush=True)
 
+        evidence = (b"prevbl_fdt_addr=3000000", b"LMB used", b"layout=PASS", b"dynamic",
+                    b"PERSISTENT_LOG_OVERWRITE", b"demura_region_0", b"placeholder")
+        case("diagnose live ABL on UFS", DIAG, ["LEGACY"], dts=ABL, sector=4096, ufs="stale",
+             entry=True, report=evidence)
+        case("diagnostic never replays", None, ["UI", "LINUX"], reuse=True, sector=4096, entry=True)
+        case("diagnose without probe", DIAG, ["LEGACY"], dts=ABL, blob=None, sha=None, entry=True, report=evidence)
+        case("diagnose missing source", DIAG, ["LEGACY"], dts=None, entry=True,
+             report=(b"BLOCK source header", b"layout=BLOCK"))
+        case("diagnose LMB collision", DIAG, ["LEGACY"], dts=ABL, entry=True, fault="busy",
+             report=(b"RAM/LMB BLOCK", b"layout=BLOCK", b"ramoops@0xa7000000"))
+        case("diagnose reserved collision", DIAG, ["LEGACY"], entry=True,
+             dts=ABL.replace("0x90000000", "0xa7500000"), report=(b"reg a7500000", b"layout=BLOCK"))
+        case("diagnose blocked by maintenance", DIAG, ["MENU"], entry=True, maintenance=True)
+        case("diagnose blocked by charger", DIAG, ["LEGACY"], entry=True, charger=True, remaining=DIAG)
+        case("diagnose blocked by failed clear", DIAG, ["LEGACY"], entry=True, clear="false", remaining=DIAG)
+        case("diagnose blocked by duplicate ESP", DIAG, ["MENU", "LINUX"], entry=True,
+             gpt="duplicate device", remaining=DIAG)
+        case("diagnose preserves prior report", DIAG, ["LEGACY"], entry=True, fault="old log")
+        case("diagnose preserves directory", DIAG, ["LEGACY"], entry=True, fault="log directory")
+        case("diagnose refuses oversized fallback", DIAG, [], entry=True, dts=ABL,
+             report=evidence, fault="large loader")
+        case("diagnostic has no EFI route", b"", [], target="unixnu-fdt")
+        if direct:
+            case("Direct consumes diagnostic without logging", DIAG, ["LEGACY"], text=True, entry=True)
+        case("ABL dynamic and exact pstore", UNIXNU, ["RELEASE", "BOOTI", "RETURN"], dts=ABL)
+        case("LMB cannot be waived by pstore", UNIXNU, [], dts=ABL, fault="busy")
+        case("pstore memreserve still rejected", UNIXNU, [],
+             dts=ABL.replace("/dts-v1/;", "/dts-v1/; /memreserve/ 0xa7000000 0x400000;"))
+        for name, bad in (
+            ("unknown empty", "unknown {};"),
+            ("unknown dynamic", "unknown { size = <0 0x1000>; };"),
+            ("dynamic zero", "sp_region { size = <0 0>; };"),
+            ("dynamic short", "sp_region { size = <0x1000>; };"),
+            ("dynamic alignment", POOL.replace("0x400000>", "0x300000>")),
+            ("pool truncated", POOL.replace("0 0 0 0xffffffff", "0 0 0")),
+            ("pool wraps", POOL.replace("0 0 0 0xffffffff", "0xffffffff 0xfffff000 0 0x1000")),
+            ("pool pinned to FD", POOL.replace("0x4000000", "0x1000").replace("0 0 0 0xffffffff", "0 0xa8000000 0 0x1000")),
+            ("bad demura", "demura_region_0 { reg = <0 0xa7100000 0 0>; };"),
+            ("wrong name", PSTORE.replace("ramoops@", "tz@")),
+            ("wrong compatible", PSTORE.replace('"ramoops"', '"qcom,hyp", "ramoops"')),
+            ("short pstore", PSTORE.replace("0x400000>", "0x300000>")),
+            ("shifted pstore", PSTORE.replace("0 0xa7000000", "0 0xa7100000")),
+            ("pstore no-map", PSTORE.replace("reg =", "no-map; reg =")),
+            ("pstore multiple", PSTORE.replace("0x400000>", "0x400000>, <0 0x90000000 0 0x1000>")),
+            ("duplicate pstore", PSTORE + PSTORE.replace("@0x", "@")),
+        ):
+            case("reject " + name, UNIXNU, [], dts=DTS.replace("ranges;", "ranges;" + bad))
+        for name in ("tz", "hyp", "pil", "qseecom_region", "framebuffer", "unknown"):
+            case("pstore plus " + name, UNIXNU, [],
+                 dts=ABL.replace("spare@90000000", name + "@a7100000").replace("0x90000000", "0xa7100000"))
         for mirror in ("", "slot", "stale"):
             case("UFS 32/96 " + (mirror or "equal"), ANDROID, ["ANDROID"], sector=4096, ufs=mirror)
         for bad in ("ESP slot", "unaligned", "crc only", "primary CRC", "header", "GUID", "LBA",

@@ -281,9 +281,10 @@ else
       strings ${firmwareImage} | grep -Fq 'boot_unixnu_uefi=run android_console_quiet;'
       strings ${firmwareImage} | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
       strings ${firmwareImage} | grep -Fq 'sheng_handoff prepare'
+      strings ${firmwareImage} | grep -Fq 'unixnu_fdt=if sheng_handoff diagnose;'
       strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x3000c0'
     '' else ''
-      if strings ${firmwareImage} | grep -E 'boot_unixnu_uefi=|/EFI/sheng/sheng-boot-ui.efi|/SHENG/UNIXNU-UEFI.bin'; then exit 1; fi
+      if strings ${firmwareImage} | grep -E 'boot_unixnu_uefi=|unixnu_fdt=|/EFI/sheng/sheng-boot-ui.efi|/SHENG/UNIXNU-UEFI.bin'; then exit 1; fi
     ''}
     grep -Fx 'CONFIG_CMD_ABOOTIMG=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_ADTIMG=y' ${firmware}/.config
