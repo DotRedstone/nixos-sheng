@@ -92,9 +92,8 @@ def main():
     shim = bytearray(args.shim.read_bytes())
     assert hashlib.sha256(shim).hexdigest() == converter["SHIM_SHA256"]
     struct.pack_into("<QQQ", shim, 8, 0, 0x3000c0, 8)
-    fd = bytearray(0x300000)
-    struct.pack_into("<Q4s", fd, 32, 0x300000, b"_FVH")
-    image = bytes(shim) + bytes(fd)
+    fixtures = runpy.run_path(str(Path(__file__).with_name("test-prepare-unixnu-uboot.py")))
+    image = bytes(shim) + fixtures["synthetic_fv"]()
     digest = hashlib.sha256(image).digest()
 
     with TemporaryDirectory(prefix="unixnu-test-") as temp:
@@ -211,8 +210,21 @@ def main():
         case("FAT write error", UNIXNU, [], clear="false", remaining=UNIXNU)
         case("FAT false success", UNIXNU, [], clear="true", remaining=UNIXNU)
         case("no ABL tree", UNIXNU, [], dts=None)
+        case("source header crosses RAM end", UNIXNU, [], before="setenv prevbl_fdt_addr bffffff8")
+        case("source wraps", UNIXNU, [], before="setenv prevbl_fdt_addr fffffffffffffff8")
+        case("source body crosses RAM end", UNIXNU, [],
+             before="cp.b 3000000 bfffffc0 40; setenv prevbl_fdt_addr bfffffc0")
+        case("source too large", UNIXNU, [], before="mw.b 3000004 01 1")
+        case("truncated source", UNIXNU, [], before="mw.l 3000004 0 1")
         case("empty memory", UNIXNU, [], dts=DTS.replace("0x40000000", "0"))
         case("wrong splash", UNIXNU, [], dts=DTS.replace("0xb8000000", "0xb7000000"))
+        case("missing ranges", UNIXNU, [], dts=DTS.replace("ranges;", ""))
+        case("translated reservation", UNIXNU, [], dts=DTS.replace("ranges;",
+             "ranges = <0 0x90000000 0 0xa7100000 0 0x100000>, <0 0xb8000000 0 0xb8000000 0 0x2b00000>;"))
+        case("dynamic reservation", UNIXNU, [],
+             dts=DTS.replace("reg = <0 0x90000000 0 0x100000>", "size = <0 0x100000>"))
+        case("zero reservation", UNIXNU, [], dts=DTS.replace("0x100000>", "0>"))
+        case("bad reservation cells", UNIXNU, [], dts=DTS.replace("0x90000000 0 0x100000", "0x90000000 0"))
         for start in ("0xa7100000", "0xa8000000", "0xb4000000"):
             case("reservation " + start, UNIXNU, [], dts=DTS.replace("0x90000000", start))
         case("after EFI init", UNIXNU, [], before="efidebug boot dump")
@@ -224,6 +236,13 @@ def main():
         case("wrong checksum", UNIXNU, ["LEGACY"], entry=True, sha=bytes(32))
         bad = bytes(shim) + bytes(0x300000)
         case("wrong FV header", UNIXNU, ["LEGACY"], entry=True, blob=bad, sha=hashlib.sha256(bad).digest())
+        for offset in (48, 50, 55, 56, 60, 64, 68):
+            fv = fixtures["synthetic_fv"](offset if offset != 50 else None)
+            if offset == 50:
+                fv[50] ^= 1
+            bad = bytes(shim) + fv
+            case(f"bad FV field {offset} with matching digest", UNIXNU, ["LEGACY"], entry=True,
+                 blob=bad, sha=hashlib.sha256(bad).digest())
         bad = bytes(len(image))
         case("wrong shim despite matching checksum", UNIXNU, ["LEGACY"], entry=True,
              blob=bad, sha=hashlib.sha256(bad).digest())

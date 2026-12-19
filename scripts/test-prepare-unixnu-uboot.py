@@ -17,6 +17,16 @@ tool = runpy.run_path(str(Path(__file__).with_name("prepare-unixnu-uboot.py")))
 split = tool["split_image"]
 
 
+def synthetic_fv(corrupt=None):
+    # 仅模拟卷头，修改字段后重新计算校验和，分别验证结构与校验和约束。
+    fv = bytearray(0x300000)
+    struct.pack_into("<Q4s4xH5xB4I", fv, 32, len(fv), b"_FVH", 72, 2, 768, 4096, 0, 0)
+    if corrupt is not None:
+        fv[corrupt] ^= 1
+    struct.pack_into("<H", fv, 50, -sum(struct.unpack_from("<36H", fv)) & 0xffff)
+    return fv
+
+
 def bootimg(image, tree):
     kernel = gzip.compress(image, mtime=0) + tree
     data = bytearray(4096)
@@ -35,7 +45,7 @@ class Conversion(unittest.TestCase):
         image = bytearray(0x3000c0)
         struct.pack_into("<3Q", image, 8, 0xA7100000, len(image), 0)
         image[56:60] = b"ARM\x64"
-        struct.pack_into("<Q4s", image, 0xc0 + 32, 0x300000, b"_FVH")
+        image[0xc0:] = synthetic_fv()
         cls.image = bytes(image)
         cls.boot = bootimg(image, cls.tree)
         cls.digest = hashlib.sha256(image[:0xc0]).hexdigest()
@@ -81,16 +91,21 @@ class Conversion(unittest.TestCase):
                 split(bad)
 
     def test_bad_shim_or_fv(self):
-        for offset in (0, 8, 16, 24, 56, 76, 0xc0 + 32, 0xc0 + 40):
+        for offset in (0, 8, 16, 24, 56, 76, 0xc0 + 32, 0xc0 + 40, 0xc0 + 50):
             with self.subTest(offset=offset), self.assertRaises(ValueError):
                 bad = bytearray(self.image)
                 bad[offset] ^= 1
                 split(bootimg(bad, self.tree))
+        for offset in (48, 55, 56, 60, 64, 68):
+            with self.subTest(fv=offset), self.assertRaises(ValueError):
+                split(bootimg(self.image[:0xc0] + synthetic_fv(offset), self.tree))
 
     def test_bad_tree(self):
         for tree in (b"", self.tree[:-1], self.tree * 2, gzip.compress(b"") + self.tree,
                      self.tree[:8] + bytes(len(self.tree) - 8),
-                     self.tree.replace(b"sheng", b"other")):
+                     self.tree.replace(b"sheng", b"other"),
+                     self.tree.replace(b"sheng\0qcom", b"sheng qcom"),
+                     self.tree.replace(b"sm8550\0", b"sm8550x")):
             with self.assertRaises(ValueError):
                 split(bootimg(self.image, tree))
 

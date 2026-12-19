@@ -33,11 +33,14 @@ def check_tree(tree):
         try:
             subprocess.run(["dtc", "-q", "-I", "dtb", "-O", "dtb", path],
                            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, check=True)
-            compatible = subprocess.check_output(
-                ["fdtget", "-ts", path, "/", "compatible"], stderr=subprocess.PIPE)
+            raw = subprocess.check_output(
+                ["fdtget", "-tbx", path, "/", "compatible"], stderr=subprocess.PIPE)
         except subprocess.CalledProcessError as exc:
             raise ValueError("设备树结构或 compatible 无效") from exc
-        if compatible.split()[:2] != [b"xiaomi,sheng", b"qcom,sm8550"]:
+        # 字符串输出会把 NUL 和字符串内的空格都变成分隔符。
+        compatible = bytes(int(item, 16) for item in raw.split()).split(b"\0")
+        if (compatible[:2] != [b"xiaomi,sheng", b"qcom,sm8550"]
+                or compatible[-1] or not all(compatible[:-1])):
             raise ValueError("设备树不是 sheng")
 
 
@@ -64,8 +67,11 @@ def split_image(data):
     if hashlib.sha256(payload[:SHIM_SIZE]).hexdigest() != SHIM_SHA256:
         raise ValueError("BootShim 指令与已审计版本不匹配")
     fd = payload[SHIM_SIZE:]
-    if struct.unpack_from("<Q4s", fd, 32) != (FD_SIZE, b"_FVH"):
-        raise ValueError("固件卷长度或签名不匹配")
+    # 与 sheng_handoff fv 同步，仅接受 sheng.fdf 的单组 4 KiB 块映射。
+    if (struct.unpack_from("<Q4s", fd, 32) != (FD_SIZE, b"_FVH")
+            or struct.unpack_from("<H5xB4I", fd, 48) != (72, 2, FD_SIZE // PAGE, PAGE, 0, 0)
+            or sum(struct.unpack_from("<36H", fd)) & 0xffff):
+        raise ValueError("固件卷头、块映射或校验和不匹配")
     check_tree(decoder.unused_data)
 
     # 只修改 booti 的定位规则，入口仍由 ADR 找到紧随其后的固件卷。
