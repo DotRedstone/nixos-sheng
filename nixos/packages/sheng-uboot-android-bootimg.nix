@@ -9,6 +9,8 @@
 {
   autoFastboot ? false,
   androidDirectProbe ? false,
+  bootUiPreview ? false,
+  unixnuFdSha256 ? null,
   # Keep the raw form as a separate ABL-entry experiment.  The normal
   # candidate stays gzip, matching the known-good Mobile NixOS boot image.
   rawPayload ? false,
@@ -22,9 +24,11 @@
   runCommand,
   shengUbootSrc,
 }:
+assert !bootUiPreview || androidDirectProbe;
+assert unixnuFdSha256 == null || (bootUiPreview && builtins.match "[0-9a-f]{64}" unixnuFdSha256 != null);
 let
   firmware = (buildUBoot {
-    pname = if androidDirectProbe then
+    pname = if bootUiPreview then "sheng-uboot-ui-preview-firmware" else if androidDirectProbe then
       "sheng-uboot-android-direct-probe-firmware" else if autoFastboot then
       if upstreamAndroidLayout then "sheng-uboot-upstream-fastboot-probe-firmware" else
       if rawPayload then "sheng-uboot-raw-fastboot-probe-firmware" else "sheng-uboot-fastboot-probe-firmware"
@@ -57,6 +61,7 @@ let
       ../patches/u-boot/sheng-baseline/common/0008-geni-se-enable-ahb-clocks-before-probe.patch
       ../patches/u-boot/sheng-baseline/common/0009-spi-qcom-geni-fifo-driver.patch
       ../patches/u-boot/sheng-baseline/sm8550/0006-sm8550-qup1-se4-clock-pinctrl.patch
+      ../patches/u-boot/sheng-baseline/sheng/0013-sheng-verified-esp.patch
       ../patches/u-boot/sheng-baseline/sheng/0011-sheng-spi4-touch-dts.patch
       ../patches/u-boot/sheng-baseline/sheng/0012-sheng-nt36532e-efi-touch.patch
       ../patches/u-boot/sheng-baseline/sheng/0006-charger-bypass-direct-menu.patch
@@ -80,9 +85,17 @@ let
       scripts/kconfig/merge_config.sh -m .config board/qualcomm/qcom-phone.config
       cp ${./sheng-uboot.env} board/qualcomm/sheng.env
       ${lib.optionalString androidDirectProbe ''
-        cp ${./sheng-uboot-handoff.c} cmd/sheng_handoff.c
-        echo 'obj-y += sheng_handoff.o' >> cmd/Makefile
-        cp ${./sheng-uboot-android-direct.env} board/qualcomm/sheng-android-direct.env
+        cp ${./sheng-uboot-esp.h} include/sheng-uboot-esp.h
+        cp ${./sheng-uboot-esp.c} cmd/sheng_esp.c
+        # 仅接受独立审批的摘要，默认拒绝所有 FD。构建不读取私有镜像。
+        printf '#define SHENG_UNIXNU_FD_SHA256 "%s"\n' '${if unixnuFdSha256 == null then "" else unixnuFdSha256}' > cmd/sheng_handoff.c
+        cat ${./sheng-uboot-handoff.c} >> cmd/sheng_handoff.c
+        echo 'obj-y += sheng_handoff.o sheng_esp.o' >> cmd/Makefile
+        cat ${./sheng-uboot-android-direct.env} > board/qualcomm/sheng-android-direct.env
+        ${if bootUiPreview then
+          "cat ${./sheng-uboot-ui-preview.env} >> board/qualcomm/sheng-android-direct.env"
+        else
+          "echo 'bootcmd=run sheng_text_entry' >> board/qualcomm/sheng-android-direct.env"}
       ''}
       ${lib.optionalString autoFastboot ''
         cat > board/qualcomm/sheng-ram-fastboot.env <<'ENV'
@@ -148,6 +161,7 @@ let
       CONFIG_CMD_EXPORTENV=y
       CONFIG_CMD_IMPORTENV=y
       CONFIG_CMD_ITEST=y
+      CONFIG_CMD_ENV_EXISTS=y
       CONFIG_CMD_HASH=y
       CONFIG_HASH_VERIFY=y
       CONFIG_OF_LIBFDT_OVERLAY=y
@@ -261,8 +275,16 @@ else
     grep -Fx 'CONFIG_SHENG_NT36532E_TOUCH=y' ${firmware}/.config
     grep -Fx 'CONFIG_EFI_SHENG_ABSOLUTE_POINTER=y' ${firmware}/.config
     strings ${firmwareImage} | grep -Fq '/SHENG/NVTFW.BIN'
-    strings ${firmwareImage} | grep -Fq 'boot_unixnu_uefi=run android_console_quiet;'
-    strings ${firmwareImage} | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
+    grep -Fx 'CONFIG_CMD_ENV_EXISTS=y' ${firmware}/.config
+    strings ${firmwareImage} | grep -Fq 'sheng_handoff pending'
+    ${if bootUiPreview then ''
+      strings ${firmwareImage} | grep -Fq 'boot_unixnu_uefi=run android_console_quiet;'
+      strings ${firmwareImage} | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
+      strings ${firmwareImage} | grep -Fq 'sheng_handoff prepare'
+      strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x3000c0'
+    '' else ''
+      if strings ${firmwareImage} | grep -E 'boot_unixnu_uefi=|/EFI/sheng/sheng-boot-ui.efi|/SHENG/UNIXNU-UEFI.bin'; then exit 1; fi
+    ''}
     grep -Fx 'CONFIG_CMD_ABOOTIMG=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_ADTIMG=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_EXPORTENV=y' ${firmware}/.config
@@ -280,8 +302,6 @@ else
     grep -Fx 'CONFIG_HASH_VERIFY=y' ${firmware}/.config
     grep -Fx 'CONFIG_SHA256=y' ${firmware}/.config
     grep -Fx 'CONFIG_SAVE_PREV_BL_FDT_ADDR=y' ${firmware}/.config
-    strings ${firmwareImage} | grep -Fq 'sheng_handoff prepare'
-    strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x3000c0'
     strings ${firmwareImage} | grep -Fq 'sheng_stage_next=if test -n "''${android_esp_dev}" && test -n'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0x100'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0'

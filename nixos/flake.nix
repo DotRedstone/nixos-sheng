@@ -194,6 +194,8 @@
         in buildPkgs.callPackage ./packages/sheng-uboot-android-direct-v4-bootimg.nix {
           directProbe = ubootAndroidDirectProbeFor buildSystem;
         };
+      ubootUiPreviewFor = buildSystem:
+        (ubootAndroidDirectV4ProbeFor buildSystem).override { bootUiPreview = true; };
       ubootFastbootProbeFor = buildSystem:
         let buildPkgs = import nixpkgs { system = buildSystem; };
         in buildPkgs.callPackage ./packages/sheng-uboot-android-bootimg.nix {
@@ -343,6 +345,7 @@
         # This probe instead uses the upstream Qualcomm U-Boot Android v0
         # layout to test ABL's container-address contract.
         shengUbootUpstreamFastbootProbeBootimg = pkgs.sheng-uboot-upstream-fastboot-probe-bootimg;
+        shengUbootUiPreviewBootimg = pkgs.sheng-uboot-android-direct-v4-probe-bootimg.override { bootUiPreview = true; };
         shengBootUi = shengBootUiFor system;
         # Immutable BLS payload for the dedicated linux-boot ESP. Building it
         # validates the files U-Boot reads but cannot write a device partition.
@@ -377,6 +380,7 @@
       packages.x86_64-linux.shengUbootFastbootProbeBootimg = ubootFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootRawFastbootProbeBootimg = ubootRawFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
+      packages.x86_64-linux.shengUbootUiPreviewBootimg = ubootUiPreviewFor "x86_64-linux";
       packages.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
 
       checks.x86_64-linux.rootfsImagePackaging = rootfsImagePackagingCheckFor "x86_64-linux";
@@ -386,6 +390,7 @@
       checks.x86_64-linux.shengUbootFastbootProbeBootimg = ubootFastbootProbeFor "x86_64-linux";
       checks.x86_64-linux.shengUbootRawFastbootProbeBootimg = ubootRawFastbootProbeFor "x86_64-linux";
       checks.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
+      checks.x86_64-linux.shengUbootUiPreviewBootimg = ubootUiPreviewFor "x86_64-linux";
       checks.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
 
       checks.${system} = {
@@ -398,6 +403,7 @@
         shengUbootFastbootProbeBootimg = pkgs.sheng-uboot-fastboot-probe-bootimg;
         shengUbootRawFastbootProbeBootimg = pkgs.sheng-uboot-raw-fastboot-probe-bootimg;
         shengUbootUpstreamFastbootProbeBootimg = pkgs.sheng-uboot-upstream-fastboot-probe-bootimg;
+        shengUbootUiPreviewBootimg = pkgs.sheng-uboot-android-direct-v4-probe-bootimg.override { bootUiPreview = true; };
         shengBootUi = shengBootUiFor system;
 
         bootAnimation = pkgs.runCommand "sheng-boot-animation-check" {

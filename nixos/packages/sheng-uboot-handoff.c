@@ -1,11 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0+
-/* 仅编入 sheng direct 探针。FAT I/O、控制台和 booti 由环境脚本负责。 */
+/* 仅编入 sheng Direct 与 Preview。控制台和 booti 由环境脚本负责。 */
 #include <blk.h>
 #include <command.h>
 #include <part.h>
+#include <sheng-uboot-esp.h>
 #include <dm/device.h>
 #include <efi_loader.h>
 #include <env.h>
+#include <hexdump.h>
+#include <u-boot/sha256.h>
 #include <init.h>
 #include <lmb.h>
 #include <mapmem.h>
@@ -86,13 +89,23 @@ static bool in_dram(ulong addr, ulong len)
 		u64 base = gd->dram[i].start;
 		u64 size = gd->dram[i].size;
 
-		if (addr >= base && size >= len && addr - base <= size - len)
+		if (base + size >= base && addr >= base && size >= len &&
+		    addr - base <= size - len)
 			return true;
 	}
 	return false;
 }
 
-static bool safe_layout(const void *tree, ulong source)
+/* libfdt 对缺失的 #address-cells 会给出默认值，此处必须有显式声明。 */
+static bool two_cells(const void *tree, int node, const char *name)
+{
+	int len;
+	const fdt32_t *value = fdt_getprop(tree, node, name, &len);
+
+	return value && len == sizeof(*value) && fdt32_ld(value) == 2;
+}
+
+static bool safe_layout(const void *tree)
 {
 	int memory = fdt_path_offset(tree, "/memory");
 	int reserved = fdt_path_offset(tree, "/reserved-memory");
@@ -103,10 +116,9 @@ static bool safe_layout(const void *tree, ulong source)
 	u64 start, size;
 
 	if (memory < 0 || reserved < 0 || splash < 0 ||
-	    fdt_address_cells(tree, 0) != 2 || fdt_size_cells(tree, 0) != 2 ||
-	    fdt_address_cells(tree, reserved) != 2 || fdt_size_cells(tree, reserved) != 2 ||
-	    !fdt_getprop(tree, reserved, "ranges", &len) || len ||
-	    conflicts(source, fdt_totalsize(tree)))
+	    !two_cells(tree, 0, "#address-cells") || !two_cells(tree, 0, "#size-cells") ||
+	    !two_cells(tree, reserved, "#address-cells") || !two_cells(tree, reserved, "#size-cells") ||
+	    !fdt_getprop(tree, reserved, "ranges", &len) || len)
 		return false;
 
 	reg = fdt_getprop(tree, memory, "reg", &len);
@@ -137,7 +149,7 @@ static bool safe_layout(const void *tree, ulong source)
 	fdt_for_each_subnode(node, tree, reserved) {
 		reg = fdt_getprop(tree, node, "reg", &len);
 		/* 只接受能直接转换为物理区间的静态保留，不猜测动态分配结果。 */
-		if (!reg || !len || len % 16)
+		if (!reg || !len || len % 16 || fdt_getprop(tree, node, "size", NULL))
 			return false;
 		for (i = 0; i < len / 8; i += 2) {
 			size = fdt64_ld(reg + i + 1);
@@ -172,10 +184,11 @@ static int prepare_tree(void)
 	src = map_sysmem(addr, sizeof(struct fdt_header));
 	size = fdt_totalsize(src);
 	unmap_sysmem(src);
-	if (size < sizeof(struct fdt_header) || size > SZ_1M || !in_dram(addr, size))
+	if (size < sizeof(struct fdt_header) || size > SZ_1M ||
+	    !in_dram(addr, size) || conflicts(addr, size))
 		return CMD_RET_FAILURE;
 	src = map_sysmem(addr, size);
-	if (fdt_check_full(src, size) || !safe_layout(src, addr)) {
+	if (fdt_check_full(src, size) || !safe_layout(src)) {
 		puts("UniXNU: unsafe ABL FDT or RAM layout\n");
 		unmap_sysmem(src);
 		return CMD_RET_FAILURE;
@@ -202,46 +215,41 @@ out:
 static int check_fv(void)
 {
 	const u8 *fv;
+	const char *pin = SHENG_UNIXNU_FD_SHA256;
+	u8 expected[SHA256_SUM_LEN], actual[SHA256_SUM_LEN];
 	u16 sum = 0;
 	int i;
 	bool ok;
 
-	if (!in_dram(FV_SOURCE, FD_SIZE))
+	if (strlen(pin) != 2 * SHA256_SUM_LEN || hex2bin(expected, pin, sizeof(expected)) ||
+	    !in_dram(FV_SOURCE, FD_SIZE))
 		return CMD_RET_FAILURE;
-	fv = map_sysmem(FV_SOURCE, 72);
+	fv = map_sysmem(FV_SOURCE, FD_SIZE);
 	for (i = 0; i < 72; i += 2)
 		sum += get_unaligned_le16(fv + i);
 	ok = !sum && get_unaligned_le64(fv + 32) == FD_SIZE &&
 	     !memcmp(fv + 40, "_FVH", 4) && get_unaligned_le16(fv + 48) == 72 &&
 	     fv[55] == 2 && get_unaligned_le32(fv + 56) == FD_SIZE / SZ_4K &&
 	     get_unaligned_le32(fv + 60) == SZ_4K && !get_unaligned_le64(fv + 64);
+	/* 同盘摘要负责传输校验。允许执行的整个卷由固件构建时固定。 */
+	if (ok) {
+		sha256_csum_wd(fv, FD_SIZE, actual, CHUNKSZ_SHA256);
+		ok = !memcmp(expected, actual, sizeof(expected));
+	}
 	unmap_sysmem(fv);
 	return ok ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
-}
-
-/* Hush 的 fatwrite 绕过 EFI BlockIO，必须单独核对 GPT 名称和 ESP 类型。 */
-static int check_esp(void)
-{
-	const char *dev = env_get("android_esp_dev");
-	ulong part = env_get_hex("android_esp_part", 0);
-	const char *iface = IS_ENABLED(CONFIG_SANDBOX) ? "host" : "scsi";
-	struct disk_partition info;
-	struct blk_desc *desc;
-
-	if (!dev || !part || blk_get_device_by_str(iface, dev, &desc) < 0 ||
-	    desc->part_type != PART_TYPE_EFI || part_get_info(desc, part, &info) ||
-	    !(info.bootable & PART_EFI_SYSTEM_PARTITION) ||
-	    strcmp((const char *)info.name, "linux-boot"))
-		return CMD_RET_FAILURE;
-	return CMD_RET_SUCCESS;
 }
 
 static int do_sheng_handoff(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
 	if (argc != 2)
 		return CMD_RET_USAGE;
+	if (!strcmp(argv[1], "select"))
+		return sheng_esp_select();
 	if (!strcmp(argv[1], "esp"))
-		return check_esp();
+		return sheng_esp_check(false);
+	if (!strcmp(argv[1], "pending"))
+		return sheng_esp_check(true);
 	if (!strcmp(argv[1], "encode"))
 		return next_request(true);
 	if (!strcmp(argv[1], "decode"))
@@ -254,4 +262,4 @@ static int do_sheng_handoff(struct cmd_tbl *cmdtp, int flag, int argc, char *con
 }
 
 U_BOOT_CMD(sheng_handoff, 2, 0, do_sheng_handoff,
-	   "Sheng one-shot request and UniXNU ABL FDT", "esp|encode|decode|prepare|fv");
+	   "Sheng one-shot request and UniXNU ABL FDT", "select|esp|pending|encode|decode|prepare|fv");

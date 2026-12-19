@@ -6,26 +6,30 @@
 # - Experimental: the device must have a backed-up boot_b and a valid dtbo_b.
 # ---
 {
+  bootUiPreview ? false,
+  unixnuFdSha256 ? null,
   buildPackages,
   directProbe,
   runCommand,
 }:
+assert bootUiPreview || unixnuFdSha256 == null;
 let
-  firmware = directProbe.passthru.firmware;
+  probe = if bootUiPreview then directProbe.override { inherit bootUiPreview unixnuFdSha256; } else directProbe;
+  firmware = probe.passthru.firmware;
+  mode = if bootUiPreview then "ui-preview" else "android-direct-v4-probe";
 in
-runCommand "sheng-u-boot-android-direct-v4-probe.img" {
+runCommand "sheng-u-boot-${mode}.img" {
   nativeBuildInputs = [ buildPackages.android-tools buildPackages.binutils buildPackages.python3 ];
   passthru = {
-    inherit firmware;
+    inherit firmware mode;
     flashPartition = "boot_b";
     maximumBytes = 201326592;
-    mode = "android-direct-v4-probe";
   };
 } ''
   # Reuse the direct-probe derivation's full .config, DTB, and string assertions.
-  test -s ${directProbe}
+  test -s ${probe}
   test -s ${firmware}/u-boot.bin
-  strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=run sheng_boot_entry'
+  strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=run ${if bootUiPreview then "sheng_boot_entry" else "sheng_text_entry"}'
   # 沿用独立 sheng-u-boot e569053 已通过 B 槽冷启动的封装参数。
   # 仅是已验证设备的 ABL 兼容性配置，不代表 Android ROM 或补丁状态。
   mkbootimg \

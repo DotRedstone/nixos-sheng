@@ -1,0 +1,83 @@
+Subject: [PATCH] sheng: bind EFI and FAT writes to the verified ESP and preserve lookup errors
+
+Direct and Preview require CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH.
+
+--- a/lib/efi_loader/efi_disk.c
++++ b/lib/efi_loader/efi_disk.c
+@@ -20,0 +21 @@
++#include <sheng-uboot-esp.h>
+@@ -255,2 +256,4 @@
+-	if (lba * this->media->block_size + buffer_size >
+-	    (this->media->last_block + 1) * this->media->block_size)
++	if (!this->media->block_size || lba > this->media->last_block ||
++	    buffer_size % this->media->block_size ||
++	    buffer_size / this->media->block_size > INT_MAX ||
++	    buffer_size / this->media->block_size > this->media->last_block - lba + 1)
+@@ -420 +423 @@
+-	sheng_writable_esp = !of_machine_is_compatible("xiaomi,sheng") ||
++	sheng_writable_esp = of_machine_is_compatible("xiaomi,sheng") &&
+@@ -422,0 +426 @@
++		 sheng_esp_matches(desc, part_info) &&
+@@ -738,0 +743,5 @@
++		struct disk_part *part = dev_get_uclass_plat(child);
++
++		/* POST_PROBE runs before preboot can verify the complete set of LUNs. */
++		if (!strcmp((const char *)part->gpt_part_info.name, "linux-boot"))
++			continue;
+@@ -891,0 +901,4 @@
++	/* Publish the verified ESP before variable services. The agent argument is unused. */
++	dev = sheng_esp_partition();
++	if (dev && efi_disk_create_part(dev, NULL))
++		return EFI_DEVICE_ERROR;
+--- a/fs/fat/fat.c
++++ b/fs/fat/fat.c
+@@ -21,0 +22 @@
++#include <sheng-uboot-esp.h>
+@@ -48,0 +50 @@
++static bool sheng_read_error;
+@@ -79,0 +82,9 @@
++	/* Direct/Preview only. Reject out-of-partition FAT sector translations. */
++	if (!fat_sect_size || !blksz || !nr_sect ||
++	    (fat_sect_size > blksz ? fat_sect_size % blksz : blksz % fat_sect_size) ||
++	    (u64)nr_sect * fat_sect_size > INT_MAX ||
++	    (u64)sect + nr_sect > UINT_MAX ||
++	    ((u64)sect + nr_sect) * fat_sect_size > (u64)UINT_MAX * blksz ||
++	    ((u64)sect + nr_sect) * fat_sect_size > (u64)cur_part_info.size * blksz ||
++	    (!read && !sheng_esp_matches(cur_dev, &cur_part_info)))
++		return -1;
+@@ -180 +191,5 @@
+-	return disk_rw(sect, nr_sect, buf, true);
++	int ret = disk_rw(sect, nr_sect, buf, true);
++
++	if (ret < 0)
++		sheng_read_error = true;
++	return ret;
+@@ -1342,0 +1358,28 @@
++/* Directory iteration normally conflates I/O failure and end of directory. */
++int sheng_fat_next_size(loff_t *size)
++{
++	fsdata fsdata;
++	fat_itr *itr = malloc_cache_aligned(sizeof(*itr));
++	int ret;
++
++	if (!itr)
++		return -ENOMEM;
++	sheng_read_error = false;
++	ret = fat_itr_root(itr, &fsdata);
++	if (!ret) {
++		ret = fat_itr_resolve(itr, "SHENG", TYPE_DIR);
++		if (ret || itr->is_root) {
++			ret = -EIO;
++		} else {
++			ret = fat_itr_resolve(itr, "NEXT.ENV", TYPE_ANY);
++			if (!ret && !itr->dent)
++				ret = -EISDIR;
++			if (!ret)
++				*size = FAT2CPU32(itr->dent->size);
++		}
++		free(fsdata.fatbuf);
++	}
++	free(itr);
++	return sheng_read_error ? -EIO : ret;
++}
++

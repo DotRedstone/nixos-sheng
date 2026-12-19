@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""在 sandbox64 运行 direct 固件中的 Hush 命令、sheng_handoff 和 GPT/FAT 操作。"""
+"""在 sandbox64 运行 Preview 和 Direct 的 Hush 命令、sheng_handoff 和 GPT/FAT 操作。"""
 
 import argparse
 import hashlib
@@ -10,12 +10,15 @@ import runpy
 import struct
 import subprocess
 from tempfile import TemporaryDirectory
+import zlib
 
 
 KEYS = ("preboot", "sheng_dispatch_next", "sheng_consume_next", "sheng_read_next",
-        "sheng_clear_next", "sheng_stage_next", "efi_handle_oneshot", "boot_unixnu_uefi", "unixnu_load",
-        "bootcmd", "sheng_boot_entry", "sheng_boot_ui", "boot_linux_fallback",
+        "sheng_clear_next", "sheng_owned_next", "sheng_stage_next", "efi_handle_oneshot",
+        "bootcmd", "sheng_text_entry", "boot_linux_fallback",
         "button_cmd_0", "button_cmd_0_name")
+PREVIEW = ("sheng_boot_entry", "sheng_boot_ui", "boot_unixnu_uefi", "unixnu_load",
+           "sheng_recovery_entries", "bootmenu_4")
 NEXT = "::/SHENG/NEXT.ENV"
 UNIXNU = b"sheng_next=unixnu\n"
 ANDROID = b"sheng_next=android-a\n"
@@ -45,26 +48,31 @@ def run(*cmd, **kwargs):
     return subprocess.run(cmd, check=True, capture_output=True, **kwargs).stdout
 
 
-def environment(path):
+def environment(path, preview=True):
     data = path.read_bytes()
     if data.startswith(b"ANDROID!"):
         assert struct.unpack_from("<I", data, 40)[0] == 4
         data = data[4096:4096 + struct.unpack_from("<I", data, 8)[0]]
     env = {}
-    for key in KEYS:
+    for key in KEYS + PREVIEW:
         values = [item.split(b"=", 1)[1] for item in data.split(b"\0")
                   if item.startswith(key.encode() + b"=")]
+        if not preview and key in PREVIEW:
+            assert not values, key
+            continue
         assert len(values) == 1, key
         env[key] = values[0].decode().replace("scsi scan", "true").replace(" scsi ", " host ")
     return env
 
 
-def disk(path, request, image, digest, ui=b"EFI", esp=True, label="linux-boot"):
+def disk(path, request, image, digest, ui=b"EFI", esp=True, label="linux-boot", sector=512):
     with path.open("wb") as stream:
         stream.truncate(66 * 1024**2)
     kind = "uefi" if esp else "linux"
-    layout = f'label: gpt\n\nstart=2048,size=131072,type={kind},name="{label}"\n'
-    run("sfdisk", "--quiet", path, input=layout.encode())
+    # FAT 固定 512 字节扇区，独立改变块设备的逻辑扇区大小。
+    start, size = 1048576 // sector, 67108864 // sector
+    layout = f'label: gpt\n\nstart={start},size={size},type={kind},name="{label}"\n'
+    run("sfdisk", "--quiet", "--sector-size", str(sector), path, input=layout.encode())
     fat = f"{path}@@1048576"
     run("mformat", "-i", fat, "-F", "-T", "131072", "::")
     run("mmd", "-i", fat, "::/SHENG")
@@ -77,16 +85,58 @@ def disk(path, request, image, digest, ui=b"EFI", esp=True, label="linux-boot"):
     return fat
 
 
+def damage_gpt(path, fault):
+    """修改合成盘表项并重算两级 CRC，让几何错误独立于 CRC 错误被检查。"""
+    with path.open("r+b") as f:
+        for pos in (512, path.stat().st_size - 512):
+            f.seek(pos)
+            header = bytearray(f.read(512))
+            lba, count, size = struct.unpack_from("<QII", header, 72)
+            assert size == 128 and count >= 2
+            f.seek(lba * 512)
+            table = bytearray(f.read(count * size))
+            if fault in ("overlap", "duplicate name", "duplicate UUID"):
+                entry = table[:size]
+                if fault != "duplicate UUID":
+                    entry[16] ^= 1
+                if fault != "duplicate name":
+                    entry[56:] = "userdata".encode("utf-16le").ljust(72, b"\0")
+                start = 2048 if fault == "overlap" else 64
+                struct.pack_into("<QQ", entry, 32, start, start + 511)
+                table[size:2*size] = entry
+            elif fault == "null PARTUUID":
+                table[16:32] = bytes(16)
+            elif fault == "outside usable range":
+                struct.pack_into("<Q", table, 40, path.stat().st_size // 512 - 1)
+            elif fault == "backup mismatch" and pos != 512:
+                table[16] ^= 1
+            f.seek(lba * 512)
+            f.write(table)
+            struct.pack_into("<I", header, 88, zlib.crc32(table))
+            struct.pack_into("<I", header, 16, 0)
+            crc = zlib.crc32(header[:92])
+            if fault == "both CRCs" or (fault == "backup CRC" and pos != 512):
+                crc ^= 1
+            struct.pack_into("<I", header, 16, crc)
+            f.seek(pos)
+            f.write(header)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("firmware", type=Path, help="direct u-boot.bin 或 v4 包")
+    parser.add_argument("firmware", type=Path, help="Preview u-boot.bin 或 v4 包")
+    parser.add_argument("--direct", type=Path, help="同时验证文本 Direct V4 包")
     parser.add_argument("sandbox", type=Path, help="含 sheng_handoff 的 sandbox64 u-boot")
     parser.add_argument("shim", type=Path, help="公开 BootShim.S 编译的原始 192 字节头")
     args = parser.parse_args()
     compiled = environment(args.firmware)
+    direct = environment(args.direct, preview=False) if args.direct else None
+    if direct:
+        assert direct["bootcmd"] == "run sheng_text_entry"
     assert compiled["button_cmd_0_name"] == "Volume Down"
     assert compiled["button_cmd_0"] == "run menucmd"
     assert compiled["bootcmd"] == "run sheng_boot_entry"
+    assert "=run sheng_recovery_entries;" in compiled["bootmenu_4"]
     sandbox = args.sandbox.resolve()
     converter = runpy.run_path(str(Path(__file__).with_name("prepare-unixnu-uboot.py")))
     shim = bytearray(args.shim.read_bytes())
@@ -106,10 +156,30 @@ def main():
         def case(name, request, expected, *, blob=image, sha=digest, dts=DTS, target=None,
                  remaining=b"", charger=False, clear=None, release=True, reset=True, before="true",
                  attrs="-bs", entry=False, maintenance=False, ui=b"EFI", esp=True,
-                 reuse=False, readback=True):
+                 reuse=False, readback=True, fault=None, gpt=None, text=False, sector=512):
             # 复用镜像时仍启动全新的 sandbox 进程，保留 FAT 而丢弃所有易失变量。
-            fat = f"{medium}@@1048576" if reuse else disk(medium, request, blob, sha, ui, esp)
-            env = dict(compiled)
+            fat = f"{medium}@@1048576" if reuse else disk(medium, request, blob, sha, ui, esp, sector=sector)
+            second = other
+            if gpt:
+                if gpt in ("duplicate device", "damaged second GPT"):
+                    second = root / "duplicate.img"
+                    disk(second, ANDROID, None, None)
+                    if gpt == "damaged second GPT":
+                        damage_gpt(second, "both CRCs")
+                else:
+                    damage_gpt(medium, gpt)
+                snapshots = [hashlib.sha256(path.read_bytes()).digest() for path in (medium, second)]
+            if fault == "directory":
+                run("mmd", "-i", fat, NEXT)
+            if fault == "unreadable":
+                # SHENG 指向分区外的簇。实际 FAT 遍历必须报告读错，不能解释为文件不存在。
+                with medium.open("r+b") as f:
+                    data = f.read()
+                    entry = data.index(b"SHENG      \x10", 1048576)
+                    f.seek(entry + 20)
+                    f.write(b"\x03\x00")
+                snapshot = hashlib.sha256(medium.read_bytes()).digest()
+            env = dict(direct if text else compiled)
             # 仅替换硬件接口和不可返回的调用。验证消费顺序及实际 FDT 副本。
             env.update(scriptaddr="4000000", serial_gadget="true", android_console_visible="true",
                        android_console_quiet="true", bootargs="stale", sheng_next="unixnu",
@@ -119,8 +189,15 @@ def main():
             env["preboot"] = env["preboot"].replace('button "Volume Down"', "true" if maintenance else "false")
             env["boot_linux_fallback"] = env["boot_linux_fallback"].replace(
                 "bootefi ${kernel_addr_r}", "echo ROUTE_LEGACY")
-            env["sheng_boot_ui"] = env["sheng_boot_ui"].replace(
-                "bootefi ${kernel_addr_r}", "run mock_ui")
+            if not text:
+                env["sheng_boot_ui"] = env["sheng_boot_ui"].replace(
+                    "bootefi ${kernel_addr_r}", "run mock_ui")
+                env["sheng_recovery_entries"] = env["sheng_recovery_entries"].replace(
+                    "bootefi ${kernel_addr_r}", "echo ROUTE_RECOVERY")
+            if fault == "recovery":
+                env["menucmd"] = "run sheng_recovery_entries"
+            if fault == "scan":
+                env["preboot"] = env["preboot"].replace("true && sheng_handoff select", "false && sheng_handoff select")
             env["mock_ui"] = "echo ROUTE_UI; bootefi hello"
             if clear:
                 env["sheng_clear_next"] = clear + " && " + env["sheng_clear_next"].split(" && ", 2)[2]
@@ -133,18 +210,41 @@ def main():
                 'fatsize host 0:1 /SHENG/NEXT.ENV && itest.q ${filesize} -eq 0 && '
                 f'host save hostfs - b4000000 {root}/copy.dtb 1fd000 && '
                 f'host save hostfs - 3000000 {root}/source.dtb {tree.stat().st_size:x} && echo ROUTE_BOOTI')
-            env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace("booti 0xa8000000 - 0xb4000000", "run mock_booti")
-            env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace("reset;", "echo ROUTE_RETURN;")
+            if not text:
+                env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace(
+                    "booti 0xa8000000 - 0xb4000000", "run mock_booti").replace("reset;", "echo ROUTE_RETURN;")
             env["sheng_stage_next"] = env["sheng_stage_next"].replace(
                 "reset;", "echo ROUTE_RESET; exit;" if reset else "echo ROUTE_RESET;")
             if not readback:
-                env["sheng_stage_next"] = env["sheng_stage_next"].replace("run sheng_read_next", "false")
+                env["sheng_stage_next"] = env["sheng_stage_next"].replace("run sheng_owned_next", "false", 1)
+            if fault == "pending":
+                env["sheng_consume_next"] = env["sheng_consume_next"].replace("sheng_handoff pending", "false")
+            if fault == "read":
+                env["sheng_read_next"] = "false"
+            if fault == "clear readback":
+                env["sheng_clear_next"] = env["sheng_clear_next"].replace("sheng_handoff pending", "false")
+            if fault == "write":
+                env["sheng_stage_next"] = re.sub("fatwrite [^;]+;", "false;", env["sheng_stage_next"])
+                env["sheng_clear_next"] = "echo ROUTE_UNOWNED"
+            if fault == "changed":
+                env["sheng_stage_next"] = env["sheng_stage_next"].replace(
+                    "setenv sheng_expected ${sheng_next}", "setenv sheng_expected android-a")
+            if fault == "power":
+                env["sheng_stage_next"] = env["sheng_stage_next"].replace(
+                    "if run sheng_owned_next;", "echo ROUTE_POWER; exit; if run sheng_owned_next;")
             script.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
-            commands = [f"host bind 0 {medium}", f"host bind 1 {other}",
+            commands = [f"host bind 0 {medium} {sector}", f"host bind 1 {second}",
                         f"host load hostfs - 4000000 {script}", "env import -t 4000000 ${filesize}"]
             if dts:
                 commands.append(f"host load hostfs - 3000000 {tree}")
-            commands.extend([before, "run preboot"])
+            commands.extend(["mw.l b4000000 decafbad 1", before, "run preboot"])
+            check_copy = (dts != DTS or before != "true") and "BOOTI" not in expected
+            if check_copy:
+                commands.append("itest.l *0xb4000000 -eq 0xdecafbad && echo COPY_INTACT")
+            if fault == "other write":
+                commands.append("fatwrite host 1:1 4000000 /SHENG/NEXT.ENV 0 && echo ROUTE_UNOWNED")
+            if fault == "handles":
+                commands.append("efidebug dh")
             if target:
                 data = target.encode() if isinstance(target, str) else target
                 commands.extend([f"setenv -e {attrs} -guid f14997e2-2327-432f-9f1c-115399fbe7a7 "
@@ -164,7 +264,23 @@ def main():
             if target:
                 assert log.count("Hello, world!") == 2, log
             assert observed == expected, (name, expected, observed, log)
-            assert run("mtype", "-i", fat, NEXT) == remaining, (name, log)
+            if fault == "handles":
+                # host bind 触发 POST_PROBE 时尚未 select。检查变量服务看到的实际句柄。
+                count = 0 if gpt else 1
+                assert log.count("Simple File System") == log.count("EFI System Partition") == count, log
+                if count:
+                    handle = log.split("(host-0.blk:1)", 1)[-1].replace("\r", "").split("\n\n", 1)[0]
+                    assert "EFI System Partition" in handle and "Simple File System" in handle, log
+            if check_copy:
+                assert "COPY_INTACT" in log, (name, log)
+            if gpt:
+                assert [hashlib.sha256(path.read_bytes()).digest() for path in (medium, second)] == snapshots
+            if fault == "directory":
+                assert re.search(rb"NEXT\s+ENV\s+<DIR>", run("mdir", "-i", fat, "::/SHENG"))
+            elif fault == "unreadable":
+                assert hashlib.sha256(medium.read_bytes()).digest() == snapshot
+            else:
+                assert run("mtype", "-i", fat, NEXT) == remaining, (name, log)
             if "BOOTI" in expected:
                 assert (root / "source.dtb").read_bytes() == tree.read_bytes()
                 copy = root / "copy.dtb"
@@ -173,6 +289,14 @@ def main():
                 assert run("fdtget", "-tx", copy, "/memory@80000000", "reg") == b"0 80000000 0 40000000\n"
             print("PASS", name, flush=True)
 
+        case("4K ESP stages", b"", ["RESET"], sector=4096, target="unixnu", remaining=UNIXNU)
+        case("4K ESP consumes", None, ["RELEASE", "BOOTI", "RETURN"], sector=4096, reuse=True)
+        case("recovery independent of UI", UNIXNU, ["RECOVERY"], maintenance=True, entry=True, fault="recovery")
+        case("unreadable marker directory", UNIXNU, ["LEGACY"], entry=True, fault="unreadable")
+        case("failed SCSI scan", UNIXNU, ["MENU", "LINUX"], entry=True, fault="scan", remaining=UNIXNU)
+        case("refuse other FAT writes", b"", [], fault="other write")
+        case("EFI publishes only verified ESP", b"", [], fault="handles")
+        case("EFI withholds ambiguous ESP", UNIXNU, [], fault="handles", gpt="duplicate device", remaining=UNIXNU)
         case("top-level UI returns UniXNU", b"", ["UI", "RESET"], entry=True, target="unixnu", remaining=UNIXNU)
         case("same ESP on next boot", None, ["RELEASE", "BOOTI", "RETURN"], reuse=True, entry=True)
         case("third boot cannot replay", None, ["UI", "LINUX"], reuse=True, entry=True)
@@ -183,6 +307,23 @@ def main():
         case("stage readback failed", b"", ["UI", "LEGACY"], entry=True, target="unixnu", readback=False)
         case("unconsumed Android marker preserved", ANDROID, ["LEGACY"], target="unixnu",
              clear="false", remaining=ANDROID)
+        for fault in ("pending", "read"):
+            case("first " + fault + " fails with existing request", ANDROID, ["LEGACY"],
+                 target="unixnu", fault=fault, remaining=ANDROID)
+        case("write failure never clears", b"", ["LEGACY"], target="unixnu", fault="write")
+        case("different owner never cleared", b"", ["LEGACY"], target="unixnu", fault="changed", remaining=UNIXNU)
+        case("power loss after marker write", b"", ["POWER"], target="unixnu", fault="power", remaining=UNIXNU)
+        case("restart after write", None, ["RELEASE", "BOOTI", "RETURN"], entry=True, reuse=True)
+        case("no replay after recovery", None, ["UI", "LINUX"], entry=True, reuse=True)
+        case("clear readback failed", UNIXNU, ["LEGACY"], fault="clear readback", entry=True)
+        case("restart after unconfirmed clear", None, ["UI", "LINUX"], entry=True, reuse=True)
+        case("marker is a directory", None, ["LEGACY"], fault="directory", entry=True)
+        if direct:
+            case("Direct text entry", b"", ["MENU", "LINUX"], text=True, entry=True)
+            case("Direct rejects UniXNU variable", b"", [], text=True, target="unixnu")
+            case("Direct consumes unsupported marker safely", UNIXNU, ["LEGACY"], text=True, entry=True)
+            case("Direct Android remains available", ANDROID, ["ANDROID"], text=True)
+            case("Direct charger bypass", UNIXNU, ["LEGACY"], text=True, entry=True, charger=True, remaining=UNIXNU)
         case("top-level UI returns Android", b"", ["UI", "RESET"], entry=True, target="android-a", remaining=ANDROID)
         case("Android on next boot", None, ["ANDROID"], reuse=True)
         case("explicit UI", b"sheng_next=boot-ui\n", ["UI", "LINUX"], entry=True)
@@ -191,6 +332,9 @@ def main():
         case("maintenance overrides pending target", UNIXNU, ["MENU"], entry=True, maintenance=True)
         case("maintenance without request", b"", ["MENU"], entry=True, maintenance=True)
         case("wrong GPT type disables writes", UNIXNU, ["MENU", "LINUX"], entry=True, esp=False, remaining=UNIXNU)
+        for fault in ("overlap", "duplicate name", "duplicate UUID", "null PARTUUID",
+                      "outside usable range", "backup mismatch", "backup CRC", "duplicate device", "damaged second GPT"):
+            case("refuse GPT " + fault, UNIXNU, ["MENU", "LINUX"], gpt=fault, entry=True, remaining=UNIXNU)
         case("charger skips UI and keeps request", UNIXNU, ["LEGACY"], entry=True, charger=True, remaining=UNIXNU)
         case("failed clear skips UI", UNIXNU, ["LEGACY"], entry=True, clear="false", remaining=UNIXNU)
         case("EFI stages exact UniXNU request", None, ["RESET"], target="unixnu", remaining=UNIXNU)
@@ -216,9 +360,18 @@ def main():
              before="cp.b 3000000 bfffffc0 40; setenv prevbl_fdt_addr bfffffc0")
         case("source too large", UNIXNU, [], before="mw.b 3000004 01 1")
         case("truncated source", UNIXNU, [], before="mw.l 3000004 0 1")
+        case("header only", UNIXNU, [], before="mw.l 3000004 28000000 1")
         case("empty memory", UNIXNU, [], dts=DTS.replace("0x40000000", "0"))
         case("wrong splash", UNIXNU, [], dts=DTS.replace("0xb8000000", "0xb7000000"))
         case("missing ranges", UNIXNU, [], dts=DTS.replace("ranges;", ""))
+        case("partial ranges", UNIXNU, [], dts=DTS.replace("ranges;", "ranges = [01];"))
+        case("implicit root cells", UNIXNU, [], dts=DTS.replace("#address-cells = <2>;", "", 1))
+        case("implicit reservation cells", UNIXNU, [], dts=DTS.replace("        #address-cells = <2>;", ""))
+        case("invalid size cells", UNIXNU, [], dts=DTS.replace("        #size-cells = <2>;", "        #size-cells = <1>;"))
+        case("empty reservation reg", UNIXNU, [], dts=DTS.replace("reg = <0 0x90000000 0 0x100000>", "reg"))
+        case("ambiguous reservation", UNIXNU, [], dts=DTS.replace("spare@90000000 {", "spare@90000000 { size = <0 4096>;"))
+        case("reservation wraps", UNIXNU, [], dts=DTS.replace("0 0x90000000", "0xffffffff 0xfffff000"))
+        case("reserved SEC heap", UNIXNU, [], dts=DTS.replace("/dts-v1/;", "/dts-v1/; /memreserve/ 0xa7500000 4096;"))
         case("translated reservation", UNIXNU, [], dts=DTS.replace("ranges;",
              "ranges = <0 0x90000000 0 0xa7100000 0 0x100000>, <0 0xb8000000 0 0xb8000000 0 0x2b00000>;"))
         case("dynamic reservation", UNIXNU, [],
@@ -236,6 +389,9 @@ def main():
         case("wrong checksum", UNIXNU, ["LEGACY"], entry=True, sha=bytes(32))
         bad = bytes(shim) + bytes(0x300000)
         case("wrong FV header", UNIXNU, ["LEGACY"], entry=True, blob=bad, sha=hashlib.sha256(bad).digest())
+        bad = image[:-1] + bytes([image[-1] ^ 1])
+        case("modified FD body with matching sidecar", UNIXNU, ["LEGACY"], entry=True,
+             blob=bad, sha=hashlib.sha256(bad).digest())
         for offset in (48, 50, 55, 56, 60, 64, 68):
             fv = fixtures["synthetic_fv"](offset if offset != 50 else None)
             if offset == 50:
