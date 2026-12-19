@@ -11,6 +11,8 @@
   androidDirectProbe ? false,
   bootUiPreview ? false,
   unixnuFdSha256 ? null,
+  unixnuInitrdSha256 ? null,
+  unixnuInitrdSize ? 0,
   # Keep the raw form as a separate ABL-entry experiment.  The normal
   # candidate stays gzip, matching the known-good Mobile NixOS boot image.
   rawPayload ? false,
@@ -26,6 +28,12 @@
 }:
 assert !bootUiPreview || androidDirectProbe;
 assert unixnuFdSha256 == null || (bootUiPreview && builtins.match "[0-9a-f]{64}" unixnuFdSha256 != null);
+assert builtins.isInt unixnuInitrdSize;
+assert if unixnuInitrdSha256 == null then unixnuInitrdSize == 0 else
+  bootUiPreview && unixnuFdSha256 != null &&
+  builtins.match "[0-9a-f]{64}" unixnuInitrdSha256 != null &&
+  unixnuInitrdSize >= 32 * 1024 * 1024 && unixnuInitrdSize <= 208 * 1024 * 1024 &&
+  builtins.bitAnd unixnuInitrdSize 511 == 0;
 let
   firmware = (buildUBoot {
     pname = if bootUiPreview then "sheng-uboot-ui-preview-firmware" else if androidDirectProbe then
@@ -89,6 +97,8 @@ let
         cp ${./sheng-uboot-esp.c} cmd/sheng_esp.c
         # 仅接受独立审批的摘要，默认拒绝所有 FD。构建不读取私有镜像。
         printf '#define SHENG_UNIXNU_FD_SHA256 "%s"\n' '${if unixnuFdSha256 == null then "" else unixnuFdSha256}' > cmd/sheng_handoff.c
+        printf '#define SHENG_INITRD_SHA256 "%s"\n' '${if unixnuInitrdSha256 == null then "" else unixnuInitrdSha256}' >> cmd/sheng_handoff.c
+        printf '#define SHENG_INITRD_SIZE %sUL\n' '${toString unixnuInitrdSize}' >> cmd/sheng_handoff.c
         cat ${./sheng-uboot-handoff.c} >> cmd/sheng_handoff.c
         echo 'obj-y += sheng_handoff.o sheng_esp.o' >> cmd/Makefile
         cat ${./sheng-uboot-android-direct.env} > board/qualcomm/sheng-android-direct.env
@@ -281,6 +291,14 @@ else
       strings ${firmwareImage} | grep -Fq 'boot_unixnu_uefi=run android_console_quiet;'
       strings ${firmwareImage} | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
       strings ${firmwareImage} | grep -Fq 'sheng_handoff prepare'
+      grep -Fx 'CONFIG_SUPPORT_RAW_INITRD=y' ${firmware}/.config
+      grep -Fx 'CONFIG_SYS_BOOT_RAMDISK_HIGH=y' ${firmware}/.config
+      strings ${firmwareImage} | grep -Fq 'sheng_handoff initrd'
+      strings ${firmwareImage} | grep -Fq 'booti 0xa8000000 ''${unixnu_ramdisk} 0xb4000000'
+      ${lib.optionalString (unixnuInitrdSha256 != null) ''
+        strings ${firmwareImage} | grep -Fq '${unixnuInitrdSha256}'
+        strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-INITRD.img'
+      ''}
       strings ${firmwareImage} | grep -Fq 'unixnu_fdt=if sheng_handoff diagnose;'
       strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x3000c0'
     '' else ''

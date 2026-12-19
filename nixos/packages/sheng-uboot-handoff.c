@@ -7,6 +7,7 @@
 #include <dm/device.h>
 #include <efi_loader.h>
 #include <env.h>
+#include <fat.h>
 #include <hexdump.h>
 #include <u-boot/sha256.h>
 #include <init.h>
@@ -34,6 +35,16 @@ DECLARE_GLOBAL_DATA_PTR;
 #define TREE_BASE 0xb4000000UL
 #define TREE_SIZE SZ_2M
 #define TREE_END (TREE_BASE + TREE_SIZE)
+/* 仅与带保留描述符的 shengPkg 一起使用，紧邻 RMTFS。 */
+#define RD_BASE 0xbfd00000UL
+#define RD_CAP (208UL * SZ_1M)
+#define RD_END (RD_BASE + RD_CAP)
+
+static_assert(TREE_END <= 0xb8000000UL && 0xbab00000UL <= RD_BASE);
+static_assert(RD_END == 0xccd00000UL);
+static_assert(!SHENG_INITRD_SIZE || (SHENG_INITRD_SIZE >= SZ_32M &&
+	      SHENG_INITRD_SIZE <= RD_CAP && !(SHENG_INITRD_SIZE % 512)));
+static bool tree_ready, volume_ready;
 
 /* 不解释 ESP 上的命令或变量。兼容旧 Android env export -t 的结尾 NUL。 */
 static int next_request(bool encode)
@@ -81,7 +92,8 @@ static bool conflicts(u64 start, u64 size)
 	u64 end = start + size;
 
 	return end < start || (start < IMAGE_END && FD_BASE < end) ||
-	       (start < TREE_END && TREE_BASE < end);
+	       (start < TREE_END && TREE_BASE < end) ||
+	       (SHENG_INITRD_SIZE && start < RD_END && RD_BASE < end);
 }
 
 /* 使用重定位时记录的映射边界，不能先解引用待检查的树来证明它可读。 */
@@ -298,6 +310,13 @@ static bool check_lmb(struct layout_log *log)
 
 	record(log, "FD %lx..%lx free=%llx FDT %lx..%lx free=%llx\n",
 	       FD_BASE, IMAGE_END, image, TREE_BASE, TREE_END, tree);
+	if (SHENG_INITRD_SIZE) {
+		u64 avail = lmb_get_free_size(RD_BASE);
+
+		record(log, "INITRD %lx..%lx reserve-end=%lx free=%llx\n",
+		       RD_BASE, RD_BASE + SHENG_INITRD_SIZE, RD_END, avail);
+		ok &= in_dram(RD_BASE, RD_CAP) && avail >= RD_CAP;
+	}
 	for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++)
 		if (gd->dram[i].size)
 			record(log, "bank %llx +%llx\n", (u64)gd->dram[i].start, (u64)gd->dram[i].size);
@@ -319,6 +338,7 @@ static bool safe_layout(const void *tree, struct layout_log *log)
 	int reserved = fdt_path_offset(tree, "/reserved-memory");
 	int splash = fdt_path_offset(tree, "/reserved-memory/splash_region");
 	bool image_ok = false, tree_ok = false, pstore = false, ok = true;
+	bool rd_ok = !SHENG_INITRD_SIZE;
 	const fdt64_t *reg;
 	int len, i, node;
 	u64 start, size;
@@ -346,8 +366,9 @@ static bool safe_layout(const void *tree, struct layout_log *log)
 			ok = false;
 		image_ok |= start <= FD_BASE && start + size >= IMAGE_END;
 		tree_ok |= start <= TREE_BASE && start + size >= TREE_END;
+		rd_ok |= start <= RD_BASE && start + size >= RD_END;
 	}
-	if (!image_ok || !tree_ok || !ok) {
+	if (!image_ok || !tree_ok || !rd_ok || !ok) {
 		record(log, "BLOCK memory coverage\n");
 		ok = false;
 	}
@@ -462,12 +483,16 @@ static int prepare_tree(bool diagnostic)
 	struct layout_log log = {};
 	int ret;
 
+	tree_ready = volume_ready = false;
 	/* 锁定版本 efi_setup.c 中 OBJ_LIST_NOT_INITIALIZED 为 1。 */
 	if (!of_machine_is_compatible("xiaomi,sheng") || efi_obj_list_initialized != 1 ||
 	    env_get_yesno("sheng_charger_boot") == 1 || env_get_yesno("sheng_maintenance") == 1)
 		return CMD_RET_FAILURE;
-	if (!diagnostic)
-		return inspect_tree(NULL);
+	if (!diagnostic) {
+		ret = inspect_tree(NULL);
+		tree_ready = !ret;
+		return ret;
+	}
 	if (!env_get("unixnu_fdt") || !env_get("sheng_entry") ||
 	    strcmp(env_get("sheng_entry"), "fallback"))
 		return CMD_RET_FAILURE;
@@ -483,6 +508,26 @@ static int prepare_tree(bool diagnostic)
 	return ret;
 }
 
+/* 66421cb 的 SEC 内存表为小端、72 字节描述符。仅有 FDT memreserve
+ * 不能撤销 SEC 已发布的 DXE Heap 和 ConventionalMemory。 */
+static bool reserved_initrd(const u8 *fv)
+{
+	static const struct {
+		char name[32];
+		u64 base, size;
+		u32 hob, resource, caps, type, cache, pad;
+	} map[] = {
+		{ "DXE Heap", 0xbab00000, 0x05200000, 1, 0, 0x703c07, 7, 1, 0 },
+		{ "Sheng Initrd", RD_BASE, RD_CAP, 1, 5, 0x703c07, 0, 1, 0 },
+	};
+	uint i;
+
+	for (i = 0; i <= FD_SIZE - sizeof(map); i += 8)
+		if (fv[i] == 'D' && !memcmp(fv + i, map, sizeof(map)))
+			return true;
+	return false;
+}
+
 /* sheng.fdf 的外层 FV 只有一组 4 KiB 块及终止项。结构校验不证明来源。 */
 static int check_fv(void)
 {
@@ -493,6 +538,7 @@ static int check_fv(void)
 	int i;
 	bool ok;
 
+	volume_ready = false;
 	if (strlen(pin) != 2 * SHA256_SUM_LEN || hex2bin(expected, pin, sizeof(expected)) ||
 	    !in_dram(FV_SOURCE, FD_SIZE))
 		return CMD_RET_FAILURE;
@@ -506,10 +552,74 @@ static int check_fv(void)
 	/* 同盘摘要负责传输校验。允许执行的整个卷由固件构建时固定。 */
 	if (ok) {
 		sha256_csum_wd(fv, FD_SIZE, actual, CHUNKSZ_SHA256);
-		ok = !memcmp(expected, actual, sizeof(expected));
+		ok = !memcmp(expected, actual, sizeof(expected)) &&
+		     (!SHENG_INITRD_SIZE || reserved_initrd(fv));
 	}
 	unmap_sysmem(fv);
+	volume_ready = tree_ready && ok;
 	return ok ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
+}
+
+/* 与转换器核对同一组 BPB 字段，避免 booti 把其他封装识别为内核或 FIT。 */
+static bool fat32_payload(const u8 *buf)
+{
+	u32 sectors = get_unaligned_le32(buf + 32);
+	u32 table = get_unaligned_le32(buf + 36);
+	u32 reserved = get_unaligned_le16(buf + 14);
+	u32 cluster = buf[13], fats = buf[16], count;
+	u64 used = reserved + (u64)fats * table;
+
+	if ((buf[0] != 0xeb && buf[0] != 0xe9) || get_unaligned_le16(buf + 510) != 0xaa55 ||
+	    get_unaligned_le16(buf + 11) != 512 || get_unaligned_le16(buf + 17) ||
+	    get_unaligned_le16(buf + 19) || get_unaligned_le16(buf + 22) ||
+	    sectors != SHENG_INITRD_SIZE / 512 || memcmp(buf + 82, "FAT32   ", 8) ||
+	    !cluster || (cluster & (cluster - 1)) || !reserved || !table ||
+	    (fats != 1 && fats != 2) || used >= sectors)
+		return false;
+	count = (sectors - (u32)used) / cluster;
+	return count >= 65525 && table * 128 >= count + 2;
+}
+
+/* 文件长度、目标及摘要不从 ESP 导入。一次 prepare/fv 只允许一次读入。
+ * 固定大小读取，拒绝短读及 BPB 与实际长度不符的 FAT32。 */
+static int load_initrd(void)
+{
+	const char *pin = SHENG_INITRD_SHA256;
+	u8 expected[SHA256_SUM_LEN], actual[SHA256_SUM_LEN], *buf;
+	loff_t size, done;
+	char arg[40];
+	int ret;
+
+	if (!volume_ready)
+		return CMD_RET_FAILURE;
+	tree_ready = volume_ready = false;
+	if (sheng_esp_check(true) || !env_get("sheng_pending") ||
+	    strcmp(env_get("sheng_pending"), "empty"))
+		return CMD_RET_FAILURE;
+	ret = sheng_fat_file_size("UNIXNU-INITRD.img", &size);
+	if (!SHENG_INITRD_SIZE) {
+		if (ret != -ENOENT && (ret || size))
+			return CMD_RET_FAILURE;
+		return env_set("unixnu_ramdisk", "-");
+	}
+	/* prepare 已检查全图。fatload 随后会在 LMB 占用 Image 本身，
+	 * 此时仅复核即将写入的窗口。boot_ramdisk_high 最终原地预留它。 */
+	if (ret || size != SHENG_INITRD_SIZE || strlen(pin) != 2 * SHA256_SUM_LEN ||
+	    hex2bin(expected, pin, sizeof(expected)) || lmb_get_free_size(RD_BASE) < RD_CAP)
+		return CMD_RET_FAILURE;
+	buf = map_sysmem(RD_BASE, SHENG_INITRD_SIZE);
+	ret = CMD_RET_FAILURE;
+	if (fat_read_file("/SHENG/UNIXNU-INITRD.img", buf, 0, SHENG_INITRD_SIZE, &done) ||
+	    done != SHENG_INITRD_SIZE || !fat32_payload(buf))
+		goto out;
+	sha256_csum_wd(buf, SHENG_INITRD_SIZE, actual, CHUNKSZ_SHA256);
+	if (memcmp(expected, actual, sizeof(actual)))
+		goto out;
+	snprintf(arg, sizeof(arg), "0x%lx:0x%lx", RD_BASE, SHENG_INITRD_SIZE);
+	ret = env_set("unixnu_ramdisk", arg);
+out:
+	unmap_sysmem(buf);
+	return ret;
 }
 
 static int do_sheng_handoff(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
@@ -532,8 +642,10 @@ static int do_sheng_handoff(struct cmd_tbl *cmdtp, int flag, int argc, char *con
 		return prepare_tree(true);
 	if (!strcmp(argv[1], "fv"))
 		return check_fv();
+	if (!strcmp(argv[1], "initrd"))
+		return load_initrd();
 	return CMD_RET_USAGE;
 }
 
 U_BOOT_CMD(sheng_handoff, 2, 0, do_sheng_handoff,
-	   "Sheng one-shot request and UniXNU ABL FDT", "select|esp|pending|encode|decode|prepare|diagnose|fv");
+	   "Sheng one-shot request and UniXNU ABL FDT", "select|esp|pending|encode|decode|prepare|diagnose|fv|initrd");

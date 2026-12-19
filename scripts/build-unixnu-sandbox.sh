@@ -20,8 +20,7 @@ cp "$root/nixos/packages/sheng-uboot-esp.c" cmd/sheng_esp.c
 # 仅沙盒固定合成 FD，不将任何私有卷或摘要带入测试。
 pin=$(python3 -B -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["FV_SHA256"])' \
     "$root/scripts/test-prepare-unixnu-uboot.py")
-printf '#define SHENG_UNIXNU_FD_SHA256 "%s"\n' "$pin" > cmd/sheng_handoff.c
-cat "$root/nixos/packages/sheng-uboot-handoff.c" >> cmd/sheng_handoff.c
+cp "$root/nixos/packages/sheng-uboot-handoff.c" cmd/sheng_handoff.c
 {
     echo '#include <efi_variable.h>'
     echo '#include <log.h>'
@@ -29,11 +28,32 @@ cat "$root/nixos/packages/sheng-uboot-handoff.c" >> cmd/sheng_handoff.c
 } >> cmd/sheng_handoff.c
 echo 'obj-y += sheng_handoff.o sheng_esp.o' >> cmd/Makefile
 sed -i 's/compatible = "sandbox";/compatible = "sandbox", "xiaomi,sheng";/' arch/sandbox/dts/sandbox64.dts
+# sandbox 的 booti_setup 默认直接失败。用同版 ARM64 的定位代码与原生
+# bootm/LMB/FDT 路径，最终仍以 sandbox 的 do_bootm_linux 代替跳转。
+sed -i '/^\/\* used for testing .booti. command \*\//,$d' arch/sandbox/lib/bootm.c
+cat arch/arm/lib/image.c >> arch/sandbox/lib/bootm.c
+sed -i '/^config SYS_BOOT_RAMDISK_HIGH$/,/^$/s/NIOS2 || SANDBOX || SH/NIOS2 || SH/' boot/Kconfig
+# 新进程的匿名映射已由宿主内核清零，避免每例给整块虚拟 RAM 分配物理页。
+grep -q 'MAP_PRIVATE | MAP_ANONYMOUS' arch/sandbox/cpu/os.c
+sed -i '/Zero the RAM buffer if we didn/,+2d' arch/sandbox/cpu/start.c
 make sandbox64_defconfig
 # sandbox64 以虚拟 RAM 覆盖探针的实际物理地址。
 scripts/config --disable PYLIBFDT --disable TOOLS_MKEFICAPSULE \
     --enable FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH \
     --enable CMD_ITEST --enable CMD_IMPORTENV --enable CMD_EXPORTENV \
-    --set-val SYS_CBSIZE 4096 --set-val SANDBOX_RAM_SIZE_MB 3072
+    --set-val SYS_CBSIZE 4096 --set-val SANDBOX_RAM_SIZE_MB 3584
 make olddefconfig
-make -j"${JOBS:-4}" NO_LTO=1 NO_SDL=1 NO_PYTHON=1 u-boot u-boot.dtb
+grep -qx CONFIG_SYS_BOOT_RAMDISK_HIGH=y .config
+sed -i '1i#include "sheng_pins.h"' cmd/sheng_handoff.c
+build_sandbox() {
+    printf '#define SHENG_UNIXNU_FD_SHA256 "%s"\n#define SHENG_INITRD_SHA256 "%s"\n#define SHENG_INITRD_SIZE %sUL\n' \
+        "$1" "$2" "$3" > cmd/sheng_pins.h
+    make -j"${JOBS:-4}" NO_LTO=1 NO_SDL=1 NO_PYTHON=1 u-boot u-boot.dtb
+}
+# 合成空 FAT32 卷只用于测试，不装入交付目录。
+mformat -C -F -T 425984 -N 53484e47 -i fixture.img ::
+rd_pin=$(python3 -B -c 'import runpy, sys; print(runpy.run_path(sys.argv[1])["RD_FV_SHA256"])' \
+    "$root/scripts/test-prepare-unixnu-uboot.py")
+build_sandbox "$rd_pin" "$(sha256sum fixture.img | cut -d' ' -f1)" 218103808
+cp u-boot u-boot-initrd
+build_sandbox "$pin" "" 0

@@ -65,6 +65,9 @@ PLACEHOLDERS = """
 """
 ABL = DTS.replace("0x40000000>", "0x40000000>, <0 0xd8800000 0 0>").replace(
     "ranges;", "ranges;\n" + PSTORE + POOL + PLACEHOLDERS)
+RD_ABL = ABL.replace("0x40000000>", "0x57000000>").replace(
+    "ranges;", "ranges; rmtfs@ccd00000 { reg = <0 0xccd00000 0 0x280000>; no-map; };", 1)
+RD_PATH = "::/SHENG/UNIXNU-INITRD.img"
 
 
 def run(*cmd, **kwargs):
@@ -88,16 +91,16 @@ def environment(path, preview=True):
     return env
 
 
-def disk(path, request, image, digest, ui=b"EFI", esp=True, label="linux-boot", sector=512):
+def disk(path, request, image, digest, ui=b"EFI", esp=True, label="linux-boot", sector=512, mib=64):
     with path.open("wb") as stream:
-        stream.truncate(66 * 1024**2)
+        stream.truncate((mib + 2) * 1024**2)
     kind = "uefi" if esp else "linux"
     # FAT 固定 512 字节扇区，独立改变块设备的逻辑扇区大小。
-    start, size = 1048576 // sector, 67108864 // sector
+    start, size = 1048576 // sector, (mib << 20) // sector
     layout = f'label: gpt\n\nstart={start},size={size},type={kind},name="{label}"\n'
     run("sfdisk", "--quiet", "--sector-size", str(sector), path, input=layout.encode())
     fat = f"{path}@@1048576"
-    run("mformat", "-i", fat, "-F", "-T", "131072", "::")
+    run("mformat", "-i", fat, "-F", "-T", str(mib * 2048), "::")
     run("mmd", "-i", fat, "::/SHENG")
     run("mmd", "-i", fat, "::/EFI", "::/EFI/sheng", "::/EFI/BOOT")
     for name, content in (("::/EFI/sheng/sheng-boot-ui.efi", ui),
@@ -215,6 +218,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path, help="Preview u-boot.bin 或 v4 包")
     parser.add_argument("--direct", type=Path, help="同时验证文本 Direct V4 包")
+    parser.add_argument("--payload-firmware", type=Path, help="同时验证载荷版 Preview 命令")
     parser.add_argument("sandbox", type=Path, help="含 sheng_handoff 的 sandbox64 u-boot")
     parser.add_argument("shim", type=Path, help="公开 BootShim.S 编译的原始 192 字节头")
     args = parser.parse_args()
@@ -227,6 +231,9 @@ def main():
     assert compiled["bootcmd"] == "run sheng_boot_entry"
     assert "=run sheng_recovery_entries;" in compiled["bootmenu_4"]
     sandbox = args.sandbox.resolve()
+    payload_env = environment(args.payload_firmware) if args.payload_firmware else compiled
+    rd_sandbox = sandbox.with_name("u-boot-initrd")
+    fixture = sandbox.with_name("fixture.img")
     converter = runpy.run_path(str(Path(__file__).with_name("prepare-unixnu-uboot.py")))
     shim = bytearray(args.shim.read_bytes())
     assert hashlib.sha256(shim).hexdigest() == converter["SHIM_SHA256"]
@@ -246,9 +253,33 @@ def main():
                  remaining=b"", charger=False, clear=None, release=True, reset=True, before="true",
                  attrs="-bs", entry=False, maintenance=False, ui=b"EFI", esp=True,
                  reuse=False, readback=True, fault=None, gpt=None, text=False, sector=512, ufs=None,
-                 report=None):
+                 report=None, rd=None):
             # 复用镜像时仍启动全新的 sandbox 进程，保留 FAT 而丢弃所有易失变量。
-            fat = f"{medium}@@1048576" if reuse else disk(medium, request, blob, sha, ui, esp, sector=sector)
+            pinned = rd is not None and rd not in ("empty", "stray")
+            if pinned and rd != "old FD":
+                blob = bytes(shim) + fixtures["synthetic_fv"](reserve=True)
+                sha = hashlib.sha256(blob).digest()
+            fat = f"{medium}@@1048576" if reuse else disk(
+                medium, request, blob, sha, ui, esp, sector=sector, mib=240 if pinned else 64)
+            if rd in ("ok", "corrupt", "fake BPB", "short", "oversized"):
+                source = fixture
+                if rd != "ok":
+                    source = root / "bad.img"
+                    run("cp", "--sparse=always", fixture, source)
+                    with source.open("r+b") as stream:
+                        if rd == "corrupt":
+                            stream.seek(-1, 2)
+                            stream.write(b"X")
+                        elif rd == "fake BPB":
+                            stream.seek(32)
+                            stream.write(struct.pack("<I", 1))
+                        else:
+                            stream.truncate(fixture.stat().st_size + (512 if rd == "oversized" else -512))
+                run("mcopy", "-i", fat, source, RD_PATH)
+            if rd in ("empty", "stray", "zero"):
+                run("mcopy", "-i", fat, "-", RD_PATH, input=b"X" if rd == "stray" else b"")
+            if rd == "directory":
+                run("mmd", "-i", fat, RD_PATH)
             second = other
             if ufs is not None:
                 second = root / "ufs.img"
@@ -283,7 +314,7 @@ def main():
                     f.seek(entry + 20)
                     f.write(b"\x03\x00")
                 snapshot = hashlib.sha256(medium.read_bytes()).digest()
-            env = dict(direct if text else compiled)
+            env = dict(direct if text else payload_env if pinned else compiled)
             # 仅替换硬件接口和不可返回的调用。验证消费顺序及实际 FDT 副本。
             env.update(scriptaddr="4000000", serial_gadget="true", android_console_visible="true",
                        android_console_quiet="true", bootargs="stale", sheng_next="unixnu",
@@ -312,15 +343,20 @@ def main():
             if dts:
                 tree.write_bytes(run("dtc", "-q", "-I", "dts", "-O", "dtb", input=dts.encode()))
                 env["prevbl_fdt_addr"] = "3000000"
+            booti = "booti 0xa8000000 ${unixnu_ramdisk} 0xb4000000"
+            # 非空卷实际执行同版 booti 的 raw initrd、LMB 和 FDT fixup。
+            transfer = (f'test "${{unixnu_ramdisk}}" = 0xbfd00000:0xd000000 && {booti} && '
+                        if pinned else 'test "${unixnu_ramdisk}" = - && ')
             env["mock_booti"] = (
                 'test -z "${bootargs}${sheng_next}" && test "${fdt_high}" = 0xffffffffffffffff && '
+                'test "${initrd_high}" = 0xffffffffffffffff && '
                 'fatsize host ${android_esp_dev}:${android_esp_part} /SHENG/NEXT.ENV && '
-                'itest.q ${filesize} -eq 0 && '
+                'itest.q ${filesize} -eq 0 && ' + transfer +
                 f'host save hostfs - b4000000 {root}/copy.dtb 1fd000 && '
                 f'host save hostfs - 3000000 {root}/source.dtb {tree.stat().st_size:x} && echo ROUTE_BOOTI')
             if not text:
                 env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace(
-                    "booti 0xa8000000 - 0xb4000000", "run mock_booti").replace("reset;", "echo ROUTE_RETURN;")
+                    booti, "run mock_booti").replace("reset;", "echo ROUTE_RETURN;")
             env["sheng_stage_next"] = env["sheng_stage_next"].replace(
                 "reset;", "echo ROUTE_RESET; exit;" if reset else "echo ROUTE_RESET;")
             if not readback:
@@ -347,6 +383,11 @@ def main():
                 commands.append(f"host load hostfs - 3000000 {tree}")
             if fault == "busy":
                 commands.append(f"host load hostfs - a7100000 {tree}")
+            if rd == "busy":
+                commands.append(f"host load hostfs - cccff000 {tree}")
+            untouched_rd = pinned and rd not in ("ok", "corrupt", "fake BPB")
+            if untouched_rd:
+                commands.append("mw.l bfd00000 55667788 1")
             commands.extend(["mw.l b4000000 decafbad 1", before])
             if request == DIAG:
                 commands.extend(["mw.l a7100000 c001f00d 1", "mw.l a8000000 31415926 1"])
@@ -355,7 +396,10 @@ def main():
                 commands.append("itest.l *0xa7100000 -eq 0xc001f00d && itest.l *0xa8000000 -eq 0x31415926 && echo NO_PROBE")
                 if dts:
                     commands.append(f"host save hostfs - 3000000 {root}/observed.dtb {tree.stat().st_size:x}")
-            check_copy = (request == DIAG or dts != DTS or before != "true" or fault == "busy") and "BOOTI" not in expected
+            check_copy = (request == DIAG or rd in ("blocked", "busy") or
+                          (not rd and (dts != DTS or before != "true" or fault == "busy"))) and "BOOTI" not in expected
+            if untouched_rd:
+                commands.append("itest.l *0xbfd00000 -eq 0x55667788 && echo RD_INTACT")
             if check_copy:
                 commands.append("itest.l *0xb4000000 -eq 0xdecafbad && echo COPY_INTACT")
             if fault == "other write":
@@ -372,15 +416,17 @@ def main():
                 commands.append("run bootcmd")
             commands.extend(['if test -n "${sheng_next}${sheng_oneshot_target}"; then echo ROUTE_STALE; fi',
                              "echo TEST_END"])
-            process = subprocess.run([sandbox, "-D", "-c", "; ".join(commands)], cwd=sandbox.parent,
+            process = subprocess.run([rd_sandbox if pinned else sandbox, "-d", "u-boot.dtb", "-c", "; ".join(commands)], cwd=sandbox.parent,
                                      env={**os.environ, "LC_ALL": "C"}, stdin=subprocess.DEVNULL,
-                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=15)
+                                     stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=120 if pinned else 30)
             log = re.sub(r"\x1b\[[0-?]*[ -/]*[@-~]", "", process.stdout.decode(errors="replace"))
             observed = re.findall(r"(?m)^ROUTE_([A-Z_]+)", log)
             assert process.returncode == 0 and "TEST_END" in log and "Unknown command" not in log, log
             if target:
                 assert log.count("Hello, world!") == 2, log
             assert observed == expected, (name, expected, observed, log)
+            if untouched_rd:
+                assert "RD_INTACT" in log, (name, log)
             if fault == "handles":
                 # host bind 触发 POST_PROBE 时尚未 select。检查变量服务看到的实际句柄。
                 count = 0 if gpt else 1
@@ -420,12 +466,42 @@ def main():
                 assert (root / "source.dtb").read_bytes() == tree.read_bytes()
                 copy = root / "copy.dtb"
                 assert run("fdtget", "-ts", copy, "/chosen", "bootargs") == b"\n"
-                assert b"initrd" not in run("fdtget", "-p", copy, "/chosen")
+                if pinned:
+                    assert "sandbox: continuing" in log, log
+                    for field, value in (("start", 0xbfd00000), ("end", 0xccd00000)):
+                        cells = run("fdtget", "-tx", copy, "/chosen", "linux,initrd-" + field)
+                        assert cells.split() == [b"0", f"{value:x}".encode()], cells
+                    raw = copy.read_bytes()
+                    offset = struct.unpack_from(">I", raw, 16)[0]
+                    assert struct.pack(">QQ", 0xbfd00000, 0xd000000) in raw[offset:offset + 64]
+                else:
+                    assert b"initrd" not in run("fdtget", "-p", copy, "/chosen")
                 for prop in ("/memory@80000000", "/reserved-memory/splash_region@b8000000"):
                     assert run("fdtget", "-tx", copy, prop, "reg") == run("fdtget", "-tx", tree, prop, "reg")
                 if PSTORE in dts:
                     assert run("fdtget", "-tx", copy, "/reserved-memory/ramoops@0xa7000000", "reg") == b"0 a7000000 0 400000\n"
             print("PASS", name, flush=True)
+
+        case("208 MiB raw initrd through booti", UNIXNU, ["RELEASE", "BOOTI", "RETURN"],
+             dts=RD_ABL, sector=4096, ufs="stale", rd="ok", entry=True)
+        case("diagnostic checks initrd without load", DIAG, ["LEGACY"], entry=True,
+             dts=RD_ABL, rd="missing", report=(b"INITRD bfd00000..ccd00000", b"layout=PASS"))
+        case("initrd LMB collision", DIAG, ["LEGACY"], entry=True, rd="busy",
+             dts=RD_ABL, report=(b"RAM/LMB BLOCK", b"layout=BLOCK"))
+        for fault in ("old FD", "missing", "directory", "zero", "short", "oversized", "fake BPB", "corrupt", "busy"):
+            case("payload refuses " + fault, UNIXNU, ["LEGACY"], dts=RD_ABL, entry=True, rd=fault)
+        for desc, layout in (
+            ("short bank", ABL),
+            ("memreserve", RD_ABL.replace("/dts-v1/;", "/dts-v1/; /memreserve/ 0xbfd00000 4096;")),
+            ("first byte", RD_ABL.replace("0x90000000", "0xbfc00001")),
+            ("last byte", RD_ABL.replace("0x90000000", "0xcccfffff")),
+            ("secure pool", RD_ABL.replace("0 0 0 0xffffffff", "0 0xbfd00000 0 0xd000000")),
+        ):
+            case("initrd refuses " + desc, UNIXNU, ["LEGACY"], dts=layout, entry=True, rd="blocked")
+        case("initrd refuses source overlap", UNIXNU, ["LEGACY"], entry=True, dts=RD_ABL, rd="blocked",
+             before="cp.b 3000000 c0000000 1000; setenv prevbl_fdt_addr c0000000")
+        case("zero-byte probe retained", UNIXNU, ["RELEASE", "BOOTI", "RETURN"], rd="empty")
+        case("probe refuses unbound payload", UNIXNU, ["LEGACY"], rd="stray", entry=True)
 
         evidence = (b"prevbl_fdt_addr=3000000", b"LMB used", b"layout=PASS", b"dynamic",
                     b"PERSISTENT_LOG_OVERWRITE", b"demura_region_0", b"placeholder")
@@ -563,10 +639,10 @@ def main():
         case("FAT write error", UNIXNU, [], clear="false", remaining=UNIXNU)
         case("FAT false success", UNIXNU, [], clear="true", remaining=UNIXNU)
         case("no ABL tree", UNIXNU, [], dts=None)
-        case("source header crosses RAM end", UNIXNU, [], before="setenv prevbl_fdt_addr bffffff8")
+        case("source header crosses RAM end", UNIXNU, [], before="setenv prevbl_fdt_addr dffffff8")
         case("source wraps", UNIXNU, [], before="setenv prevbl_fdt_addr fffffffffffffff8")
         case("source body crosses RAM end", UNIXNU, [],
-             before="cp.b 3000000 bfffffc0 40; setenv prevbl_fdt_addr bfffffc0")
+             before="cp.b 3000000 dfffffc0 40; setenv prevbl_fdt_addr dfffffc0")
         case("source too large", UNIXNU, [], before="mw.b 3000004 01 1")
         case("truncated source", UNIXNU, [], before="mw.l 3000004 0 1")
         case("header only", UNIXNU, [], before="mw.l 3000004 28000000 1")

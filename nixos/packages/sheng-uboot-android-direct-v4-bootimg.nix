@@ -8,13 +8,17 @@
 {
   bootUiPreview ? false,
   unixnuFdSha256 ? null,
+  unixnuInitrdSha256 ? null,
+  unixnuInitrdSize ? 0,
   buildPackages,
   directProbe,
   runCommand,
 }:
-assert bootUiPreview || unixnuFdSha256 == null;
+assert bootUiPreview || (unixnuFdSha256 == null && unixnuInitrdSha256 == null && unixnuInitrdSize == 0);
 let
-  probe = if bootUiPreview then directProbe.override { inherit bootUiPreview unixnuFdSha256; } else directProbe;
+  probe = if bootUiPreview then directProbe.override {
+    inherit bootUiPreview unixnuFdSha256 unixnuInitrdSha256 unixnuInitrdSize;
+  } else directProbe;
   firmware = probe.passthru.firmware;
   mode = if bootUiPreview then "ui-preview" else "android-direct-v4-probe";
 in
