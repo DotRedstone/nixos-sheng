@@ -122,6 +122,61 @@ def damage_gpt(path, fault):
             f.write(header)
 
 
+def ufs_table(path, count, fault="", system=False):
+    """合成 4K LUN，保留 4 块表空间。系统盘 ESP 在第 31 项，另一盘 boot_b 在第 44 项。"""
+    with path.open("r+b") as f:
+        last = path.stat().st_size // 4096 - 1
+        f.seek(4096)
+        header = bytearray(f.read(4096))
+        f.seek(8192)
+        original = bytearray(f.read(128))
+        table = bytearray(128 * count)
+
+        def put(index, name, start, end):
+            entry = original.copy()
+            entry[0] ^= 1  # 普通数据分区
+            entry[16] ^= index
+            struct.pack_into("<QQ", entry, 32, start, end)
+            entry[56:] = name.encode("utf-16le").ljust(72, b"\0")
+            table[128 * (index - 1):128 * index] = entry
+
+        for i in range(1, 31 if system else 44):
+            put(i, f"data{i}", i + 5, i + 5)
+        if system:
+            table[30*128:31*128] = original
+        offset = 43 * 128
+        if count >= 44:
+            put(44, "vendor_b" if fault == "other name" else "boot_b", 60, 80)
+            table[offset + 54] = 0x27
+        if fault == "second ESP":
+            table[:128] = original
+        if fault == "overlap":
+            struct.pack_into("<Q", table, offset + 32, 48)
+        if fault == "bounds":
+            struct.pack_into("<Q", table, offset + 40, last - 4)
+        for backup in (False, True):
+            data = table.copy()
+            if backup and fault:
+                if fault != "crc only":
+                    data[offset + 54] = 0x2f
+                if fault in ("LBA", "GUID", "other bit", "other byte"):
+                    data[offset + {"LBA": 40, "GUID": 16, "other bit": 54, "other byte": 55}[fault]] ^= 1
+                if fault == "mirror name":
+                    data[56:128] = "linux-boot".encode("utf-16le").ljust(72, b"\0")
+            lba = last - 4 if backup else 2
+            f.seek(lba * 4096)
+            f.write(data)
+            crc = zlib.crc32(data)
+            if (backup and fault in ("stale", "crc only")) or (not backup and fault == "primary CRC"):
+                crc ^= 1
+            struct.pack_into("<QQQQ", header, 24, last if backup else 1, 1 if backup else last, 6, last - 5)
+            struct.pack_into("<QIII", header, 72, lba, count, 128, crc)
+            struct.pack_into("<I", header, 16, 0)
+            struct.pack_into("<I", header, 16, zlib.crc32(header[:92]) ^ int(backup and fault == "header"))
+            f.seek((last if backup else 1) * 4096)
+            f.write(header)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("firmware", type=Path, help="Preview u-boot.bin 或 v4 包")
@@ -156,10 +211,17 @@ def main():
         def case(name, request, expected, *, blob=image, sha=digest, dts=DTS, target=None,
                  remaining=b"", charger=False, clear=None, release=True, reset=True, before="true",
                  attrs="-bs", entry=False, maintenance=False, ui=b"EFI", esp=True,
-                 reuse=False, readback=True, fault=None, gpt=None, text=False, sector=512):
+                 reuse=False, readback=True, fault=None, gpt=None, text=False, sector=512, ufs=None):
             # 复用镜像时仍启动全新的 sandbox 进程，保留 FAT 而丢弃所有易失变量。
             fat = f"{medium}@@1048576" if reuse else disk(medium, request, blob, sha, ui, esp, sector=sector)
             second = other
+            if ufs is not None:
+                second = root / "ufs.img"
+                disk(second, None, None, None, esp=ufs == "second ESP", sector=4096)
+                ufs_table(medium, 96 if ufs == "ESP slot" else 32, "stale" if ufs == "ESP slot" else "", True)
+                ufs_table(second, 95 if ufs == "unaligned" else 96, "" if ufs == "ESP slot" else ufs)
+                second_hash = hashlib.sha256(second.read_bytes()).digest()
+                first_hash = hashlib.sha256(medium.read_bytes()).digest()
             if gpt:
                 if gpt in ("duplicate device", "damaged second GPT"):
                     second = root / "duplicate.img"
@@ -233,7 +295,7 @@ def main():
                 env["sheng_stage_next"] = env["sheng_stage_next"].replace(
                     "if run sheng_owned_next;", "echo ROUTE_POWER; exit; if run sheng_owned_next;")
             script.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
-            commands = [f"host bind 0 {medium} {sector}", f"host bind 1 {second}",
+            commands = [f"host bind 0 {medium} {sector}", f"host bind 1 {second} {4096 if ufs is not None else 512}",
                         f"host load hostfs - 4000000 {script}", "env import -t 4000000 ${filesize}"]
             if dts:
                 commands.append(f"host load hostfs - 3000000 {tree}")
@@ -275,6 +337,10 @@ def main():
                 assert "COPY_INTACT" in log, (name, log)
             if gpt:
                 assert [hashlib.sha256(path.read_bytes()).digest() for path in (medium, second)] == snapshots
+            if ufs is not None:
+                assert hashlib.sha256(second.read_bytes()).digest() == second_hash
+                if remaining:
+                    assert hashlib.sha256(medium.read_bytes()).digest() == first_hash
             if fault == "directory":
                 assert re.search(rb"NEXT\s+ENV\s+<DIR>", run("mdir", "-i", fat, "::/SHENG"))
             elif fault == "unreadable":
@@ -289,6 +355,11 @@ def main():
                 assert run("fdtget", "-tx", copy, "/memory@80000000", "reg") == b"0 80000000 0 40000000\n"
             print("PASS", name, flush=True)
 
+        for mirror in ("", "slot", "stale"):
+            case("UFS 32/96 " + (mirror or "equal"), ANDROID, ["ANDROID"], sector=4096, ufs=mirror)
+        for bad in ("ESP slot", "unaligned", "crc only", "primary CRC", "header", "GUID", "LBA",
+                    "other name", "other bit", "other byte", "mirror name", "second ESP", "overlap", "bounds"):
+            case("UFS reject " + bad, ANDROID, [], remaining=ANDROID, sector=4096, ufs=bad)
         case("4K ESP stages", b"", ["RESET"], sector=4096, target="unixnu", remaining=UNIXNU)
         case("4K ESP consumes", None, ["RELEASE", "BOOTI", "RETURN"], sector=4096, reuse=True)
         case("recovery independent of UI", UNIXNU, ["RECOVERY"], maintenance=True, entry=True, fault="recovery")

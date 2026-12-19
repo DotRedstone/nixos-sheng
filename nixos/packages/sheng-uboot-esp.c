@@ -5,6 +5,7 @@
 #include <dm/device-internal.h>
 #include <env.h>
 #include <fat.h>
+#include <log.h>
 #include <malloc.h>
 #include <memalign.h>
 #include <part.h>
@@ -31,7 +32,7 @@ static const efi_guid_t esp_type = PARTITION_SYSTEM_GUID;
 static bool read_header(struct blk_desc *desc, bool backup, gpt_header *hdr, u64 *table)
 {
 	u64 last = desc->lba - 1, lba = backup ? last : 1;
-	u32 count, blocks, crc;
+	u32 count, blocks, crc, per_block = desc->blksz / sizeof(gpt_entry);
 
 	if (blk_dread(desc, lba, 1, hdr) != 1 ||
 	    le64_to_cpu(hdr->signature) != GPT_HEADER_SIGNATURE_UBOOT ||
@@ -45,17 +46,48 @@ static bool read_header(struct blk_desc *desc, bool backup, gpt_header *hdr, u64
 	    le64_to_cpu(hdr->my_lba) != lba || le64_to_cpu(hdr->alternate_lba) != (backup ? 1 : last) ||
 	    !memcmp(&hdr->disk_guid, &empty_guid, sizeof(empty_guid)) ||
 	    le32_to_cpu(hdr->sizeof_partition_entry) != sizeof(gpt_entry) ||
-	    count < 128 || count > MAX_ENTRIES)
+	    count < per_block || count > MAX_ENTRIES || count % per_block)
 		return false;
-	blocks = DIV_ROUND_UP(count * sizeof(gpt_entry), desc->blksz);
+	/* UFS 实际使用 1 或 3 个 4 KiB 块，仍为两端表项各预留 16 KiB。
+	 * 备表起点以头部记录为准，表项末尾与备份头之间允许留白。 */
+	blocks = count / per_block;
 	*table = le64_to_cpu(hdr->partition_entry_lba);
-	if (last <= blocks + 2 || *table < 2 || *table > last - blocks ||
+	if (last <= 16384 / desc->blksz || last <= blocks + 2 || *table < 2 || *table > last - blocks ||
+	    le64_to_cpu(hdr->first_usable_lba) < 2 + 16384 / desc->blksz ||
+	    le64_to_cpu(hdr->last_usable_lba) >= last - 16384 / desc->blksz ||
 	    le64_to_cpu(hdr->first_usable_lba) > le64_to_cpu(hdr->last_usable_lba) ||
 	    (backup ? *table <= le64_to_cpu(hdr->last_usable_lba) :
 		      *table + blocks > le64_to_cpu(hdr->first_usable_lba)))
 		return false;
 	hdr->my_lba = hdr->alternate_lba = hdr->partition_entry_lba = 0;
 	return true;
+}
+
+/* 仅兼容实测 boot_b 的一个槽位位差异。两张表除该字节外必须相同。
+ * 任何 ESP 类型所在盘都不能使用此例外，扫描顺序不影响判断。 */
+static bool slot_mirror(const gpt_entry *a, const gpt_entry *b, u32 count)
+{
+	static const u16 boot_b[PARTNAME_SZ] = u"boot_b";
+	const size_t slot = offsetof(gpt_entry, attributes) + 6;
+	bool changed = false;
+	u32 i;
+
+	for (i = 0; i < count; i++) {
+		const u8 *main = (const u8 *)&a[i], *mirror = (const u8 *)&b[i];
+
+		if (!memcmp(&a[i].partition_type_guid, &esp_type, sizeof(esp_type)))
+			return false;
+		if (!memcmp(main, mirror, sizeof(*a)))
+			continue;
+		if (changed || !memcmp(&a[i].partition_type_guid, &empty_guid, sizeof(empty_guid)) ||
+		    memcmp(a[i].partition_name, boot_b, sizeof(boot_b)) ||
+		    main[slot] != 0x27 || mirror[slot] != 0x2f ||
+		    memcmp(main, mirror, slot) ||
+		    memcmp(main + slot + 1, mirror + slot + 1, sizeof(*a) - slot - 1))
+			return false;
+		changed = true;
+	}
+	return changed;
 }
 
 static bool check_entries(struct blk_desc *desc, const gpt_header *hdr,
@@ -128,7 +160,7 @@ static bool check_disk(struct blk_desc *desc, struct sheng_esp *found)
 	gpt_header *primary, *backup;
 	gpt_entry *a = NULL, *b = NULL;
 	u64 first, second;
-	u32 bytes, blocks;
+	u32 bytes, blocks, count, backup_crc;
 	bool ok = false;
 
 	if ((desc->blksz != 512 && desc->blksz != 4096) || desc->lba < 6)
@@ -139,17 +171,30 @@ static bool check_disk(struct blk_desc *desc, struct sheng_esp *found)
 	backup = malloc_cache_aligned(desc->blksz);
 	if (!primary || !backup ||
 	    !read_header(desc, false, primary, &first) ||
-	    !read_header(desc, true, backup, &second) ||
-	    memcmp(primary, backup, sizeof(*primary)))
+	    !read_header(desc, true, backup, &second))
 		goto out;
-	bytes = le32_to_cpu(primary->num_partition_entries) * sizeof(gpt_entry);
-	blocks = DIV_ROUND_UP(bytes, desc->blksz);
+	/* 两个 header CRC 已分别核验。仅将表项 CRC 留给下方按表内容判断。 */
+	backup_crc = le32_to_cpu(backup->partition_entry_array_crc32);
+	backup->partition_entry_array_crc32 = primary->partition_entry_array_crc32;
+	if (memcmp(primary, backup, sizeof(*primary)))
+		goto out;
+	count = le32_to_cpu(primary->num_partition_entries);
+	bytes = count * sizeof(gpt_entry);
+	blocks = bytes / desc->blksz;
 	a = malloc_cache_aligned(blocks * desc->blksz);
 	b = malloc_cache_aligned(blocks * desc->blksz);
-	ok = a && b && blk_dread(desc, first, blocks, a) == blocks &&
-	     blk_dread(desc, second, blocks, b) == blocks && !memcmp(a, b, bytes) &&
-	     crc32(0, (u8 *)a, bytes) == le32_to_cpu(primary->partition_entry_array_crc32) &&
-	     check_entries(desc, primary, a, found);
+	if (!a || !b || blk_dread(desc, first, blocks, a) != blocks ||
+	    blk_dread(desc, second, blocks, b) != blocks ||
+	    crc32(0, (u8 *)a, bytes) != le32_to_cpu(primary->partition_entry_array_crc32) ||
+	    !check_entries(desc, primary, a, found))
+		goto out;
+	if (!memcmp(a, b, bytes))
+		ok = crc32(0, (u8 *)b, bytes) == backup_crc;
+	else if (desc->blksz == 4096 && count == 96 && slot_mirror(a, b, count)) {
+		debug("sheng: non-ESP LUN %d boot_b slot differs, backup CRC %s\n",
+		      desc->devnum, crc32(0, (u8 *)b, bytes) == backup_crc ? "valid" : "stale");
+		ok = true;
+	}
 out:
 	free(a);
 	free(b);
