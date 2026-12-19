@@ -141,7 +141,11 @@ for patch in "${patches[@]}"; do
             sed -n -E '/^(static void ath12k_mhi_rddm|int ath12k_mhi_(start|cleanup_failed_start))\(/,/^}/p' \
                 "$ath/mhi.c" >>"$tmp/w2.h"
             sed -n '/^int ath12k_pci_power_up(/,/^}/p' "$ath/pci.c" >>"$tmp/w2.h" ;;
-        g1) sed -n '/^int pmic_glink_send(/,/^}/p' "$tree/drivers/soc/qcom/pmic_glink.c" >"$tmp/g1.h" ;;
+        g1) sed -n '/^int pmic_glink_send(/,/^}/p' "$tree/drivers/soc/qcom/pmic_glink.c" >"$tmp/g1.h"
+            sed -n -E '/^static (void|int) pmic_glink_(state_notify_clients|pdr_callback|rpmsg_probe|rpmsg_remove)\(/,/^}/p' \
+                "$tree/drivers/soc/qcom/pmic_glink.c" >>"$tmp/g1.h"
+            sed -n -E '/^static void pmic_glink_ucsi_(unregister|register|pdr_notify)\(/,/^}/p' \
+                "$tree/drivers/usb/typec/ucsi/ucsi_glink.c" >"$tmp/ucsi.h" ;;
     esac
     git -C "$tree" apply -R "$patch"
     for path in "${paths[@]}"; do

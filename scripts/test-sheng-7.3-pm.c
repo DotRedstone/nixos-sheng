@@ -222,9 +222,18 @@ static void check_unwind(void)
 	assert(queued == 1 && ath12k_pci_power_up(&ab) == -EBUSY && !on);
 }
 
-struct pmic_glink { int state_lock; void *ept; unsigned int client_state; };
-struct pmic_glink_client { struct pmic_glink *pg; };
-static int sends;
+struct pmic_glink_client;
+struct pmic_glink {
+	int state_lock, client_lock;
+	void *ept;
+	unsigned int client_state, pdr_state;
+	bool pdr_available;
+	struct pmic_glink_client *clients;
+};
+struct pmic_glink_client { struct pmic_glink *pg; void *priv; void (*pdr_notify)(void *, int); };
+struct rpmsg_device { void *ept; struct { bool driver_data; } id; };
+static struct pmic_glink *__pmic_glink;
+static int __pmic_glink_lock, sends;
 #define SERVREG_SERVICE_STATE_DOWN 0x0fffffff
 #define SERVREG_SERVICE_STATE_UP 0x1fffffff
 #define jiffies 0UL
@@ -232,18 +241,112 @@ static int sends;
 #define usleep_range(...) assert(false)
 #define PMIC_GLINK_SEND_TIMEOUT 1UL
 #define time_after(a, b) ((a) > (b))
+#define dev_err_probe(dev,err,...) (err)
+#define dev_set_drvdata(...) ((void)0)
+#define list_for_each_entry(item,head,node) for ((item) = *(head); item; item = NULL)
+#define spin_lock_irqsave(lock,flags) ((flags) = 0)
+#define spin_unlock_irqrestore(lock,flags) ((void)(flags))
 #include "g1.h"
 
+struct work_struct { bool queued; int disabled; };
+struct pmic_glink_ucsi {
+	struct work_struct register_work, notify_work;
+	struct pmic_glink_client *ucsi;
+	int state_lock;
+	bool pd_running, ucsi_registered, retried;
+	unsigned int pd_generation, registered_generation;
+};
+#define container_of(p,t,m) ((t *)((char *)(p) - offsetof(t,m)))
+#define schedule_work(work) ((work)->queued = true)
+#define disable_work_sync(work) (++(work)->disabled)
+#define enable_work(work) (--(work)->disabled)
+#define dev_err(...) ((void)0)
+enum scenario { NORMAL, DOWN_BEFORE_READ, DOWN_AFTER_READ, READ_FAIL };
+static enum scenario scenario;
+static int attempts, unregisters, active;
+static int ucsi_register(struct pmic_glink_client *client)
+{
+	struct pmic_glink *pg = client->pg;
+	int ret;
+
+	assert(!active);
+	attempts++;
+	if (scenario == DOWN_BEFORE_READ)
+		pmic_glink_pdr_callback(SERVREG_SERVICE_STATE_DOWN, NULL, pg);
+	ret = pmic_glink_send(client, NULL, 0);
+	if (scenario == DOWN_AFTER_READ)
+		pmic_glink_pdr_callback(SERVREG_SERVICE_STATE_DOWN, NULL, pg);
+	if (scenario == DOWN_BEFORE_READ || scenario == DOWN_AFTER_READ)
+		pmic_glink_pdr_callback(SERVREG_SERVICE_STATE_UP, NULL, pg);
+	if (scenario == READ_FAIL)
+		return -ETIMEDOUT;
+	if (!ret)
+		active++;
+	return ret;
+}
+static void ucsi_unregister(struct pmic_glink_client *client)
+{
+	struct pmic_glink_ucsi *u = client->priv;
+	assert(active == 1 && u->notify_work.disabled);
+	active--;
+	unregisters++;
+}
+#include "ucsi.h"
+static void run_register(struct pmic_glink_ucsi *u)
+{
+	assert(u->register_work.queued);
+	u->register_work.queued = false;
+	pmic_glink_ucsi_register(&u->register_work);
+	assert((bool)active == u->ucsi_registered && !u->notify_work.disabled);
+}
 static void check_service(void)
 {
-	struct pmic_glink pg = { .ept = &pg, .client_state = SERVREG_SERVICE_STATE_DOWN };
-	struct pmic_glink_client client = { .pg = &pg };
+	struct pmic_glink pg = {0};
+	struct pmic_glink_ucsi u = {0};
+	struct pmic_glink_client client = { &pg, &u, pmic_glink_ucsi_pdr_notify };
+	struct rpmsg_device rp = { .ept = &rp, .id.driver_data = true };
 
-	assert(pmic_glink_send(&client, NULL, 0) == -ECONNRESET && !sends);
-	pg.client_state = SERVREG_SERVICE_STATE_UP;
-	assert(!pmic_glink_send(&client, NULL, 0) && sends == 1);
-	pg.ept = NULL;
-	assert(pmic_glink_send(&client, NULL, 0) == -ECONNRESET && sends == 1);
+	__pmic_glink = &pg;
+	u.ucsi = pg.clients = &client;
+	assert(!pmic_glink_rpmsg_probe(&rp) && !u.register_work.queued);
+	pmic_glink_pdr_callback(SERVREG_SERVICE_STATE_UP, NULL, &pg);
+	scenario = DOWN_BEFORE_READ;
+	run_register(&u);
+	assert(!sends && !active && !unregisters);
+	scenario = NORMAL;
+	run_register(&u);
+	assert(active && sends == 1 && attempts == 2);
+	pmic_glink_pdr_callback(SERVREG_SERVICE_STATE_DOWN, NULL, &pg);
+	pmic_glink_pdr_callback(SERVREG_SERVICE_STATE_UP, NULL, &pg);
+	run_register(&u);
+	assert(!active && unregisters == 1);
+	scenario = DOWN_AFTER_READ;
+	run_register(&u);
+	assert(!active && unregisters == 2);
+	scenario = NORMAL;
+	run_register(&u);
+	assert(active && !u.register_work.queued);
+	pmic_glink_rpmsg_remove(&rp);
+	assert(pmic_glink_send(&client, NULL, 0) == -ECONNRESET);
+	run_register(&u);
+	assert(!active);
+
+	/* 无 PDR 的端点由 probe/remove 驱动状态。连续失败仅补一次。 */
+	rp.id.driver_data = false;
+	assert(!pmic_glink_rpmsg_probe(&rp));
+	scenario = READ_FAIL;
+	run_register(&u);
+	run_register(&u);
+	assert(!active && !u.register_work.queued);
+	pmic_glink_rpmsg_remove(&rp);
+	assert(!pmic_glink_rpmsg_probe(&rp));
+	scenario = NORMAL;
+	run_register(&u);
+	assert(active && !u.register_work.queued);
+	pmic_glink_rpmsg_remove(&rp);
+	run_register(&u);
+	assert(!active && !u.register_work.queued);
+	__pmic_glink = NULL;
 }
 
 struct cs35l43_private { int low_pwr_mode; };
