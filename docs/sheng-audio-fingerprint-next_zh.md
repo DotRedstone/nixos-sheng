@@ -27,7 +27,9 @@ B 槽 Linux 7.3.0 的 `04-suspend-hw.txt:33–41,106–107,126–129,181,345–3
 | --- | --- |
 | [A1 布尔属性](patches/sheng-7.3-a1-cs35l43-vpbr.patch) | 六个 `cirrus,vpbr-enable = <1>` 改为空属性。`cs35l43.c:2423–2424,2379–2383` 仍按存在性设置 VPBR 保护位。对照启动后六条布尔告警应消失，六路均绑定，阈值、共享复位、正常播放和保护行为不变。不能据此推断省电。 |
 | [A2 待机模式](patches/sheng-7.3-a2-cs35l43-standby.patch) | 与 PR #48 的内核提交 `024eda338` 的板级 DTS 逐字节相同，只增加六处属性。用于下文 B 组，保留基线上的布尔属性写法。与 A1 的上下文重叠，勿叠加。 |
-| [A3 驱动清理](patches/sheng-7.3-a3-cs35l43-runtime-pm.patch) | `cs35l43.c:2792–2815,2821–2843` 仅 hibernate 初始化 runtime PM，注册失败和 remove 却无条件 disable/put。让两处清理与 setup 配对。在隔离驱动测试中分别用两种模式注入组件注册失败及正常移除，standby 不应释放未取得的 PM 引用，hibernate 原有配对保留。不得在设备上强制解绑单颗。该修复不改变正常播放期间的电源策略。 |
+| [A3 驱动清理](patches/sheng-7.3-a3-cs35l43-runtime-pm.patch) | 只修 `cs35l43.c:2792–2818,2821–2843` 的 PM 计数。standby 注册失败不再无对应 get 就 put，移除不再重复 disable。hibernate 保持原有配对，包括 get_sync 返回负值仍须 put 的路径。不改变正常播放期间的电源策略。 |
+
+**A3 禁止实机解绑。** 宿主测试覆盖两种模式的组件注册失败、移除和 PM 恢复错误。`cs35l43.c:2745–2755,2786–2801` 的队列分配与共享 IRQ 申请失败还需单独处理。`939–948,1264–1271,1885–1934,2811–2831` 的邮箱、错误工作和 IRQ 可能在撤电或销毁锁后访问设备。晋级前需在隔离环境注入队列待执行、重新入队和 IRQ 并发，先停止本设备的事件源、同步本设备的处理函数、排空工作，再保证组件和 DSP 的最后访问早于撤电，最后释放队列和锁。不能关闭整条共享 IRQ，也不能以计数配平推断拆除安全。
 
 **VA、VP 供电仍待确认。** `Documentation/devicetree/bindings/sound/cs35l43.txt:3–11` 要求两路 supply，六节点均未声明。`cs35l43.c:2669–2699` 的 bulk get/enable 可在 `drivers/regulator/core.c:2458` 回退 dummy，能读出芯片 ID 只说明当时有电。Android 仓库 `9e39dbffd` 的 `android/device/xiaomi/sheng/prebuilts/dtbo.img` 中第 47、48 项（从零计）均含六个 standby、VPBR 数值属性，也未给出 VA/VP phandle。预置覆盖层不证明实际选择或供电接线。
 
@@ -51,9 +53,17 @@ B 槽 Linux 7.3.0 的 `04-suspend-hw.txt:33–41,106–107,126–129,181,345–3
 
 板级 DTS:118–119 选择 Xiaomi PMIC-GLINK。`drivers/power/supply/qcom_battmgr.c:432–469,901–935,1432–1462,1638,1711–1717` 注册 `qcom-battmgr-bat`，通过 GLINK 读取属性。Xiaomi 分支已对 FG1 + FG2 电流取反，**不要再按双电芯乘二或除二**。按 `Documentation/power/power_supply_class.rst:49–53,139–142`，电流、电压、电量、温度单位分别为 µA、µV、µAh、0.1 °C。计数器可以为负，只用差值。先确认断电状态为 Discharging、电流符号一致、计数器随放电单调变化。GLINK 读取也有开销，避免持续轮询。
 
-使用 [sheng-audio-standby-ab.sh](../scripts/sheng-audio-standby-ab.sh)（Bash、Python 3.9+）。`sample` 每次只读一次现场并向标准输出打印一行 JSON，操作者自行选择保存位置。脚本不播放、不改 mixer 或系统配置。优先在私有目录保存，样本含 boot ID。离线复现可用 `sample A start --root DIR`，该目录须含对应的 `sys/`、`proc/`（链接指向快照内部）和 `clocks`（同一次采样的 CLOCK_BOOTTIME、CLOCK_MONOTONIC 秒数，以空格分隔）。已有 JSONL 直接交给 `window` 或 `compare`，这两种模式不访问设备。
+使用 [sheng-audio-standby-ab.sh](../scripts/sheng-audio-standby-ab.sh)（Bash、Python 3.9+）。`sample` 每次只读一次现场并向标准输出打印一行 JSON，操作者自行选择保存位置。脚本不播放、不改 mixer 或系统配置。优先在私有目录保存，样本含 boot ID。已有 JSONL 直接交给 `window` 或 `compare`，这两种模式不访问设备。旧记录缺少 `board` 时须重采。
 
-`amps` 逐颗记录属性存在性、runtime 状态和累计暂停毫秒数。校验前缀、I²C 地址、绑定驱动和 A/B 标签。B 显示 unsupported 或没有计时不能证明芯片实际耗电。`pcm` 记录各播放子流。依据 `nixos/hardware/audio/ucm2/Xiaomi/sheng/HiFi.conf:57–81,85–132`，内置扬声器用 PCM 0、耳机用 PCM 1。多卡存在多个 PCM 0 时停止。脚本会先输出现场再检查 PCM，失败时保留 XRUN 等信息。**任何命令非零退出都停止该轮，不要追加覆盖失败样本。**
+离线复现用 `sample A start --root DIR`。快照须包含 `sys/`、`proc/`、`clocks`（采样当时的 CLOCK_BOOTTIME 与 CLOCK_MONOTONIC 秒数，以空格分隔），以及采集端在六个已核实的 DT 节点独立枚举属性后保存的 `standby.json`。A 组清单格式如下，B 组对应六项均为 `true`。无法确认时停止，禁止依据预期组别或残缺副本反填。根目录不能是链接，内部只接受指向快照内的相对链接，包括驱动和声卡的 DT 链接。
+
+```json
+{"BLH":false,"BLL":false,"BRL":false,"TRL":false,"TLH":false,"TLL":false}
+```
+
+`amps` 逐颗记录属性存在性、runtime 状态和累计暂停毫秒数。判定属性缺失时复核父目录，采样结束再比对六组设备、驱动和 DT 目录身份、前缀、地址与属性。两次检查间的瞬时变化仍可能漏检。B 显示 unsupported 或没有计时不能证明芯片实际耗电。
+
+依据 `04-suspend-hw.txt:25–26`、板级 DTS:210–215 和 `nixos/hardware/audio/ucm2/Xiaomi/sheng/HiFi.conf:57–81,85–132`，扬声器用板载 PCM 0，耳机用 PCM 1。脚本核对 `proc/asound/cardN/id` 与 `sys/class/sound/cardN/id` 均为 `XiaomiPad6SPro`，其 `device/of_node` 必须指向同一 `sys/firmware/devicetree/base/sound`，并检查 `qcom,sm8550-sndcard` 与 `Xiaomi-Pad6SPro`。`board` 保存卡号和标识，`pcm` 保留各播放子流。缺板载 `pcm0p/sub0`、PCM 0 属于其他卡、跨启动卡号变化均停止。脚本会先输出现场再检查 PCM，失败时保留 XRUN 等信息。**任何命令非零退出都停止该轮，不要追加覆盖失败样本。**
 
 从仓库根目录设置一次路径，以下示例按 A1 命名。每一行都须在对应阶段手动执行，不能连续粘贴运行。
 

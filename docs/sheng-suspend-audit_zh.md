@@ -22,9 +22,11 @@
 
 2026-12-20 的 `04-suspend-hw.txt:316` 在启动约 6.7 秒记录 `autovt@tty1.service` 的 `File exists`。当时系统仍在启动，单看这条记录无法确定运行的 profile，也没有挂起入口。锁定的 Nixpkgs 中 `services/ttys/getty.nix:153–170` 与 `kmscon.nix:190–201` 提供模板别名。minimal 抑制 getty 模板，由 kmsconvt 提供 autovt，getty.target 同时 Wants 别名和具体实例。GNOME 关闭 kmscon，由 getty 提供别名，display-manager 与 autovt@tty1 冲突。
 
-`nixos/modules/sheng-boot-animation.nix` 原来只屏蔽 tty1、tty2 上的具体服务，别名仍可经模板解析到同名实例。现在同时屏蔽这两个 autovt 实例，保留 tty3 控制台及其他 VT。运行 `scripts/test-sheng-console-vt.sh` 求值三个配置并在隔离的单元目录执行 `systemd-analyze verify`。指定 `SYSTEMD_ANALYZE` 为 260.1 可执行文件时还会要求 minimal 旧布局复现原错。弱依赖失败可能返回成功，测试检查事务日志和 tty3 作业。
+`nixos/modules/sheng-boot-animation.nix` 原来只屏蔽 tty1、tty2 上的具体服务，别名仍可经模板解析到同名实例。现在同时屏蔽这两个 autovt 实例，保留 tty3 控制台及其他 VT。运行 `scripts/test-sheng-console-vt.sh` 求值三个配置，核对历史内核派生、掩码、模板和启用单元的显式排序图。测试按目标 system-units 派生的清单，在临时目录以锁定 Nixpkgs 的宿主机 systemd 260.1 单元和目标控制台相关 Nix 单元、drop-in、别名重建事务。需要本地缓存相应 systemd 和同版 dbus.socket。先在 minimal 旧布局复现冲突，再验证 getty、图形或多用户目标、rescue 和 emergency。正向检查要求 verify 无 warning 及以上输出、无排序环，另有错误选项和排序环反例。被屏蔽的弱依赖可出现调试信息。
 
-后续只需更新配套 rootfs 或系统世代。冷启动检查 `journalctl -b -g 'autovt|kmsconvt|getty'`、`systemctl show -p LoadState autovt@tty{1,2,3}.service`，期望前两者 masked，第三个 loaded，无上述加载冲突。实测登录界面及切换 tty3，异常时退回上一完整系统世代。
+只有独立测试事务显式 Wants tty3 和 logind。冷启动事务没有这个额外请求。串口由 getty 生成器通过受控 credential 生成，宿主机 PID 1 环境不可读的提示单列。以上均未启动目标系统，不能证明内核控制台枚举、logind 按需创建实例或实际登录成功。
+
+原掩码修复只需更新配套 rootfs 或系统世代。冷启动检查 `journalctl -b -g 'autovt|kmsconvt|getty|ordering cycle'`、`systemctl show -p LoadState autovt@tty{1,2,3}.service`，期望前两者 masked，第三个 loaded，无加载冲突。minimal 分开验收 tty3 诊断文字、首次登录提示、切走切回后登录。GNOME 核对图形登录和 VT 切回。串口分别核对启动输出和登录提示。异常时退回上一完整系统世代。
 
 ## 分阶段取证
 
