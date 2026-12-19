@@ -1,6 +1,6 @@
 # sheng 三系统交接与独立根存储
 
-适用 Xiaomi Pad 6S Pro 12.4（SM8550）。基线为 `sheng@15c3d7b`。据设备验收记录，
+适用 Xiaomi Pad 6S Pro 12.4（SM8550）。双系统集成基线为 `596b08b`。据设备验收记录，
 `d68794e` 的空探针已通过活树诊断，显式选择 UniXNU 后经 B 槽 U-Boot → BootShim
 点亮 Mu-Silicium / UniXNU 界面。2026-12-20 的 `UXFDT.TXT` 记录了旧布局通过。
 **新增的非空 initrd 和调整过内存表的 FD 仅做过离线验证。** 208 MiB FAT32 验收卷
@@ -153,17 +153,19 @@ SEC 必然停机。`SHENG_VENDOR_HW=0` 的 `SimpleFbDxe` 从平台内存描述�
 
 ### 入口和可选探针
 
-本分支从 `feat/uboot-boot-ui@5dc6ae5` 引入独立的 `shengBootUi` 和主机测试，
-在独立的 Preview 上移植 `DotRedstone/exp-uboot-ui-entry@93ee8ff` 的一级入口、
-GENI SPI4、NT36532E 和 EFI AbsolutePointer。保留原有 Android A 直启、NixOS
-世代及社区 Linux 入口。未合并整条分支，未引入独立 Android shim、触控诊断
-命令、触控日志、安装服务或 BootOrder 修改。普通 U-Boot 和 fastboot 探针不启用
-这批触控补丁。只构建或只复制 EFI 文件无法更新 B 槽消费者。
+双系统基线提供标准 `shengBootUi`、Direct V4 和未绑定的 Preview。Direct 保留
+`run menucmd; run boot_linux; reset`，未绑定 Preview 使用 `sheng-uboot-ui-preview.env`。
+两者均不接受 UniXNU 目标。标准 EFI 不探测卷，原有 Android 配置检查、BLS 解析、
+充电绕过、触控 DMA 停机与维护入口沿用集成基线。
 
-`shengUbootAndroidDirectV4ProbeBootimg` 使用 `sheng_text_entry`，保留文本菜单，
-不加载图形应用，不接受 UniXNU 变量。仅 `shengUbootUiPreviewBootimg` 追加
-`sheng-uboot-ui-preview.env`。两者共享 ESP 与请求检查，文本版消费到遗留的
-UniXNU 请求时只清零并回退。**普通 Preview 构建不批准任何 FD**，本地绑定方法见第 4 节。
+三系统需要同时选择以下两层。单独安装一个 EFI 文件无法改变 B 槽消费者。
+
+* `shengUnixnuBootUi` 在构建副本应用 `0002-sheng-optional-efi.patch`，共用标准应用的
+  字体、编译器和测试。只有这个目标生成三系统预览。两个目标输出相同的安装路径，
+  不能同时覆盖安装。
+* 给 `shengUbootUiPreviewBootimg` 绑定 FD 摘要后，`sheng-uboot-unixnu.env` 在 Direct
+  上覆盖入口和请求处理，编入 `sheng_handoff`。不配置摘要时不编入该命令。
+  下述时序仅描述这组配套构建，不能用于未绑定 Preview。
 
 1. 正常启动时 `preboot` 先处理待办，`bootcmd=run sheng_boot_entry` 随后从同一
    `linux-boot` 读取 `/EFI/sheng/sheng-boot-ui.efi`。读前限制为 1 字节至 4 MiB，
@@ -176,7 +178,7 @@ UniXNU 请求时只清零并回退。**普通 Preview 构建不批准任何 FD**
    同目录 `UNIXNU-UEFI.sha256` 必须是 32 字节普通文件。否则显示
    `UniXNU (unavailable)`，确认只提示检查文件，不设置变量、不复位。
    **可选中不代表已通过固件校验**，EFI 无法得知固件内绑定的摘要。
-   必须有 NixOS BLS 和非空 `/SHENG/ANDROID.ENV` 才有完整的三项。
+   必须有 NixOS BLS 和通过 v1 格式检查的 `/SHENG/ANDROID.ENV` 才有完整的三项。
    有探针时按 NixOS、Android、UniXNU、其他 Linux 排列，多系统沿用分页视图。
    NixOS 多世代可展开，倒计时仍走原默认项。无探针时沿用原排序，恰好两项时
    保持曲面、计时器和按压反馈。触控另需可信的本机 `/SHENG/NVTFW.BIN`，
@@ -200,8 +202,8 @@ UniXNU 请求时只清零并回退。**普通 Preview 构建不批准任何 FD**
 5. 新一轮 `preboot` 的 `sheng_consume_next` 最多读取 256 字节，按字节匹配，
    不执行环境导入。完整读出的请求和确定超长的标记均先清空并回读为零，
    仅分发合法请求。读取失败不覆盖，清零或回读失败阻止本次分发和再次暂存。
-   除上述两个目标外接受显式 `sheng_next=boot-ui\n` 和 `sheng_next=unixnu-fdt\n`。
-   仅 Preview 有布局诊断命令，EFI 变量不能发起诊断，文本 Direct 清零后回退。
+   保留主线的 `touch-probe`、`touch-fw`，还接受显式 `sheng_next=boot-ui\n` 和 `sheng_next=unixnu-fdt\n`。
+   仅绑定版 Preview 有布局诊断命令，EFI 变量不能发起诊断，文本 Direct 清零后回退。
    `unixnu` 调用 `boot_unixnu_uefi`。它检查 `efi_init_obj_list()` 尚未执行
    （允许 `efi_init_early()`），在 EFI 取得 LMB 页之前检查 ABL 树与内存，
    限长读探针，校验长度、转换后 shim 摘要、卷头、编译期固定的完整 FD
@@ -347,17 +349,46 @@ EFI 可写句柄和文件系统发布条件，并限制 FAT 写目标和扇区�
    最后检查并扩回 ext4。遇到错位、文件损坏或 GPT 不一致，停止自动恢复，按已验证的
    离线镜像恢复受影响的 Linux 数据。任何回退都不得改写 userdata。
 
-### 从一级菜单直接进入 DarwinBoot 的最小改动
+### 可选的零等待 DarwinBoot
 
-直进仅针对已显式选中的一次 `unixnu` 请求。保持原 U-Boot 默认项、充电和维护分支，
-不向一级 EFI 写持久 BootOrder。以下仅为后续受控构建方案，验收卷不自动启动内核。
+默认验收保留 Mu 和 UniXNU 菜单。只在**独立构建副本**中显式选择以下两份补丁。
+`MU_COPY` 指向 `uefi-sheng-device@66421cb`，`UX_COPY` 指向 `UniXNU@e67a79e`，
+后者的 `package` 必须是 EDK `PACKAGES_PATH` 实际引用的目录。先应用第 4 节
+的载荷保留补丁 `0001`，在运行同节 `build` 命令之前执行以下步骤。
 
-| 阶段 | 已核对的本地实现 | 建议 |
-| --- | --- | --- |
-| Mu BDS | `SiliciumPkg.dsc.inc` 的 `PcdPlatformBootTimeOut` 为 3，编译后 BdsDxe 的 AutoGen 值相符。`BdsEntry.c:BdsWait` 读取该值。`UniXNUDxe` 将 FV 应用排在 Mu 自身 BootOrder 首位 | 先保留。若实测确实等待，在 sheng 专用 DSC 构建副本将有效 PCD 设为 0，检查 AutoGen、运行时变量、优先启动键和 BootNext 顺序。保留可恢复的原 FD |
-| 配置来源 | `UniXNULib/Main.c` 先连接控制器，`Config.c:1530–1591` 先试应用卷再枚举其他 SimpleFileSystem。无配置可进入内建菜单（超时 10 秒、可枚举其他加载器） | 确保只有 RAM 卷有 `EFI/UniXNU/unixnu.toml`。设备验收须确认来源，不能仅凭出现菜单判定。自动模式应在来源不符或解析报错时停在人工选择 |
-| 配置生成 | `UniXNU@e67a79e/scripts/unixnu/payload.py:223–246` 从设备的 `[payload]` 生成 `[boot]`，缺省 3 秒，`default = "xnu"`。sheng 的 `loader = "firmware"` 对应 FV 中的 DarwinBoot | 在独立 profile 副本把 `payload.timeout` 设为整数 0，重打卷并重新绑定。核对卷内唯一默认项 `id = "xnu"`、`type = "xnu"`、`path = "Payloads/kernel.macho"`、无确认要求和 `kits.autoload = false`。去掉安装、重置数据与持久化入口，不再链载另一个 EFI |
-| 渲染及失败 | `UniXNULib/Menu.c:114–155` 先绘制再判断零超时。负值在有输入时等候，无输入改用 `fallback_timeout`。`Main.c:121–169` 出错后禁用常规倒计时，无输入仍可走回退计时 | 零超时能免确认，仍可能闪屏。若需完全跳过二级绘制，只在临时固件补丁中让第一次有效默认 XNU 选择早于 `UniXNUUiDrawFrame`，保留正常驱动连接、策略检查和 `UniXNUBootEntry`。按键、确认、未知配置或一次失败即退回界面，无输入也禁止自动重试失败项 |
+```sh
+(
+  set -eu
+  patches="$PWD/nixos/patches/unixnu"
+  mu="$patches/0003-sheng-bds-zero.patch"
+  ux="$patches/0004-sheng-direct-xnu.patch"
+  git -C "$MU_COPY" apply --check "$mu"
+  git -C "$UX_COPY" apply --check "$ux"
+  git -C "$MU_COPY" apply "$mu"
+  git -C "$UX_COPY" apply "$ux"
+)
+```
+
+`0003` 只为 `DEVICE_MODEL=sheng` 将 `PcdPlatformBootTimeOut` 从 3 调到 0。
+核验干净 DEBUG 构建中 BdsDxe 和 BootManagerLib 的 `DEBUG/AutoGen.h` 都定义
+`_PCD_VALUE_PcdPlatformBootTimeOut` 为 0，并核对 `FV/Guid.xref`。BootNext、热键、
+运行时变量和设备初始化仍可能影响时序。这里的零秒仅指软件倒计时。
+
+`0004` 仅对 FV 启动选项的 `UniXNUHostFirmware` 尝试直进。普通应用保持原有首次菜单。
+`Main.c` 保留连接与配置流程，在 `UniXNUUiInit` 之前检查以下条件。
+
+* 无已就绪的控制台按键、配置或 kext 错误，无附加驱动和已加载 kit。
+* 配置卷的设备路径精确匹配 `UniXNURamDiskDxe` 的单个硬件 Vendor 节点及结束节点。
+  默认项同卷，`id/type` 均为 `xnu`，路径为 `\EFI\UniXNU\Payloads\kernel.macho`，
+  无确认提示、无 `sheng-data-reset` 参数。仍需独立审批整卷，设备路径不能认证来源。
+* 只调用原 `UniXNUBootEntry` 一次，经 XNU loader protocol 交给 DarwinBoot。
+  不符合条件或调用返回时回到人工菜单，禁用无输入回退计时。定时器与等待失败返回
+  错误，不把默认项当作输入。无输入设备时需通过硬件重启恢复。
+
+上游 `Menu.c` 在检查零超时之前已经绘制界面，仅改 TOML 仍可能闪屏。此补丁不能保证
+屏幕无固件日志。`Config.c` 可枚举其他文件系统，注入驱动和 ACPI 发生在直进判定之前。
+须先审计所有可发现配置和写入者，不能用自动模式做首次验收。
+切回菜单版需同时恢复其 FD、绑定版 `boot_b` 和配套卷。
 
 DarwinBoot 消费的是 UniXNU 提交的内核、ADT、参数与可选数据盘。配置中的
 `initrd = "Payloads/scratch-data.img"` 指卷内数据盘，不能把外层 FAT32 卷传作该数据盘。
@@ -366,11 +397,9 @@ U-Boot 绑定卷的摘要并不能约束 Mu 从其他卷选择配置，也不能
 
 ## 4. 离线复验
 
-依赖已缓存的 flake 输入、工具链和 Inter 4.1。EFI 使用 Pillow 按字体族与样式加载
-字形。宿主机若只有已安装的同版 Inter，可先用
-`nix store add --mode flat --name Inter.ttc "$INTER_TTC"` 导入单个文件。
-Nix 按 `sheng-boot-ui.nix` 中固定的 SHA-256 匹配，其他内容不会满足该依赖。
-默认输出只含 EFI 与清单，独立的 `preview` 输出为四张原生分辨率 PNG。
+依赖已缓存的 flake 输入、工具链和锁定 nixpkgs 的 Inter、Pillow、fontTools。
+默认 `shengBootUi` 仅交付 EFI 与清单。显式选择 `shengUnixnuBootUi` 后，独立的
+`preview` 输出为四张 3048×2032 PNG。
 
 ```sh
 work=$(mktemp -d)
@@ -378,7 +407,7 @@ nix build --offline ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4Probe
   --no-write-lock-file -o "$work/direct.img"
 nix build --offline ./nixos#packages.x86_64-linux.shengUbootUiPreviewBootimg \
   --no-write-lock-file -o "$work/preview.img"
-nix build --offline './nixos#packages.x86_64-linux.shengBootUi^*' \
+nix build --offline './nixos#packages.x86_64-linux.shengUnixnuBootUi^*' \
   --no-write-lock-file -o "$work/ui"
 (cd "$work/ui" && sha256sum -c manifest.sha256)
 ls "$work/ui-preview"
@@ -400,8 +429,8 @@ clang --target=aarch64-none-elf -c -DREQUIRES_KERNEL_HEADER=1 \
   "$UEFI_SHENG/BootShim/BootShim.S" -o "$work/shim.o"
 llvm-objcopy -O binary "$work/shim.o" "$work/shim.bin"
 scripts/build-unixnu-sandbox.sh "$U_BOOT" "$work/sandbox"
-python3 scripts/test-unixnu-uboot.py "$work/preview.img" "$work/sandbox/u-boot" \
-  "$work/shim.bin" --direct "$work/direct.img"
+scripts/build-sheng-uboot-sandbox.sh "$U_BOOT" "$work/standard-sandbox"
+python3 scripts/test-sheng-unixnu-preflight.py
 ```
 
 宿主机 Nix 编译器若未自动发现 OpenSSL，可为 sandbox 构建设置
@@ -412,8 +441,7 @@ python3 scripts/test-unixnu-uboot.py "$work/preview.img" "$work/sandbox/u-boot" 
 和 `--direct`。省略载荷参数会复用第一份 Preview 的环境，不能证明已抽取两版命令。
 V4 仅提供编译后的环境命令。实际运行的是用相同 C 源码、合成 FD 和测试卷单独编译的
 主机程序。另核验交叉产物的绑定值、未绑定版本和转换后的完整卷。
-交付时保留 `out/unixnu-wave3/sandbox64.log` 中的命令实参、各输入摘要、逐例退出码、
-诊断与 FDT 记录，外层命令退出码和交付包映射见同目录报告。
+完整 CI 日志中保留命令实参、各输入摘要、逐例退出码、诊断与 FDT 记录。
 
 三组都执行同版 ARM64 定位函数和 sandbox 的真实 `booti` 流程，最终进入内核的动作
 由 sandbox 返回。逐字节比对源树，读取最终 `/chosen` 的属性，核对空 bootargs、
@@ -665,7 +693,7 @@ Preview 在 preboot 清零并复核请求，使用与真实跳转相同的 `insp
    才能进入本阶段。无法确认时保留诊断结果并停止。
 2. 未托管实验 ESP 仅将 `esp/EFI/sheng/sheng-boot-ui.efi` 放到原 ESP 同路径。
    若已由第 6 节候选工具托管，先执行 `sudo sheng-efi status`，有中断或漂移先恢复。
-   用 `sudo sheng-efi install-optional "$UI_PACKAGE"` 安装同版 `shengBootUi` 的完整
+   用 `sudo sheng-efi install-optional "$UI_PACKAGE"` 安装同版 `shengUnixnuBootUi` 的完整
    默认输出（含 `manifest.sha256`），再查 `status`。不把增量目录当作应用包。
    两种方式均须回读核对 EFI，确认双系统曲面、NixOS 默认项、Android 入口、充电和按键维护。
 3. 在已核实的同一 ESP 上先只放入本次核验的
@@ -698,105 +726,88 @@ DarwinBoot 的连续内存分配。设备 `board.toml` 的 `payload.adt.owned_me
 须核对最终 ADT、申请前最大连续 ConventionalMemory、对齐后选址及 AllocatePages
 结果。跳转前 LMB、读卷菜单和离线回放都不能代替这两项实测。
 
-## 6. 在集成候选上叠加 UniXNU
+## 6. 上游产物预检与集成回归
 
-### 固定提交的冲突清单
+### 真实包的准入条件
 
-以 `sheng@15c3d7b` 为共同祖先，集成端 `3c61b05` 改动 46 个路径，实验端
-`108b872` 改动 41 个。**重叠 28 个，直接合并冲突 20 个**（内容 4，同名新增 16）。
-固定实验端，对照 `c2c2428` 的 21 个冲突，交集不变、无新增冲突。
-`275e267` 使 `E/src/sheng_input.c` 与实验端一致，减少 1 个冲突。
-早期 `c2c2428 × bcae1c1` 的 19 项还未计入后来拆分的 Preview 环境。
-
-用临时对象目录复核，避免写入共享对象库。预期返回码 1，首行是临时树，
-其后到空行是冲突路径。以下为两端最终树的三方合并，逐提交重放的停顿次数另计。
-基点变化或主线压缩合并后须重新统计。
+仅处理本地普通文件。输入为 `UniXNU-sheng@965460a` 配合 `UniXNU@e67a79e`
+的输出根目录，至少有 `boot/boot.img`、`payload/payload.img`、
+`package.manifest.json`。在独立渠道取得 FD、整卷及可选 manifest 的核准 SHA-256。
+不要从待验卷生成自己的批准值。宿主需要 Python 3.11+、dtc、fdtget、mtools、
+dosfstools。指定包外的新目录，工具不访问设备、不挂载卷，也不生成启动请求。
 
 ```sh
-python3 -B - <<'PY'
-import os, subprocess as sp, tempfile
-def git(*args):
-    return sp.check_output(["git", *args], text=True).strip()
-with tempfile.TemporaryDirectory() as tmp:
-    os.environ["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = git("rev-parse", "--path-format=absolute", "--git-path", "objects")
-    os.environ["GIT_OBJECT_DIRECTORY"] = tmp
-    for candidate in ("c2c2428", "3c61b05"):
-        base = git("merge-base", candidate, "108b872")
-        a, b = (set(git("diff", "--name-only", base, rev).splitlines()) for rev in (candidate, "108b872"))
-        result = sp.run(["git", "merge-tree", "--write-tree", "--name-only", candidate, "108b872"],
-                        stdout=sp.PIPE, text=True, check=False)
-        if result.returncode != 1:
-            raise SystemExit("合并结果已变化，请检查基点和诊断")
-        paths = result.stdout.split("\n\n", 1)[0].splitlines()[1:]
-        print(base, candidate, len(a), len(b), len(a & b), len(paths))
-        print(*paths, sep="\n")
-PY
+python3 scripts/sheng-unixnu-preflight.py "$PACKAGE" "$work/checked" \
+  --fd-sha256 "$SHENG_FD_SHA256" --initrd-sha256 "$SHENG_INITRD_SHA256" \
+  --manifest-sha256 "$MANIFEST_SHA256" --esp-free-mib 327 --gpt-used 31 --gpt-entries 32
+(cd "$work/checked" && sha256sum --strict -c SHA256SUMS)
+jq '.status, .uboot_override, .esp, .volume' "$work/checked/deployment.json"
 ```
 
-表内花括号分别展开为实际文件名。`P` 表示 `nixos/packages/`，
-`E` 表示 `nixos/packages/sheng-efi-apps/`，
-`U` 表示 `nixos/patches/u-boot/sheng-baseline/`。
+* `pipeline.py` 的 `outputs` 按文件名记录字节数和摘要。上游可能在写卷时修补内核，
+  因此只有同时提供 `kernel/kernel.macho` 才检查独立原件的记录。卷内文件另行散列。
+  核验 sheng v0、BootShim、FV、DTB 和完整 SEC 描述符序列，原版大堆 FD 硬拒绝。
+  有内嵌 ramdisk 时须与外部卷一致，空 ramdisk 使用外部卷。
+* 只接受 176 或 208 MiB 的裸 FAT32。核验 BPB、`fsck.fat -n`、固件 loader、默认
+  xnu 项、参数长度、ARM64 Mach-O 头、ADT 及配置引用的数据盘。`mformat` 可写一个
+  LBA 0 起始、长度按柱面进位的同卷兼容项，不接受分区偏移、额外表项或 GPT。
+  这些检查无法验证 ADT 语义、全部内核段、信任缓存或上游软件的写入行为。
+* 2026-12-20 的 sda31 为 4096 B LBA 63745024–64006911，分区 1023 MiB，
+  文件系统约 1021 MiB。sda 使用 31/32 项，本方案使用现有 ESP，消耗 0 项，
+  保留 sda32。即使表已满也不需新增分区，但布局变化必须重新核对。工具只计算
+  输入快照，不独立验证活 GPT。上机前仍须由设备侧核验两份 GPT、唯一 ESP 及当前可用空间。
+* 预算将三个文件分别按 64 KiB 进位，再留 4 MiB EFI 和 1 MiB 目录空间，不抵扣旧文件。
+  176/208 MiB 分别需要 184.125/216.125 MiB。剩余 327 MiB 时分别余 142.875/110.875 MiB，
+  清理旧 7.1.8 后若达到 700 MiB 则余 515.875/483.875 MiB。没有自动清理步骤。
+* `deployment.json` 记录绑定三元组、布局、卷内核和 ADT 摘要及预算。
+  `esp/SHENG/` 仅含转换镜像、32 字节摘要和载荷。独立审批后按第 4 节的
+  `uboot_override` 对应参数另构建绑定版 V4，配套 EFI 单独安装。
+  `HOLD_FOR_STORAGE_REVIEW` 仅表示可进入存储审查，不能据此启动。
+  重点核查 `native-ufs-root`、`sheng-data-persist`、安装/重置项和第 3 节的驱动写入路径。
+  禁止混用菜单测试卷的 V4，也不要把上游 `boot.img` 刷到 B 槽。
 
-| 类型 | 路径 | 文件数 |
-| --- | --- | ---: |
-| 内容冲突 | `nixos/flake.nix` | 1 |
-| 内容冲突 | `P/sheng-uboot-{android-bootimg.nix,android-direct-v4-bootimg.nix,android-direct.env}` | 3 |
-| 同名新增 | `P/sheng-uboot-ui-preview.env` | 1 |
-| 同名新增 | `P/{mk-sheng-efi-app.nix,sheng-boot-ui.nix}` | 2 |
-| 同名新增 | `E/include/{sheng_bls,sheng_ui}.h`、`E/src/{sheng_bls,sheng_boot_ui,sheng_ui}.c` | 5 |
-| 同名新增 | `E/tools/{build_ui_assets.py,preview_boot_ui.c,test_bls_catalog.c,test_boot_ui.c}` | 4 |
-| 同名新增 | `U/common/{0008-geni-se-enable-ahb-clocks-before-probe,0009-spi-qcom-geni-fifo-driver}.patch` | 2 |
-| 同名新增 | `U/sm8550/0006-sm8550-qup1-se4-clock-pinctrl.patch`、`U/sheng/0012-sheng-nt36532e-efi-touch.patch` | 2 |
+### S3 连续内存水位
 
-其余 8 个重叠路径中，`README.md`、`README_zh.md` 自动合并，仍需校对入口和验收范围。
-`E/include/{efi_min,sheng_boot,sheng_gfx,sheng_input}.h` 与
-`E/src/{sheng_gfx,sheng_input}.c` 两端逐字节一致。
+在设备侧另行授权的诊断构建中，用预留的固定缓冲区记录下列三个时点，避免在获取
+内存表和申请之间临时分配日志。保留串口或内存记录，不新增磁盘写入。
 
-### 最小移植顺序
+1. SEC 建 HOB 前后记录具名 `DXE Heap` 的起止地址、已用及最低剩余字节。
+   载荷版只有 82 MiB。`UXFDT.TXT` 只能证明交接前的布局，无法测量 DXE 峰值。
+2. `ShengBootMemoryDxe:AddMemory` 前后对照 `SHENGMEM` 日志和按实际 stride 遍历的
+   UEFI 内存表。它只补 4 GiB 以下的 GCD 空洞，最小片段 16 MiB、最多补 1 GiB。
+   高 bank `[0x8c0000000,0xa00000000)` 来自 MemoryMapLib，标称 5120 MiB，
+   最高 1 GiB 尚待硬件验证。既不能把 U-Boot LMB 原样扣除，也不能假定已全部释放。
+3. `DarwinBoot.c:AllocateWindow` 获取最新表后，记录 ADT `darwinboot-memory-size`、
+   `WindowSize` 和 `Kernel->Base`。板级请求 `0x130000000` 即 4864 MiB，
+   仅缺省时回落 256 MiB。按 `RunEnd` 只拼接物理相邻的 `EfiConventionalMemory`，
+   逐段计算 `candidate = align_up(start, 2 MiB) + (Kernel->Base & 0x1fffff)`。
+   检查回绕、页对齐及 `end - candidate`，记录最大原始段、最大可用段、候选地址、
+   页数与 `AllocatePages(AllocateAddress, EfiLoaderCode, …)` 返回值。名义余量
+   256 MiB，碎片和对齐都可使申请失败。申请失败、越界或最高段未经验证时停止，
+   不缩小 ADT 请求掩盖问题。菜单测试卷无法验证这一步。
 
-1. **先落候选。** 以已包含 `3c61b05` 的主线为底，保留 `ae71ef2` 的可信清单、
-   事务锁与中断恢复，`e8c3e33` 的维护键优先级和同盘读取，以及 `275e267` 的
-   世代、超时和标题保护。以上修复已在候选源码中，尚未在组合镜像上验证。
-   上表只对固定提交有效。按下列接口取实验分支最新版本，保留第 1、2 节的
-   ABL 布局检查、UFS 短表、槽位例外及同盘诊断日志，避免整批重放旧 EFI 和触控栈。
-2. **接入校验器和构建参数。** 先带入 `scripts/` 下的转换器、沙盒构建器和
-   三个 UniXNU 测试。四份冲突补丁均取候选版，保留候选的
-   `U/sheng/0011-sheng-spi4-touch-probe.patch` 和配套 0012，舍弃实验端异名的
-   `0011-sheng-spi4-touch-dts.patch`，避免重复应用 DTS。合入实验端 0010 的属性、
-   删除结果和目标白名单。仅在 `androidDirectProbe` 下接入 0013、`P/sheng-uboot-esp.{c,h}`
-   和 `P/sheng-uboot-handoff.c`，编入 `sheng_esp.o`、`sheng_handoff.o`。
-   保留按键、哈希校验、`CONFIG_CMD_ENV_EXISTS` 和 FAT 扇区转换检查。
-   沿候选 flake → V4 包装 → 内层 `directProbe.override` 传递 `unixnuFdSha256`，
-   仅 Preview 接受绑定，空值拒绝跳转。保留两个架构的包、checks 和原 fastboot 行为。
-3. **先合共享 Direct 环境。** 保留候选 `P/sheng-uboot-android-direct.env:15–37`
-   的充电优先和提前锁存音量减，松键或 ESP 选择失败仍可维护。用
-   `sheng_handoff select/esp` 的唯一 GPT 与会话身份校验替换首个同名命中。
-   保留候选 39–48、211–217 行的 Android 配置限长和 `sheng_load_efi` 完整读取，
-   在读前复核 ESP。UI、充电、固定回退和显式恢复均须走 1 字节至 4 MiB 的检查。
-   用实验端 `pending/decode/encode`、`sheng_stage_next` 和 `sheng_owned_next`
-   统一消费与暂存，撤销前核对归属。保留候选 `touch-fw`、`touch-probe` 时，
-   在 C 解码器补齐两种精确 LF 请求，维护模式禁止诊断及日志。检查 0011 的日志
-   与 0012 的固件查找函数，校验失败不得自行重扫同名分区。诊断日志另计写入范围。
-4. **再合 Preview 覆盖层。** 候选 `P/sheng-uboot-android-bootimg.nix:83–96`
-   用 awk 移除同名变量再追加覆盖层。共享 `preboot` 和请求处理只定义一次。
-   仅 Preview 增加 `unixnu_fdt`、`unixnu_load`、`boot_unixnu_uefi`。统一使用一套入口状态，
-   保留候选静默启动、UI 缺失时的正常回退和 `bootmenu_4`。已消费的探针校验失败
-   只走一次同盘固定加载器，忽略返回目标。禁止在 `fallback` 或 `stop` 之后执行
-   候选 `P/sheng-uboot-ui-preview.env:16` 末尾无条件的 `run boot_linux`。
-   同步调整内层和 V4 的字符串断言，检查最终环境每个键只有一个定义。
-5. **最后叠加 EFI 菜单。** 在候选 `sheng_bls.c` 保留重复 architecture 和
-   linux/efi 指令拒绝、八行 `android_profile_valid`，复用一份 `open_regular_file`
-   探测同盘 bin 和摘要。保留候选 `sheng_boot_ui.c` 的变量删除错误、文件名长度、
-   已有超时策略和清理结果处理。仅增加 `unixnu_present`、`unixnu_ready` 对应的发现与禁用逻辑、
-   `boot_systems` 容量、分页第三项及非嵌套的六字节交接。保留独立探针、Android
-   垫片与 `efi_util`。打包器 `extraOutputs` 默认空，仅 UI 增加 preview。保留
-   `--debian-android` 长标题检查，叠加 `--unixnu` 与双系统像素基准。
-6. **复验后再配套交付。** 同时构建 Direct V4、未绑定和绑定的 Preview V4、
-   `shengEfiProbe`、`shengAndroidAEfi`、`shengBootUi` 及
-   `checks.x86_64-linux.shengEfiUpdate`。重跑第 4 节和 `bash scripts/test-sheng-efi.sh`。
-   先在候选原版分别运行 `scripts/test-sheng-uboot-ui-entry.py` 的 Direct 与 Preview，
-   再适配到带校验器的沙盒，与 `scripts/test-unixnu-uboot.py` 一起回归。
-   候选脚本 154–162 行默认创建两个同名 ESP，正常用例要改为唯一目标，保留双盘
-   同名作为拒绝写入的负例。同步调整 86–90 行暂存与复位替身，覆盖提前松键、
-   保留待办、诊断和失败后禁止二次分发。实验分支的结果不覆盖组合镜像。
-   完成配套校验前不进入第 5 节设备验收或根存储阶段。
+### 分层与复验
+
+`596b08b` 已作为合并父提交保留，无需重放旧冲突清单。先用
+`git merge-base --is-ancestor 596b08b HEAD` 确认祖先关系。仅当目标分支当前提交也是
+本分支祖先时才可快进。保持 ESP 校验器、workflow 的 ESP 源码触发、
+`autovt@tty1` 屏蔽和标准 sandbox 的七项分区设置与该基线一致。
+在第 4 节生成两种绑定镜像、标准镜像和两套沙盒后执行以下命令。
+
+```sh
+export SHENG_UNIXNU_UFS="$SHENG_UFS"
+export SHENG_UBOOT_SANDBOX="$work/standard-sandbox/u-boot"
+export SHENG_UBOOT_DIRECT_IMG="$work/direct.img" SHENG_UBOOT_PREVIEW_IMG="$work/preview.img"
+export SHENG_UNIXNU_SANDBOX="$work/sandbox/u-boot" SHENG_UNIXNU_SHIM="$work/shim.bin"
+export SHENG_UNIXNU_PROBE_IMG="$work/boot_b.img" SHENG_UNIXNU_PAYLOAD_IMG="$work/boot-rd.img"
+scripts/sheng-local-ci.sh --quick
+scripts/sheng-local-ci.sh
+nix flake check --offline ./nixos --no-build --all-systems --no-write-lock-file
+nix eval --offline --no-write-lock-file --json ./nixos#nixosConfigurations \
+  --apply 'systems: builtins.mapAttrs (_: s: s.config.mobile.boot.stage-1.kernel.package.drvPath) systems'
+```
+
+Quick 延后两组沙盒。Full 分别执行 Direct、未绑定 Preview 和绑定版交接。缺少
+`SHENG_UNIXNU_UFS` 或 `SHENG_UNIXNU_SANDBOX` 时对应的可选回归会标为 EXCLUDE，
+不能用作三系统签收。比较 `596b08b` 的三个内核 drvPath 和默认 EFI，比较
+`683ca9c` 的四张 PNG。显式三系统 EFI 包含主线目录解析和超时修复，应另记摘要。
