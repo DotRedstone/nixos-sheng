@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+# 只用合成目录和 JSONL。每次 sample 均显式传递 --root。
+set -euo pipefail
+cd "$(dirname "$0")"
+bash -n sheng-audio-standby-ab.sh
+exec python3 -I -B - <<'PY'
+import json
+from pathlib import Path
+from subprocess import run
+from tempfile import TemporaryDirectory
+
+tmp = TemporaryDirectory()
+root = Path(tmp.name)
+bat = root / "sys/class/power_supply/qcom-battmgr-bat"
+pcm = root / "proc/asound/card0"
+speaker = pcm / "pcm0p/sub0/status"
+headphones = pcm / "pcm1p/sub0/status"
+boot = root / "proc/sys/kernel/random/boot_id"
+driver = root / "drivers/cs35l43"
+driver.mkdir(parents=True)
+
+
+def put(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(str(data))
+
+
+def call(*args, fail=False):
+    result = run(["./sheng-audio-standby-ab.sh", *args], capture_output=True, text=True)
+    if result.returncode != int(fail) or "Traceback" in result.stderr:
+        raise AssertionError((args, result.stdout, result.stderr))
+    if result.stdout:
+        return json.loads(result.stdout)
+
+
+def sample(version="A", phase="start", **kw):
+    return call("sample", version, phase, "--root", root, **kw)
+
+
+def fixture(version, name, phase, t, charge, state="closed"):
+    put(boot, name)
+    put(root / "clocks", f"{t} {t-1}")
+    put(bat / "charge_counter", charge)
+    put(bat / "capacity", 70 if phase == "start" else 69)
+    put(speaker, state)
+    return sample(version, phase)
+
+
+def save(name, rows):
+    path = root / f"{name}.jsonl"
+    put(path, "".join(json.dumps(row) + "\n" for row in rows))
+    return path
+
+
+put(root / "sys/firmware/devicetree/base/compatible", "xiaomi,sheng\0qcom,sm8550\0")
+for key, value in dict(type="Battery", status="Discharging", current_now=-100000,
+                       voltage_now=3800000, temp=270).items():
+    put(bat / key, value)
+put(headphones, "closed")
+flags = []
+for i, key in enumerate(("TRL", "TLH", "TLL", "BLH", "BLL", "BRL")):
+    dev = root / f"sys/bus/i2c/devices/{i//3}-004{i%3}"
+    node = dev / "of_node"
+    put(node / "compatible", "cirrus,cs35l43\0")
+    put(node / "sound-name-prefix", key + "\0")
+    flags.append(node / "cirrus,low-pwr-mode-standby")
+    put(dev / "power/runtime_status", "suspended")
+    put(dev / "power/runtime_suspended_time", 1500)
+    (dev / "driver").symlink_to(driver)
+
+paths = []
+for name in ("A1", "B1", "B2", "A2"):
+    version = name[0]
+    for flag in flags:
+        if version == "B":
+            put(flag, "\0\0\0\0")  # 属性存在即选 B，即使值为 0
+        else:
+            flag.unlink(missing_ok=True)
+    dq = 25000 if version == "A" else 20000
+    rows = [fixture(version, name, "start", 10, -100),
+            fixture(version, name, "end", 910, -100-dq),
+            fixture(version, name, "playback", 920, -100-dq, "state: RUNNING\nowner_pid: 1"),
+            fixture(version, name, "recovery", 940, -100-dq)]
+    assert rows[0]["instant_mW_from_IV"] == 380 and rows[0]["power_now"] is None
+    paths.append(save(name, rows))
+
+assert call("window", paths[0])["mean_discharge_mA"] == 100
+summary = call("compare", *paths)
+assert [p["mean_discharge_mA"] for p in summary["B_minus_A"]] == [-20, -20]
+assert all(w["pcm_recovery"] == "running_then_closed" for w in summary["windows"])
+call("compare", *paths[:2])
+call("compare", *paths[:2][::-1], fail=True)
+call("compare", paths[0], paths[1], paths[1], paths[0], fail=True)
+a, b = rows[:2]
+for change in (dict(boot="other"), dict(mono=900), dict(t=8), dict(current_now=1),
+               dict(charge_counter=-100), dict(charge_counter=100), dict(phase="start"),
+               dict(status="Charging"), dict(variant="B"), dict(pcm={}), dict(t=float("nan"))):
+    call("window", save("bad", [a, dict(b, **change)]), fail=True)
+for change in (dict(temp=300), dict(capacity=74), dict(t=100, mono=99)):
+    call("compare", save("bad", [dict(a, **change), b]), paths[1], fail=True)
+coarse = call("window", save("coarse", [a, dict(b, charge_counter=None)]))
+assert coarse["mean_discharge_mA"] is None and coarse["soc_points_per_hour"] == 4
+assert coarse["pcm_recovery"] == "unobserved"
+put(bat / "power_now", 380000)
+(bat / "charge_counter").unlink()
+assert sample()["power_now"] == 380000
+for path, value in ((bat / "status", "Charging"), (bat / "current_now", "invalid"),
+                    (speaker, "state: RUNNING"), (node / "sound-name-prefix", "TLL\0"),
+                    (node / "compatible", "other\0"), (boot, "")):
+    old = path.read_text()
+    put(path, value)
+    sample(fail=True)
+    put(path, old)
+put(headphones, "state: RUNNING")
+sample(phase="playback", fail=True)
+put(headphones, "closed")
+put(speaker, "state: XRUN")
+assert "XRUN" in sample(phase="playback", fail=True)["pcm"].values()
+put(speaker, "closed")
+sample("B", fail=True)
+put(flags[0], "")
+sample(fail=True)
+flags[0].unlink()
+(dev / "driver").unlink()
+sample(fail=True)
+tmp.cleanup()
+print("sheng audio standby mock tests passed")
+PY

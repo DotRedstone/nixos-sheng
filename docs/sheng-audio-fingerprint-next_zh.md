@@ -22,89 +22,43 @@
 
 板级 DTS:118–119 选择 Xiaomi PMIC-GLINK。`drivers/power/supply/qcom_battmgr.c:432–469,901–935,1432–1462,1638,1711–1717` 注册 `qcom-battmgr-bat`，通过 GLINK 读取属性。Xiaomi 分支已对 FG1 + FG2 电流取反，**不要再按双电芯乘二或除二**。按 `Documentation/power/power_supply_class.rst:49–53,139–142`，电流、电压、电量、温度单位分别为 µA、µV、µAh、0.1 °C。计数器可以为负，只用差值。先确认断电状态为 Discharging、电流符号一致、计数器随放电单调变化。GLINK 读取也有开销，避免持续轮询。
 
-在本地 Bash 中定义下列函数。每次调用只采一份快照，输出一行 JSON。仅写本次自行指定的日志文件，建议在私有目录运行。需要 Python 3。采样前先用 `cat /sys/class/power_supply/qcom-battmgr-bat/uevent` 在本地确认节点，勿把原始设备信息提交到仓库。
+使用 [sheng-audio-standby-ab.sh](../scripts/sheng-audio-standby-ab.sh)（Bash、Python 3.9+）。`sample` 每次只读一次现场并向标准输出打印一行 JSON，操作者自行选择保存位置。脚本不播放、不改 mixer 或系统配置。优先在私有目录保存，样本含 boot ID。离线复现可用 `sample A start --root DIR`，该目录须含对应的 `sys/`、`proc/`（链接指向快照内部）和 `clocks`（同一次采样的 CLOCK_BOOTTIME、CLOCK_MONOTONIC 秒数，以空格分隔）。已有 JSONL 直接交给 `window` 或 `compare`，这两种模式不访问设备。
+
+`amps` 逐颗记录属性存在性、runtime 状态和累计暂停毫秒数。校验前缀、I²C 地址、绑定驱动和 A/B 标签。B 显示 unsupported 或没有计时不能证明芯片实际耗电。`pcm` 记录各播放子流。依据 `nixos/hardware/audio/ucm2/Xiaomi/sheng/HiFi.conf:57–81,85–132`，内置扬声器用 PCM 0、耳机用 PCM 1。多卡存在多个 PCM 0 时停止。脚本会先输出现场再检查 PCM，失败时保留 XRUN 等信息。**任何命令非零退出都停止该轮，不要追加覆盖失败样本。**
+
+从仓库根目录设置一次路径，以下示例按 A1 命名。每一行都须在对应阶段手动执行，不能连续粘贴运行。
 
 ```bash
 umask 077
-sheng_audio_snapshot() {
-  python3 - "$1" <<'PY'
-from pathlib import Path
-import json, sys, time
-
-def read(path):
-    try:
-        return path.read_text().strip()
-    except FileNotFoundError:
-        return None
-
-bat = Path("/sys/class/power_supply/qcom-battmgr-bat")
-if read(bat / "type") != "Battery" or read(bat / "status") != "Discharging":
-    raise SystemExit("电池未确认处于放电状态")
-amps = {}
-for dev in sorted(Path("/sys/bus/i2c/devices").glob("*-004[012]")):
-    node = dev / "of_node"
-    if read(node / "compatible") != "cirrus,cs35l43\0":
-        continue
-    key = (read(node / "sound-name-prefix") or "").rstrip("\0")
-    if not (dev / "driver").exists() or key in amps:
-        raise SystemExit("功放未绑定或名称重复")
-    amps[key] = [(node / "cirrus,low-pwr-mode-standby").exists(),
-                 read(dev / "power/runtime_status"),
-                 read(dev / "power/runtime_suspended_time")]
-if set(amps) != {"TRL", "TLH", "TLL", "BLH", "BLL", "BRL"}:
-    raise SystemExit("未识别完整六路功放")
-row = dict(label=sys.argv[1], boot=read(Path("/proc/sys/kernel/random/boot_id")),
-           amps=amps, t=time.clock_gettime(time.CLOCK_BOOTTIME), mono=time.monotonic())
-for name in ("charge_counter", "current_now", "voltage_now", "temp", "capacity"):
-    val = read(bat / name)
-    row[name] = None if val is None else int(val)
-print(json.dumps(row))
-PY
-}
+ab="$PWD/scripts/sheng-audio-standby-ab.sh"
+logs=$(mktemp -d "$HOME/sheng-audio.XXXXXXXX")
 ```
-
-确认六个数组第一项在 A 全为 false、B 全为 true。第二、三项分别是 runtime 状态和累计暂停毫秒数。B 显示 unsupported 或没有计时不能证明放大器实际耗电。未绑定、属性混杂、GLINK I/O 错误或电源切换应停止本轮。
 
 ### 每个候选的操作顺序
 
 1. 冷启动，待热状态平稳。检查 `wpctl status`、`cat /proc/asound/pcm` 与 `grep -H . /proc/asound/card*/pcm*p/sub*/status`。先记录未主动播放的对照，标注启动音是否已启动 DSP。每段测量前后用同样方法确认 PCM 已关闭。
 2. 在同一音频会话内确认输出设备及当前音量，使用已验证、音量较低的本地短语音文件，例如 `pw-play --volume=0.10 ./speaker-check.wav`。不要直接切 mixer、绕过保护或使用高电平扫频。记录左右声道、六个位置有无声音、爆音或异常发热。UCM 同时控制六路，双声道听感只能初筛，逐颗验收要有独立路由或固定位置近场测量。
-3. 退出播放器，确认 PCM 关闭，等候至少 10 秒跨过驱动的 3 秒门槛。保持同一画面，手动记录起点。示例 `sheng_audio_snapshot A1-start > A1.jsonl`。用外部时钟计时，建议固定 15 分钟。窗口内不操作设备、不接线、不运行采样任务。终点手动运行 `sheng_audio_snapshot A1-end >> A1.jsonl`。两端时间由样本记录。要测未播放窗口，按相同时长在第 1 步之后单独取样并另命名。
-4. 再播放同一文件一次。记录是否首播成功、首声截断、左右缺声、爆音。需要量化延迟时，用外部同一录像或录音记录触发与可听首声，固定音频文件的前导静音和测量距离。对照 `dmesg` 中本轮新增的 `cs35l43`、`MBOX_CMD_WAKEUP`、`PWRMGT_STS`、DSP 与 I²C 错误。不要清空内核日志。
-5. 首次 A/B 都正常后，独立冷启动按 B、A 反向复核，形成 A1、B1、B2、A2 四份记录，末轮回到基线。每份有独立文件名，人工逐轮确认。出现异常温升、异响、无声、复位、功放保护或读数异常立即中止，恢复原配对后核对六路。
+3. 退出播放器，确认 PCM 关闭，等候至少 10 秒跨过驱动的 3 秒门槛。保持同一画面，手动记录起点。示例 `"$ab" sample A start > "$logs/A1.jsonl"`。用外部时钟计时，建议固定 15 分钟。窗口内不操作设备、不接线、不运行采样任务。终点手动运行 `"$ab" sample A end >> "$logs/A1.jsonl"`。两端时间由样本记录。要测未播放窗口，按相同时长在第 1 步之后单独取样并另命名。
+4. 再播放同一文件一次。播放中执行 `"$ab" sample A playback >> "$logs/A1.jsonl"`，播放器退出、PCM 关闭后执行 `"$ab" sample A recovery >> "$logs/A1.jsonl"`。两行只验证 PCM 0 单独 RUNNING 再关闭，无法证明六路均出声。记录是否首播成功、首声截断、左右缺声、爆音。需要量化延迟时，用外部同一录像或录音记录触发与可听首声，固定音频文件的前导静音和测量距离。对照 `dmesg` 中本轮新增的 `cs35l43`、`MBOX_CMD_WAKEUP`、`PWRMGT_STS`、DSP 与 I²C 错误。不要清空内核日志。
+5. 首次 A/B 都正常后，独立冷启动按 B、A 反向复核，形成 A1、B1、B2、A2 四份记录，末轮回到基线。替换命令中的版本（A 或 B）和文件名，人工逐轮确认。每次重新设置路径并将上一轮 JSONL 保存在可跨冷启动保留的私有位置，离线核算前放入同一目录。出现异常温升、异响、无声、复位、功放保护或读数异常立即中止，恢复原配对后核对六路。
 
 ### 计算与判定
 
-先比较同一次启动的两个端点。下式假设放电时计数器递减。若平台实际方向相反，先通过稳定放电对照确认，再统一改方向并记录。勿对每段盲取绝对值来掩盖跳变。
+先比较同一次启动的两个端点。核算假设放电时计数器递减。若平台实际方向相反，先通过稳定放电对照确认，再统一改方向并记录。勿对每段盲取绝对值来掩盖跳变。
 
 ```bash
-python3 - A1.jsonl <<'PY'
-import json, sys
-with open(sys.argv[1]) as f:
-    a, b = [json.loads(line) for line in f if line.strip()]
-dt = b["t"] - a["t"]
-if (not a["boot"] or a["boot"] != b["boot"] or dt <= 0 or
-        abs(dt - (b["mono"] - a["mono"])) > 1):
-    raise SystemExit("时间无效、跨启动或疑似发生系统睡眠")
-modes = {v[0] for row in (a,b) for v in row["amps"].values()}
-if len(modes) != 1:
-    raise SystemExit("功放配置不一致")
-print("standby", modes.pop(), "seconds", round(dt, 1))
-for row in (a,b):
-    print(row["label"], "uA", row["current_now"], "uV", row["voltage_now"],
-          "temp_x10", row["temp"], "SOC%", row["capacity"])
-if None in (a["charge_counter"], b["charge_counter"]):
-    raise SystemExit("缺少电量计数，不能计算平均电流")
-dq = a["charge_counter"] - b["charge_counter"]
-if dq <= 0:
-    raise SystemExit("计数不动或方向异常，需核对量程与方向")
-print("mean_discharge_mA", round(3.6*dq/dt, 2))
-PY
+"$ab" window A1.jsonl
+"$ab" compare A1.jsonl B1.jsonl
+"$ab" compare A1.jsonl B1.jsonl B2.jsonl A2.jsonl
 ```
 
-- 若 900 秒减少 25 000 µAh，平均放电为 100 mA。端点瞬时电流是有符号值，除以 1000 得 mA。瞬时功率幅值约为 `|current_now × voltage_now| / 10^9` mW，只有确认电压代表相同电池口径时才使用。两次瞬时值的均值不能代替积分，USB 表读的是外部输入。
+每份文件只能有起止两行或完整四行。仅前两行计入功耗，后两行缺失时 `pcm_recovery=unobserved`。拒绝跨启动、时钟差超过 1 秒、充电、端点电流为零或变号、计数不降、SOC 上升或 PCM 状态不符。配对要求不同启动、起始 SOC 差 ≤3 个百分点、温差 ≤1 °C、时长差 ≤较短窗口的 5%。这是筛除明显干扰的实验约定。两端快照不能排除窗口内短时充电、后台播放等干扰。`B_minus_A` 按 B1−A1、B2−A2 输出，缺乏有效分辨率时相应差值为 `null`。
+
+- 平均放电为 `3.6 × (起点 µAh − 终点 µAh) / 秒数` mA。若 900 秒减少 25 000 µAh，结果为 100 mA。`power_now` 如有则保留原始 µW。端点瞬时电流是有符号值，除以 1000 得 mA。瞬时功率幅值约为 `|current_now × voltage_now| / 10^9` mW，只有确认电压代表相同电池口径时才使用。两次瞬时值的均值不能代替积分，USB 表读的是外部输入。
 - 若只有整数 SOC，可报告 `(起始百分数 − 结束百分数) × 3600 / 秒数` 个百分点/小时。单个百分点评价精度不足时只记“分辨率不足”，不以标称容量换算出小电流。计数器步长为 q µAh 时，单段预留两端合计 `2 × 3.6q / 秒数` mA 的保守量化误差。
 - 同时保留 `B1−A1`、`B2−A2` 及各自温差。负值表示 B 的整机平均放电较小。仅当两对方向一致、差值超过配对量化误差及同版重复波动，且恢复、温度、声音均无退化，才有理由继续验证。若 B 仅改善首声而更耗电，单列取舍。无差异或干扰未控制时保持 A。静置斜率不证明系统睡眠驻留或六颗芯片各自的电流。
+
+宿主机执行 `bash scripts/test-sheng-audio-standby-ab.sh`。合成数据覆盖 A/B、ABBA、负计数、缺计数降级、充电、时钟异常、温度偏差、功放缺失、属性混杂、错误输出与 XRUN。
 
 ## #49　给内核维护者的修复顺序
 
@@ -184,4 +138,4 @@ if (ret)
 | 唤醒与电源 | 分别由标准和私有接口开关，双方读回一致。对比未准备、已准备、取消后 IRQ 与 wakeup_sources，确认停用时不额外保持系统唤醒。真实唤醒需单独值守验收 |
 | 用户态 | 先验证无指、失指、取消、权限和服务退出，再用专用测试账户分别验收登记、正确和错误匹配、删除、锁屏。避免记录模板、原始生物信息及 TEE 数据 |
 
-两段采样与计算示例已通过 Bash 语法检查和模拟 sysfs 测试，覆盖两种模式的 100 mA 算例及跨启动、计数异常、意外睡眠、混合配置、充电、缺少功放等拒绝路径。本次在临时目录按归档源码试编了补丁一和补丁二的唤醒状态改动，使用 `125eb0c` 对应源码、ARM64、LLVM 和外部模块方式生成 `fpc1552.o`。这只验证编译接口，未验证链接、失败注入、并发生命周期、功耗或指纹功能。未修改内核源码仓库。实际候选异常时停止指纹服务与唤醒解锁实验，恢复不含该设备节点的原内核、DTB 和匹配 rootfs，保持原有登录方式。
+本次在临时目录按归档源码试编了补丁一和补丁二的唤醒状态改动，使用 `125eb0c` 对应源码、ARM64、LLVM 和外部模块方式生成 `fpc1552.o`。这只验证编译接口，未验证链接、失败注入、并发生命周期、功耗或指纹功能。未修改内核源码仓库。实际候选异常时停止指纹服务与唤醒解锁实验，恢复不含该设备节点的原内核、DTB 和匹配 rootfs，保持原有登录方式。
