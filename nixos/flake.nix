@@ -217,6 +217,9 @@
           buildUBoot = buildPkgs.pkgsCross.aarch64-multiplatform.buildUBoot;
           inherit shengUbootSrc;
         };
+      shengBootUiFor = buildSystem:
+        let buildPkgs = import nixpkgs { system = buildSystem; };
+        in buildPkgs.callPackage ./packages/sheng-boot-ui.nix { };
       homeManagerModule = {
         environment.systemPackages = [
           home-manager.packages.${system}.default
@@ -340,6 +343,7 @@
         # This probe instead uses the upstream Qualcomm U-Boot Android v0
         # layout to test ABL's container-address contract.
         shengUbootUpstreamFastbootProbeBootimg = pkgs.sheng-uboot-upstream-fastboot-probe-bootimg;
+        shengBootUi = shengBootUiFor system;
         # Immutable BLS payload for the dedicated linux-boot ESP. Building it
         # validates the files U-Boot reads but cannot write a device partition.
         shengUbootEfiEsp = pkgs.callPackage ./packages/sheng-uboot-efi-esp.nix {
@@ -373,6 +377,7 @@
       packages.x86_64-linux.shengUbootFastbootProbeBootimg = ubootFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootRawFastbootProbeBootimg = ubootRawFastbootProbeFor "x86_64-linux";
       packages.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
+      packages.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
 
       checks.x86_64-linux.rootfsImagePackaging = rootfsImagePackagingCheckFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
@@ -381,6 +386,7 @@
       checks.x86_64-linux.shengUbootFastbootProbeBootimg = ubootFastbootProbeFor "x86_64-linux";
       checks.x86_64-linux.shengUbootRawFastbootProbeBootimg = ubootRawFastbootProbeFor "x86_64-linux";
       checks.x86_64-linux.shengUbootUpstreamFastbootProbeBootimg = ubootUpstreamFastbootProbeFor "x86_64-linux";
+      checks.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
 
       checks.${system} = {
         rootfsImagePackaging = rootfsImagePackagingCheckFor system;
@@ -392,6 +398,7 @@
         shengUbootFastbootProbeBootimg = pkgs.sheng-uboot-fastboot-probe-bootimg;
         shengUbootRawFastbootProbeBootimg = pkgs.sheng-uboot-raw-fastboot-probe-bootimg;
         shengUbootUpstreamFastbootProbeBootimg = pkgs.sheng-uboot-upstream-fastboot-probe-bootimg;
+        shengBootUi = shengBootUiFor system;
 
         bootAnimation = pkgs.runCommand "sheng-boot-animation-check" {
           nativeBuildInputs = [
