@@ -169,8 +169,14 @@ def ufs_table(path, count, fault="", system=False):
             table[30*128:31*128] = original
         offset = 43 * 128
         if count >= 44:
-            put(43, "boot_a", 50, 59)
+            put(43, "other_a" if fault == "orphan" else "boot_a", 50, 59)
             put(44, "persist" if fault == "other name" else "boot_b", 60, 80)
+            if fault == "hidden suffix":
+                table[offset + 72] = 1
+            if fault == "unused":
+                table[offset:offset + 16] = bytes(16)
+            if fault == "other ESP":
+                table[0] ^= 1  # 恢复第 1 项的 ESP 类型，名称仍为 data1
             table[42 * 128 + 54] = 0x3b if fault == "set_active" else 0x2f
             table[offset + 54] = 0x3f if fault == "set_active" else 0x27
         if fault == "second ESP":
@@ -185,7 +191,7 @@ def ufs_table(path, count, fault="", system=False):
                 if fault == "set_active":
                     data[42 * 128 + 54] = 0x2f
                     data[offset + 54] = 0x2f
-                elif fault not in ("equal stale", "crc only"):
+                elif fault != "crc only":
                     data[offset + 54] = 0x2f
                 if fault in ("LBA", "GUID", "other byte"):
                     data[offset + {"LBA": 40, "GUID": 16, "other byte": 55}[fault]] ^= 1
@@ -195,7 +201,7 @@ def ufs_table(path, count, fault="", system=False):
             f.seek(lba * 4096)
             f.write(data)
             crc = zlib.crc32(data)
-            if (backup and fault in ("stale", "equal stale", "set_active", "crc only")) or (not backup and fault == "primary CRC"):
+            if (backup and fault in ("stale", "set_active", "crc only")) or (not backup and fault == "primary CRC"):
                 crc ^= 1
             struct.pack_into("<QQQQ", header, 24, last if backup else 1, 1 if backup else last, 6, last - 5)
             struct.pack_into("<QIII", header, 72, lba, count, 128, crc)
@@ -246,9 +252,10 @@ def main():
             second = other
             if ufs is not None:
                 second = root / "ufs.img"
-                disk(second, None, None, None, esp=ufs == "second ESP", sector=4096)
-                ufs_table(medium, 96 if ufs == "ESP slot" else 32, "stale" if ufs == "ESP slot" else "", True)
-                ufs_table(second, 95 if ufs == "unaligned" else 96, "" if ufs == "ESP slot" else ufs)
+                disk(second, None, None, None, esp=ufs in ("second ESP", "other ESP"), sector=4096)
+                esp_fault = {"ESP slot": "stale", "ESP CRC": "crc only"}.get(ufs, "")
+                ufs_table(medium, 96 if esp_fault else 32, esp_fault, True)
+                ufs_table(second, 95 if ufs == "unaligned" else 96, "" if esp_fault else ufs)
                 second_hash = hashlib.sha256(second.read_bytes()).digest()
                 first_hash = hashlib.sha256(medium.read_bytes()).digest()
             if gpt:
@@ -307,7 +314,8 @@ def main():
                 env["prevbl_fdt_addr"] = "3000000"
             env["mock_booti"] = (
                 'test -z "${bootargs}${sheng_next}" && test "${fdt_high}" = 0xffffffffffffffff && '
-                'fatsize host 0:1 /SHENG/NEXT.ENV && itest.q ${filesize} -eq 0 && '
+                'fatsize host ${android_esp_dev}:${android_esp_part} /SHENG/NEXT.ENV && '
+                'itest.q ${filesize} -eq 0 && '
                 f'host save hostfs - b4000000 {root}/copy.dtb 1fd000 && '
                 f'host save hostfs - 3000000 {root}/source.dtb {tree.stat().st_size:x} && echo ROUTE_BOOTI')
             if not text:
@@ -434,6 +442,8 @@ def main():
         case("diagnose blocked by maintenance", DIAG, ["MENU"], entry=True, maintenance=True)
         case("diagnose blocked by charger", DIAG, ["LEGACY"], entry=True, charger=True, remaining=DIAG)
         case("diagnose blocked by failed clear", DIAG, ["LEGACY"], entry=True, clear="false", remaining=DIAG)
+        case("diagnose blocked by CRC only", DIAG, ["MENU", "LINUX"], entry=True,
+             sector=4096, ufs="crc only", remaining=DIAG)
         case("diagnose blocked by duplicate ESP", DIAG, ["MENU", "LINUX"], entry=True,
              gpt="duplicate device", remaining=DIAG)
         case("diagnose preserves prior report", DIAG, ["LEGACY"], entry=True, fault="old log")
@@ -469,9 +479,10 @@ def main():
         for name in ("tz", "hyp", "pil", "qseecom_region", "framebuffer", "unknown"):
             case("pstore plus " + name, UNIXNU, [],
                  dts=ABL.replace("spare@90000000", name + "@a7100000").replace("0x90000000", "0xa7100000"))
-        for mirror in ("", "slot", "stale", "equal stale", "set_active"):
+        for mirror in ("", "slot", "stale", "set_active"):
             case("UFS 32/96 " + (mirror or "equal"), ANDROID, ["ANDROID"], sector=4096, ufs=mirror)
-        for bad in ("ESP slot", "unaligned", "primary CRC", "header", "GUID", "LBA",
+        for bad in ("ESP slot", "ESP CRC", "other ESP", "unaligned", "primary CRC", "header", "GUID", "LBA",
+                    "crc only", "orphan", "hidden suffix", "unused",
                     "other name", "other byte", "mirror name", "second ESP", "overlap", "bounds"):
             case("UFS reject " + bad, ANDROID, [], remaining=ANDROID, sector=4096, ufs=bad)
         case("4K ESP stages", b"", ["RESET"], sector=4096, target="unixnu", remaining=UNIXNU)

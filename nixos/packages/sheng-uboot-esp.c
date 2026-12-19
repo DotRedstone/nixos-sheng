@@ -63,14 +63,27 @@ static bool read_header(struct blk_desc *desc, bool backup, gpt_header *hdr, u64
 	return true;
 }
 
-static bool is_ab_slot_name(const u16 *name)
+/* 在同一主表中核对成对的 _a/_b，单独的后缀不足以证明是槽位。 */
+static bool paired_slot(const gpt_entry *entries, u32 count, u32 index)
 {
-	size_t len = 0;
+	u16 peer[PARTNAME_SZ];
+	u32 len = 0, i;
 
-	while (len < PARTNAME_SZ && name[len])
+	memcpy(peer, entries[index].partition_name, sizeof(peer));
+	while (len < PARTNAME_SZ && peer[len])
 		len++;
-	return len >= 3 && name[len - 2] == '_' &&
-	       (name[len - 1] == 'a' || name[len - 1] == 'b');
+	if (len < 3 || peer[len - 2] != '_' ||
+	    (peer[len - 1] != 'a' && peer[len - 1] != 'b'))
+		return false;
+	for (i = len; i < PARTNAME_SZ; i++)
+		if (peer[i])
+			return false;
+	peer[len - 1] = peer[len - 1] == 'a' ? 'b' : 'a';
+	for (i = 0; i < count; i++)
+		if (!memcmp(entries[i].partition_name, peer, sizeof(peer)) &&
+		    memcmp(&entries[i].partition_type_guid, &empty_guid, sizeof(empty_guid)))
+			return true;
+	return false;
 }
 
 /* 兼容高通 ABL 切槽仅更新非 ESP 盘 _a/_b 分区字节 54（A/B 槽位属性位 48..55）
@@ -80,7 +93,7 @@ static bool slot_mirror(const gpt_entry *a, const gpt_entry *b, u32 count)
 {
 	static const u16 esp_name[PARTNAME_SZ] = u"linux-boot";
 	const size_t slot = offsetof(gpt_entry, attributes) + 6;
-	bool has_ab = false;
+	bool changed = false;
 	u32 i;
 
 	for (i = 0; i < count; i++) {
@@ -91,18 +104,17 @@ static bool slot_mirror(const gpt_entry *a, const gpt_entry *b, u32 count)
 		    !memcmp(a[i].partition_name, esp_name, sizeof(esp_name)) ||
 		    !memcmp(b[i].partition_name, esp_name, sizeof(esp_name)))
 			return false;
-		if (memcmp(&a[i].partition_type_guid, &empty_guid, sizeof(empty_guid)) &&
-		    is_ab_slot_name(a[i].partition_name))
-			has_ab = true;
 		if (!memcmp(main, mirror, sizeof(*a)))
 			continue;
 		if (!memcmp(&a[i].partition_type_guid, &empty_guid, sizeof(empty_guid)) ||
-		    !is_ab_slot_name(a[i].partition_name) ||
+		    !paired_slot(a, count, i) ||
 		    memcmp(main, mirror, slot) ||
 		    memcmp(main + slot + 1, mirror + slot + 1, sizeof(*a) - slot - 1))
 			return false;
+		changed = true;
 	}
-	return has_ab;
+	/* 两侧表项完全相同而备表 CRC 错误时，没有可归因的槽位差异。 */
+	return changed;
 }
 
 static bool check_entries(struct blk_desc *desc, const gpt_header *hdr,
@@ -203,11 +215,11 @@ static bool check_disk(struct blk_desc *desc, struct sheng_esp *found)
 	    crc32(0, (u8 *)a, bytes) != le32_to_cpu(primary->partition_entry_array_crc32) ||
 	    !check_entries(desc, primary, a, found))
 		goto out;
-	if (!memcmp(a, b, bytes) && crc32(0, (u8 *)b, bytes) == backup_crc)
-		ok = true;
+	if (!memcmp(a, b, bytes))
+		ok = crc32(0, (u8 *)b, bytes) == backup_crc;
 	else if (desc->blksz == 4096 && slot_mirror(a, b, count)) {
-		debug("sheng: non-ESP A/B LUN %d slot attributes differ or backup CRC stale\n",
-		      desc->devnum);
+		debug("sheng: non-ESP A/B LUN %d slot attributes differ, backup CRC %s\n",
+		      desc->devnum, crc32(0, (u8 *)b, bytes) == backup_crc ? "valid" : "stale");
 		ok = true;
 	}
 out:
