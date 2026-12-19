@@ -134,7 +134,8 @@ for patch in "${patches[@]}"; do
     # 从各自的独立版本抽取函数，避免在宿主机测试中另写一套实现。
     ath="$tree/drivers/net/wireless/ath/ath12k"
     case $id in
-        a3) sed -n '/^int cs35l43_remove(/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3.h" ;;
+        a3) sed -n '/^int cs35l43_remove(/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3.h"
+            sed -n '/^err_pm:$/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3-err.h" ;;
         w1) sed -n -E '/^int ath12k_core_(suspend|resume_early|resume)\(/,/^}/p' \
                 "$ath/core.c" >"$tmp/w1.h" ;;
         w2) sed -n '/^int mhi_reset_failed_start(/,/^}/p' "$tree/drivers/bus/mhi/host/pm.c" >"$tmp/w2.h"

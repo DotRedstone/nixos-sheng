@@ -351,8 +351,13 @@ static void check_service(void)
 
 struct cs35l43_private { int low_pwr_mode; };
 enum { CS35L43_LOW_PWR_MODE_HIBERNATE, CS35L43_LOW_PWR_MODE_STANDBY };
-static int gets, disables, puts_pm, supplies_off;
-#define pm_runtime_get_sync(dev) (++gets)
+static int gets, disables, puts_pm, supplies_off, pm_result;
+static int resume_amp(void)
+{
+	gets++;
+	return pm_result;
+}
+#define pm_runtime_get_sync(dev) resume_amp()
 #define pm_runtime_disable(dev) (++disables)
 #define pm_runtime_put_noidle(dev) (++puts_pm)
 #define regulator_bulk_disable(...) (++supplies_off)
@@ -361,15 +366,30 @@ static int gets, disables, puts_pm, supplies_off;
 #define mutex_destroy(lock) ((void)0)
 #include "a3.h"
 
+static int registration_failure(struct cs35l43_private *cs35l43)
+{
+	int ret = -ENODEV;
+	if (cs35l43)
+		goto err_pm;
+	goto err;
+#include "a3-err.h"
+
 static void check_remove(void)
 {
 	struct cs35l43_private amp = { .low_pwr_mode = CS35L43_LOW_PWR_MODE_STANDBY };
 
 	assert(!cs35l43_remove(&amp));
 	assert(!gets && !disables && !puts_pm && supplies_off == 1);
+	assert(registration_failure(&amp) == -ENODEV);
+	assert(!gets && !disables && !puts_pm && supplies_off == 2);
 	amp.low_pwr_mode = CS35L43_LOW_PWR_MODE_HIBERNATE;
 	assert(!cs35l43_remove(&amp));
-	assert(gets == 1 && disables == 1 && puts_pm == 1 && supplies_off == 2);
+	assert(gets == 1 && disables == 1 && puts_pm == 1 && supplies_off == 3);
+	pm_result = -EIO;
+	assert(!cs35l43_remove(&amp));
+	assert(gets == 2 && disables == 2 && puts_pm == 2 && supplies_off == 4);
+	assert(registration_failure(&amp) == -ENODEV);
+	assert(gets == 2 && disables == 3 && puts_pm == 3 && supplies_off == 5);
 }
 
 void check_glink(void);
