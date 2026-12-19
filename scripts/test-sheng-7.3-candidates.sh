@@ -3,9 +3,20 @@
 set -euo pipefail
 export LC_ALL=C GIT_NO_LAZY_FETCH=1 GIT_OPTIONAL_LOCKS=0
 cd "$(dirname "$0")/.."
-src=$(nix eval --offline --no-write-lock-file --raw \
-    ./nixos#nixosConfigurations.sheng-minimal.config.mobile.boot.stage-1.kernel.package.src)
-[[ $src == /nix/store/* && -f $src/Makefile ]]
+# 固定审计起点，防止三个 profile 同时漂移仍然通过。
+base=65a5910b3d61b4540fa70e9a3f4d4486fcd91410
+lock=$(git show "$base:nixos/flake.lock" | jq -ce '.nodes.shengKernelSrc.locked')
+rev=$(jq -er .rev <<<"$lock")
+[[ $rev == 125eb0c0bfb52e1ce3e15c1b8c976031fba09501 ]]
+jq -e --argjson lock "$lock" '.nodes.shengKernelSrc.locked == $lock' nixos/flake.lock >/dev/null
+kernel=$(nix eval --offline --no-write-lock-file --json \
+    ./nixos#nixosConfigurations.sheng-minimal.config.mobile.boot.stage-1.kernel.package \
+    --apply 'k: { inherit (k) drvPath; src = toString k.src; inherit (k.src) rev; }')
+src=$(jq -er .src <<<"$kernel")
+[[ $src == /nix/store/* && -f $src/Makefile && $(jq -er .rev <<<"$kernel") == "$rev" ]]
+[[ $(jq -er .drvPath <<<"$kernel") == /nix/store/4c4rgf0704cvbhmdpil056ringjmlbqq-linux-7.3.0.drv ]]
+nix path-info --offline --json --json-format 1 "$src" | \
+    jq -e --arg src "$src" --argjson lock "$lock" '.[$src].narHash == $lock.narHash' >/dev/null
 tmp=$(mktemp -d)
 trap 'rm -rf -- "$tmp"' EXIT
 tree=$tmp/src
@@ -13,9 +24,15 @@ out=$tmp/build
 mkdir "$tree" "$out"
 printf 'Kernel source: %s\n' "$src"
 clang --version | head -n1
-patches=("$PWD"/docs/patches/sheng-7.3-{a1,a2,a3,d1,d2,g1,g2,l1,u1,w1,w2}-*.patch)
-[[ ${#patches[@]} == 11 ]]
+shopt -s nullglob
+patches=("$PWD"/docs/patches/sheng-7.3-*.patch)
+printf '%s\n' "${patches[@]##*/}" | sed -E 's/^sheng-7\.3-([a-z][0-9]+)-.+\.patch$/\1/' >"$tmp/inventory"
+diff -u <(printf '%s\n' a1 a2 a3 d1 d2 g1 g2 l1 u1 w1 w2) "$tmp/inventory"
 for patch in "${patches[@]}"; do
+    [[ $(grep '^Base:' "$patch") == "Base: linux-sheng $rev" ]] || {
+        echo "Unexpected Base in $patch" >&2
+        exit 1
+    }
     git -C "$src" apply --check --whitespace=error-all "$patch"
 done
 # 仅复制待写文件和祖先目录。其余目录链接到不可变源码，Kbuild 输出另存。
