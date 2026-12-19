@@ -14,7 +14,6 @@ from unittest.mock import patch
 
 
 tool = runpy.run_path(str(Path(__file__).with_name("prepare-unixnu-uboot.py")))
-split = tool["split_image"]
 
 
 def synthetic_fv(corrupt=None):
@@ -25,6 +24,13 @@ def synthetic_fv(corrupt=None):
         fv[corrupt] ^= 1
     struct.pack_into("<H", fv, 50, -sum(struct.unpack_from("<36H", fv)) & 0xffff)
     return fv
+
+
+FV_SHA256 = hashlib.sha256(synthetic_fv()).hexdigest()
+
+
+def split(data):
+    return tool["split_image"](data, FV_SHA256)
 
 
 def bootimg(image, tree):
@@ -52,7 +58,7 @@ class Conversion(unittest.TestCase):
 
     def setUp(self):
         # 不随仓库分发 BootShim。实际指令摘要由 sandbox 用上游公开汇编复验。
-        override = patch.dict(split.__globals__, SHIM_SHA256=self.digest)
+        override = patch.dict(tool["split_image"].__globals__, SHIM_SHA256=self.digest)
         override.start()
         self.addCleanup(override.stop)
 
@@ -70,13 +76,13 @@ class Conversion(unittest.TestCase):
             base = Path(name)
             source, out = base / "boot.img", base / "out"
             source.write_bytes(self.boot)
-            report = json.loads(tool["prepare"](source, out))
+            report = json.loads(tool["prepare"](source, out, FV_SHA256))
             digest = hashlib.sha256((out / "UNIXNU-UEFI.bin").read_bytes())
             self.assertEqual((out / "UNIXNU-UEFI.sha256").read_bytes(), digest.digest())
             self.assertEqual(report["files"]["UNIXNU-UEFI.bin"]["sha256"], digest.hexdigest())
             self.assertFalse((out / "NEXT.ENV").exists())
             with self.assertRaises(FileExistsError):
-                tool["prepare"](source, out)
+                tool["prepare"](source, out, FV_SHA256)
             self.assertEqual(source.read_bytes(), self.boot)
 
     def test_bad_android_or_gzip(self):
@@ -100,8 +106,23 @@ class Conversion(unittest.TestCase):
             with self.subTest(fv=offset), self.assertRaises(ValueError):
                 split(bootimg(self.image[:0xc0] + synthetic_fv(offset), self.tree))
 
+    def test_pinned_volume(self):
+        bad = bytearray(self.image)
+        bad[-1] ^= 1
+        with self.assertRaisesRegex(ValueError, "完整 FD"):
+            split(bootimg(bad, self.tree))
+        with self.assertRaisesRegex(ValueError, "完整 FD"):
+            tool["split_image"](self.boot, "")
+        for offset in (48, 55, 56, 60, 64, 68):
+            fd = synthetic_fv(offset)
+            with self.assertRaisesRegex(ValueError, "固件卷头"):
+                tool["split_image"](bootimg(self.image[:0xc0] + fd, self.tree), hashlib.sha256(fd).hexdigest())
+
     def test_bad_tree(self):
+        extra = subprocess.check_output(["dtc", "-I", "dts", "-O", "dtb"],
+            input=b'/dts-v1/; / { compatible = "xiaomi,sheng", "qcom,sm8550", "extra"; };')
         for tree in (b"", self.tree[:-1], self.tree * 2, gzip.compress(b"") + self.tree,
+                     extra,
                      self.tree[:8] + bytes(len(self.tree) - 8),
                      self.tree.replace(b"sheng", b"other"),
                      self.tree.replace(b"sheng\0qcom", b"sheng qcom"),

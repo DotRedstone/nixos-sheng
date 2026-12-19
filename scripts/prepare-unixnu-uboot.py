@@ -38,13 +38,12 @@ def check_tree(tree):
         except subprocess.CalledProcessError as exc:
             raise ValueError("设备树结构或 compatible 无效") from exc
         # 字符串输出会把 NUL 和字符串内的空格都变成分隔符。
-        compatible = bytes(int(item, 16) for item in raw.split()).split(b"\0")
-        if (compatible[:2] != [b"xiaomi,sheng", b"qcom,sm8550"]
-                or compatible[-1] or not all(compatible[:-1])):
+        compatible = bytes(int(item, 16) for item in raw.split())
+        if compatible != b"xiaomi,sheng\0qcom,sm8550\0":
             raise ValueError("设备树不是 sheng")
 
 
-def split_image(data):
+def split_image(data, fd_sha256):
     if not PAGE <= len(data) <= MAX_INPUT or data[:8] != b"ANDROID!":
         raise ValueError("输入不是受支持大小的 Android boot 镜像")
     size, addr, rd, _, second, _, tags, page, version, _ = struct.unpack_from("<10I", data, 8)
@@ -72,6 +71,8 @@ def split_image(data):
             or struct.unpack_from("<H5xB4I", fd, 48) != (72, 2, FD_SIZE // PAGE, PAGE, 0, 0)
             or sum(struct.unpack_from("<36H", fd)) & 0xffff):
         raise ValueError("固件卷头、块映射或校验和不匹配")
+    if hashlib.sha256(fd).hexdigest() != fd_sha256:
+        raise ValueError("完整 FD 与独立构建记录中的 SHA-256 不符")
     check_tree(decoder.unused_data)
 
     # 只修改 booti 的定位规则，入口仍由 ADR 找到紧随其后的固件卷。
@@ -81,12 +82,12 @@ def split_image(data):
     return bytes(image), decoder.unused_data, b""
 
 
-def prepare(source, output):
+def prepare(source, output, fd_sha256):
     if not source.is_file():
         raise ValueError("输入必须是本地普通文件")
     with source.open("rb") as stream:
         data = stream.read(MAX_INPUT + 1)
-    parts = split_image(data)
+    parts = split_image(data, fd_sha256)
     files = dict(zip(OUTPUTS, parts))
     files["UNIXNU-UEFI.sha256"] = hashlib.sha256(parts[0]).digest()
     report = {
@@ -111,9 +112,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bootimg", type=Path)
     parser.add_argument("output_dir", type=Path, help="新的本地输出目录")
+    parser.add_argument("--fd-sha256", required=True, help="独立可信构建清单中 3 MiB FD 的小写 SHA-256")
     args = parser.parse_args()
     try:
-        print(prepare(args.bootimg, args.output_dir))
+        print(prepare(args.bootimg, args.output_dir, args.fd_sha256))
     except (ValueError, OSError) as exc:
         parser.error(str(exc))
 
