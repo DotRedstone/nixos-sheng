@@ -168,8 +168,10 @@ def ufs_table(path, count, fault="", system=False):
             table[30*128:31*128] = original
         offset = 43 * 128
         if count >= 44:
-            put(44, "vendor_b" if fault == "other name" else "boot_b", 60, 80)
-            table[offset + 54] = 0x27
+            put(43, "boot_a", 50, 59)
+            put(44, "persist" if fault == "other name" else "boot_b", 60, 80)
+            table[42 * 128 + 54] = 0x3b if fault == "set_active" else 0x2f
+            table[offset + 54] = 0x3f if fault == "set_active" else 0x27
         if fault == "second ESP":
             table[:128] = original
         if fault == "overlap":
@@ -179,17 +181,20 @@ def ufs_table(path, count, fault="", system=False):
         for backup in (False, True):
             data = table.copy()
             if backup and fault:
-                if fault != "crc only":
+                if fault == "set_active":
+                    data[42 * 128 + 54] = 0x2f
                     data[offset + 54] = 0x2f
-                if fault in ("LBA", "GUID", "other bit", "other byte"):
-                    data[offset + {"LBA": 40, "GUID": 16, "other bit": 54, "other byte": 55}[fault]] ^= 1
+                elif fault not in ("equal stale", "crc only"):
+                    data[offset + 54] = 0x2f
+                if fault in ("LBA", "GUID", "other byte"):
+                    data[offset + {"LBA": 40, "GUID": 16, "other byte": 55}[fault]] ^= 1
                 if fault == "mirror name":
                     data[56:128] = "linux-boot".encode("utf-16le").ljust(72, b"\0")
             lba = last - 4 if backup else 2
             f.seek(lba * 4096)
             f.write(data)
             crc = zlib.crc32(data)
-            if (backup and fault in ("stale", "crc only")) or (not backup and fault == "primary CRC"):
+            if (backup and fault in ("stale", "equal stale", "set_active", "crc only")) or (not backup and fault == "primary CRC"):
                 crc ^= 1
             struct.pack_into("<QQQQ", header, 24, last if backup else 1, 1 if backup else last, 6, last - 5)
             struct.pack_into("<QIII", header, 72, lba, count, 128, crc)
@@ -463,10 +468,10 @@ def main():
         for name in ("tz", "hyp", "pil", "qseecom_region", "framebuffer", "unknown"):
             case("pstore plus " + name, UNIXNU, [],
                  dts=ABL.replace("spare@90000000", name + "@a7100000").replace("0x90000000", "0xa7100000"))
-        for mirror in ("", "slot", "stale"):
+        for mirror in ("", "slot", "stale", "equal stale", "set_active"):
             case("UFS 32/96 " + (mirror or "equal"), ANDROID, ["ANDROID"], sector=4096, ufs=mirror)
-        for bad in ("ESP slot", "unaligned", "crc only", "primary CRC", "header", "GUID", "LBA",
-                    "other name", "other bit", "other byte", "mirror name", "second ESP", "overlap", "bounds"):
+        for bad in ("ESP slot", "unaligned", "primary CRC", "header", "GUID", "LBA",
+                    "other name", "other byte", "mirror name", "second ESP", "overlap", "bounds"):
             case("UFS reject " + bad, ANDROID, [], remaining=ANDROID, sector=4096, ufs=bad)
         case("4K ESP stages", b"", ["RESET"], sector=4096, target="unixnu", remaining=UNIXNU)
         case("4K ESP consumes", None, ["RELEASE", "BOOTI", "RETURN"], sector=4096, reuse=True)
