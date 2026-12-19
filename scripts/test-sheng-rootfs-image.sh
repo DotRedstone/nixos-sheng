@@ -40,10 +40,25 @@ assert_inode_owner /nix/store 0:30000
 [[ $(debugfs -R 'stat /nix/store' "$image" 2>/dev/null | awk '/^Inode:/ { print $6 }') == 01775 ]]
 
 # 模拟 CI 的挂载树，验证完整递归检查包含普通文件与符号链接。
+# 位置参数由 fakeroot 内部的 Bash 展开。
+# shellcheck disable=SC2016
 fakeroot -- bash -eu -c '
   chown -hR 0:0 "$1"
   chown 0:30000 "$1/nix/store"
+  chmod 1775 "$1/nix/store"
   bash "$2" ownership "$1"
+  chmod 0755 "$1/nix/store"
+  if bash "$2" ownership "$1"; then
+    echo "ownership check accepted bad store mode" >&2; exit 1
+  fi
+  chmod 1775 "$1/nix/store"
+  mv "$1/nix" "$1/real-nix"
+  ln -s real-nix "$1/nix"
+  if bash "$2" ownership "$1"; then
+    echo "ownership check accepted linked nix tree" >&2; exit 1
+  fi
+  rm "$1/nix"
+  mv "$1/real-nix" "$1/nix"
   chown 1000:100 "$1/nix/store/fixture/lib/plugin.so"
   if bash "$2" ownership "$1"; then
     echo "ownership check accepted bad file" >&2; exit 1
@@ -96,6 +111,11 @@ if run_wrapper too-small 4096; then
   echo "wrapper accepted impossible shrink" >&2; exit 1
 fi
 [[ -z $(find "$work/too-small" -maxdepth 1 -type f -print -quit) ]]
+truncate -s +4096 "$image"
+if bash "$helper" geometry "$image"; then
+  echo "geometry accepted a trailing whole block" >&2; exit 1
+fi
+truncate -s -4096 "$image"
 truncate -s +31 "$image"
 if run_wrapper bad-tail auto; then
   echo "wrapper accepted trailing partial block" >&2; exit 1

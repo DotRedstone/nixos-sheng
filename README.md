@@ -241,8 +241,11 @@ Open the Actions tab and run these workflows on the `sheng` branch:
 - `Check Public Flake`: verifies the public constructors and committed lock
   file.
 
-For test builds, keep `Skip GitHub release` enabled so the workflow only
-uploads artifacts.
+Kernel and RootFS builds only upload artifacts. Disable `upload_artifact`
+for a build-only check. Before publishing, record all three accepted builds in
+the `SHENG_RELEASE_APPROVAL` repository variable. `Publish Release` requires an
+existing version tag at the approved commit for both tag pushes and manual runs.
+The separate `create_tag_only` option creates a tag without publishing.
 For Linux 7.3 candidate builds, use the same commit for boot and both rootfs
 variants. See the [Mobile NixOS candidate guide](docs/mobile-nixos-7.3-rc_zh.md)
 for workflow inputs, optional EFI pairing, and rollback.
@@ -252,6 +255,13 @@ users. Download every volume for the chosen variant, such as
 `rootfs-minimal.z01`, `rootfs-minimal.z02`, and `rootfs-minimal.zip`, then open
 the `.zip` file with Bandizip, 7-Zip, WinRAR, or another split-ZIP compatible
 tool to extract the directly flashable `.img`.
+
+## Local regression
+
+Run `bash scripts/sheng-local-ci.sh --quick` for host tests or
+`bash scripts/sheng-local-ci.sh` to include the native offline flake check.
+Hardware tests are excluded. See the [CI audit](docs/ci-audit-2026-12-19_zh.md)
+for dependencies, exit codes and release checks.
 
 ## Local Build
 
@@ -412,24 +422,12 @@ The helper prints `/etc/boot/config`, initrd applets, and key boot flags such as
 
 ## Test-image Credentials
 
-Repository-built root filesystems are public test images. Downstream users and
-credentials belong in a private flake. Actions no longer accept plaintext
-passwords or falls back to public weak passwords for release candidates.
-Generate a yescrypt hash on a trusted machine before running
-`Build NixOS RootFS`:
-
-```bash
-mkpasswd -m yescrypt
-```
-
-The workflow writes only the hash to `initialHashedPassword`. Hashes can still
-be attacked offline, so use a strong random password. The repository default
-has no password: it enables local auto-login and passwordless sudo for
-development evaluation while keeping SSH password and root login disabled.
-Release builds require supplied random hashes to lock unknown password entry,
-but retain local auto-login and passwordless sudo for the disposable test user.
-SSH password authentication and root login remain disabled. Long-term users
-should replace this profile with users from a private downstream flake.
+RootFS CI generates separate random passwords for the test user and root,
+discards the plaintext and writes only yescrypt hashes to the public image.
+Do not supply personal credentials. The repository default has no password.
+Both configurations allow local automatic login and passwordless sudo for
+the test user, with SSH password authentication and root login disabled.
+Replace this profile with private downstream users for long-term use.
 
 ## Disclaimer
 

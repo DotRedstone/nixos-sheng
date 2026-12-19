@@ -75,6 +75,15 @@ case "$linux_line" in
   *) die "unexpected Linux partition boundary" ;;
 esac
 
+# 字符类只能匹配一位数字。前 29 项须完整保留，追加 ESP 后也要复核。
+pattern='^/dev/sda([1-9]|[12][0-9])[[:space:]]+:'
+grep -E "$pattern" "$backup" > /run/sheng-protected-before
+assert_eq "$(grep -c . /run/sheng-protected-before)" 29 "incomplete protected GPT entries"
+check_protected_entries() {
+  grep -E "$pattern" "$1" > /run/sheng-protected-after
+  cmp /run/sheng-protected-before /run/sheng-protected-after || die "a protected GPT entry changed"
+}
+
 printf '%s\n' "Preflight passed; backing up GPT to $backup"
 
 # A clean read-only check happens before the repair-capable check.  -p aborts
@@ -94,9 +103,7 @@ sfdisk --verify "$disk"
 
 after_shrink=/run/sheng-sda-gpt-after-shrink.sfdisk
 sfdisk --dump "$disk" > "$after_shrink"
-grep '^/dev/sda[1-29] :' "$backup" > /run/sheng-protected-before
-grep '^/dev/sda[1-29] :' "$after_shrink" > /run/sheng-protected-after
-cmp /run/sheng-protected-before /run/sheng-protected-after || die "a protected GPT entry changed"
+check_protected_entries "$after_shrink"
 
 shrunk_line=$(grep '^/dev/sda30 :' "$after_shrink" | tr -d ' ')
 case "$shrunk_line" in
@@ -108,7 +115,7 @@ printf 'start=%s, size=%s, type=%s, name="linux-boot"\n' \
   "$esp_start" "$esp_size" "$esp_type" | sfdisk --append "$disk"
 partx --add --nr 31 "$disk" || true
 
-for attempt in $(seq 1 10); do
+for _ in $(seq 1 10); do
   [ -b "$esp_partition" ] && break
   sleep 1
 done
@@ -116,6 +123,7 @@ done
 
 after_append=/run/sheng-sda-gpt-after-append.sfdisk
 sfdisk --dump "$disk" > "$after_append"
+check_protected_entries "$after_append"
 esp_line=$(grep '^/dev/sda31 :' "$after_append" | tr -d ' ')
 case "$esp_line" in
   *"start=$esp_start"*"size=$esp_size"*'type=C12A7328-F81F-11D2-BA4B-00A0C93EC93B'*'name="linux-boot"'*) ;;

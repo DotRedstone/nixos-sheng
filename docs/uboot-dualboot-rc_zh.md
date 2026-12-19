@@ -83,7 +83,7 @@ nix build ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
 
 对应 workflow：Build Sheng U-Boot EFI boot image、Build Sheng U-Boot EFI payload、
 Build NixOS RootFS、Build Sheng Kernel、Check Public Flake；存储恢复按需单独运行。
-在分支手动触发并保持 skip_release=true；现有正式 release 打包流程针对旧启动链，
+在分支手动触发，Kernel 和 RootFS 保留 `upload_artifact=true`。正式发布流程针对传统启动链，
 本候选不触发 tag 或发布。各附件先核对 `source-revision`，再核对 SHA-256：
 
 ```sh
