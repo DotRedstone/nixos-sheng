@@ -19,6 +19,10 @@ in
 
   # Keep the full stage-1 bootlog and journal; this only changes presentation.
   systemd.settings.Manager.ShowStatus = false;
+  # autovt@ 是模板别名，单独屏蔽 getty/kmsconvt 实例仍能从别名启动同一 VT。
+  # 只屏蔽保留的实例，让 logind 在其他 VT 上继续使用各配置的模板。
+  systemd.services."autovt@tty1".enable = false;
+  systemd.services."autovt@tty2".enable = false;
   systemd.services."getty@tty1".enable = false;
   systemd.services."kmsconvt@tty1".enable = false;
   systemd.services."getty@tty2".enable = false;
