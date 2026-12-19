@@ -338,15 +338,46 @@ nix build --offline --no-write-lock-file --impure --expr '
 **原始二进制**摘要 `UNIXNU-UEFI.sha256`，不要用文本清单替代。附带 DTB、空
 initrd 和 JSON 留在主机。更换 shim 必须重审代码、布局、转换前后摘要及测试。
 
-## 5. 后续最小点亮与回退
+## 5. 一键点亮前的核验与回退
 
 以下仅供另行授权的设备验收。使用第 4 节同一待测提交生成的绑定版
 `boot_b.img`、配套 EFI 和探针，禁止混用旧产物或把文本 Direct 当作 Preview。
-主机交付目录可用
-`(cd out/unixnu-preview && sha256sum -c SHA256SUMS)` 复核。四张预览图分别是
+现有 `out/unixnu-preview/` 对应 `108b872`，未包含第 6 节的候选修复。
+合入后重新构建并生成整套清单。四张预览图分别是
 `boot-ui-main.png`（双系统）、`boot-ui-three.png`（三系统）、
 `boot-ui-focus.png` 和 `boot-ui-press.png`（第三项焦点与按下）。目录中的
 `esp/` 只有增量文件，不含完整 ESP、ROM 配置、触控固件或预置启动请求。
+
+### 主机离线检查
+
+从仓库根执行，沿用第 4 节独立核准的环境变量。八项都须通过，另核对 192 字节
+shim 后的 FD、Preview 内绑定的摘要及旁置摘要。清单本身须来自可信交付。
+
+```sh
+(
+  set -eu
+  cd out/unixnu-preview
+  sha256sum --strict -c SHA256SUMS
+  python3 -B - <<'PY'
+import hashlib, os
+from pathlib import Path
+names = [line[66:] for line in Path("SHA256SUMS").read_text().splitlines()]
+files = {str(p) for p in Path(".").rglob("*") if p.is_file()} - {"SHA256SUMS"}
+if len(names) != 8 or set(names) != files or len(files) != 8:
+    raise SystemExit("交付目录与八项清单不一致")
+probe = Path("esp/SHENG/UNIXNU-UEFI.bin")
+data = probe.read_bytes()
+pin = os.environ["SHENG_FD_SHA256"]
+boot = Path("boot_b.img").read_bytes()
+if (len(data) != 0x3000c0 or hashlib.sha256(data[192:]).hexdigest() != pin
+        or pin.encode() not in boot or b"boot_unixnu_uefi=" not in boot
+        or probe.with_suffix(".sha256").read_bytes() != hashlib.sha256(data).digest()):
+    raise SystemExit("探针、独立摘要或绑定版 Preview 不匹配")
+PY
+)
+```
+
+### 设备验收顺序
 
 1. 按[双系统验收指南](uboot-dualboot-rc_zh.md)确认 sheng、当前 B 槽、配套
    DTBO、可用 fastboot 和恢复键，备份并校验原 `boot_b` 与 ESP。只读核对实际 LUN、
@@ -354,45 +385,65 @@ initrd 和 JSON 留在主机。更换 shim 必须重审代码、布局、转换�
    与所有受保护分区无重叠。确认原标准加载器、NixOS 默认 BLS、Android A 配置和空的或不存在的
    `NEXT.ENV`。核对 ABL 内存、保留区、splash、LMB 和工作树窗口。须确认探针来源可信、
    不会自动安装或写 Android 分区。上述条件无法确认时停止。
-2. 只对 `boot_b` 使用配套 `boot_b.img`，仅把 `esp/EFI/sheng/sheng-boot-ui.efi`
-   合并到原 ESP 同路径。保留 `BOOTAA64.EFI`、`ANDROID.ENV`、BLS、可选的
+2. 先备份并移出旧探针和摘要。未托管实验 ESP 仅将 `esp/EFI/sheng/sheng-boot-ui.efi`
+   放到原 ESP 同路径。已用候选工具托管时，先执行 `sudo sheng-efi status`，有中断或
+   漂移先恢复。用 `sudo sheng-efi install-optional "$UI_PACKAGE"` 安装同版
+   `shengBootUi` 的完整默认输出（含 `manifest.sha256`），再查 `status`。
+   不把增量目录当作应用包。两种方式均须回读核对 EFI。保留 `BOOTAA64.EFI`、
+   `loader.conf`、`ANDROID.ENV`、BLS、可选的
    `NVTFW.BIN`。不切槽，不改 A、dtbo、linux/rootfs、GPT 或 userdata。
-   先备份并移出旧探针文件，确认双系统曲面、NixOS 默认项、Android 入口、充电和按键维护。
-3. 核对旧 bin 与可信构建的完整摘要，来源不明或不一致时停止。先只放入已核对的
+   仅在 ABL fastboot 再确认设备和当前 B 槽后，从仓库根执行
+   `fastboot flash boot_b out/unixnu-preview/boot_b.img`。成功后执行
+   `fastboot reboot`，确认双系统曲面、NixOS 默认项、Android 入口、充电和按键维护。
+3. 在已核实的同一 ESP 上先只放入本次核验的
    `esp/SHENG/UNIXNU-UEFI.bin`，确保没有同名摘要。应显示不可用，确认后不写
    请求、不复位。若再验证固件拒绝路径，使用故意不匹配的 32 字节旁置摘要，
    预期复位后拒绝跳转、请求清零、直接回原标准加载器。未通过负对照时不要继续。
-4. 补齐配对的 `esp/SHENG/UNIXNU-UEFI.sha256`，同步并回读两文件。普通启动时
-   **点第三项 UniXNU**，或菜单出现后用音量键选中、电源键确认。无需手写
+4. 补齐配对的 `esp/SHENG/UNIXNU-UEFI.sha256`，同步并按主机清单回读核对两文件。
+   候选的 `status` 不覆盖 `SHENG/`。正常重启进入一级菜单，**点一次 UniXNU**
+   （完整三项时排第三），或菜单出现后用音量键选中、电源键确认。无需手写
    `NEXT.ENV`。预期自动复位一次，提前录制屏幕与独立串口，观察 preboot EL、
    ABL 检查、verified、ACM 退出、booti、SEC/DXE。以可辨识固件菜单或 GOP 标记
    为点亮证据，再核对请求长度为零、下一次启动无重复。不得附带 OS 或根镜像。
 5. 未点亮立即停止。优先从上电前按住音量减进入维护，必要时使用已验证的硬件恢复
-   通道，清除残留请求、恢复 ESP 文件与原 `boot_b`，核对分区哈希及 NixOS 返回。
+   通道，核对归属后清除本次残留请求、恢复 ESP 文件与原 `boot_b`，核对分区哈希及 NixOS 返回。
+   托管应用若最近一次变更就是本次安装，使用 `sudo sheng-efi rollback-optional`
+   并复核 `status`。该操作不还原探针或 B 槽。
    仅撤下探针及摘要可隐藏第三项，撤下图形 EFI 则回文本菜单。无入口证据前不进入存储阶段。
 
 ## 6. 在集成候选上叠加 UniXNU
 
-### 冲突基线
+### 固定提交的冲突清单
 
-以下以 `sheng@15c3d7b` 为共同祖先，固定集成端 `c2c2428` 与实验端
-`bcae1c1`。仅模拟合并，未移动分支。两端各改 45 和 37 个路径，交集 27 个。
-`git merge-tree --write-tree --name-only c2c2428 bcae1c1` 预期返回 1。
-首行是临时树，第二行至首个空行是 **19 个冲突路径**，后续诊断不要重复计数。
-主线前进、压缩合并或更换基点后重新核对 `git merge-base`、路径交集及合并结果。
-可用临时对象目录复核，避免在共享 Git 库留下模拟结果。
+以 `sheng@15c3d7b` 为共同祖先，集成端 `3c61b05` 改动 46 个路径，实验端
+`108b872` 改动 41 个。**重叠 28 个，直接合并冲突 20 个**（内容 4，同名新增 16）。
+固定实验端，对照 `c2c2428` 的 21 个冲突，交集不变、无新增冲突。
+`275e267` 使 `E/src/sheng_input.c` 与实验端一致，减少 1 个冲突。
+早期 `c2c2428 × bcae1c1` 的 19 项还未计入后来拆分的 Preview 环境。
+
+用临时对象目录复核，避免写入共享对象库。预期返回码 1，首行是临时树，
+其后到空行是冲突路径。以下为两端最终树的三方合并，逐提交重放的停顿次数另计。
+基点变化或主线压缩合并后须重新统计。
 
 ```sh
-(
-  tmp=$(mktemp -d)
-  trap 'rm -rf -- "$tmp"' EXIT
-  mkdir "$tmp/objects"
-  export GIT_ALTERNATE_OBJECT_DIRECTORIES="$(git rev-parse --path-format=absolute --git-path objects)"
-  export GIT_OBJECT_DIRECTORY="$tmp/objects"
-  git merge-base c2c2428 bcae1c1
-  git merge-tree --write-tree --name-only c2c2428 bcae1c1 > "$tmp/merge" || test "$?" = 1
-  sed -n '2,/^$/p' "$tmp/merge"
-)
+python3 -B - <<'PY'
+import os, subprocess as sp, tempfile
+def git(*args):
+    return sp.check_output(["git", *args], text=True).strip()
+with tempfile.TemporaryDirectory() as tmp:
+    os.environ["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = git("rev-parse", "--path-format=absolute", "--git-path", "objects")
+    os.environ["GIT_OBJECT_DIRECTORY"] = tmp
+    for candidate in ("c2c2428", "3c61b05"):
+        base = git("merge-base", candidate, "108b872")
+        a, b = (set(git("diff", "--name-only", base, rev).splitlines()) for rev in (candidate, "108b872"))
+        result = sp.run(["git", "merge-tree", "--write-tree", "--name-only", candidate, "108b872"],
+                        stdout=sp.PIPE, text=True, check=False)
+        if result.returncode != 1:
+            raise SystemExit("合并结果已变化，请检查基点和诊断")
+        paths = result.stdout.split("\n\n", 1)[0].splitlines()[1:]
+        print(base, candidate, len(a), len(b), len(a & b), len(paths))
+        print(*paths, sep="\n")
+PY
 ```
 
 表内花括号分别展开为实际文件名。`P` 表示 `nixos/packages/`，
@@ -403,85 +454,61 @@ initrd 和 JSON 留在主机。更换 shim 必须重审代码、布局、转换�
 | --- | --- | ---: |
 | 内容冲突 | `nixos/flake.nix` | 1 |
 | 内容冲突 | `P/sheng-uboot-{android-bootimg.nix,android-direct-v4-bootimg.nix,android-direct.env}` | 3 |
+| 同名新增 | `P/sheng-uboot-ui-preview.env` | 1 |
 | 同名新增 | `P/{mk-sheng-efi-app.nix,sheng-boot-ui.nix}` | 2 |
 | 同名新增 | `E/include/{sheng_bls,sheng_ui}.h`、`E/src/{sheng_bls,sheng_boot_ui,sheng_ui}.c` | 5 |
 | 同名新增 | `E/tools/{build_ui_assets.py,preview_boot_ui.c,test_bls_catalog.c,test_boot_ui.c}` | 4 |
 | 同名新增 | `U/common/{0008-geni-se-enable-ahb-clocks-before-probe,0009-spi-qcom-geni-fifo-driver}.patch` | 2 |
 | 同名新增 | `U/sm8550/0006-sm8550-qup1-se4-clock-pinctrl.patch`、`U/sheng/0012-sheng-nt36532e-efi-touch.patch` | 2 |
 
-其余 8 个重叠路径中，`README.md`、`README_zh.md` 可自动合并，仍需校对镜像名。
-`E/include/{efi_min,sheng_boot,sheng_gfx,sheng_input}.h` 和
-`E/src/{sheng_gfx,sheng_input}.c` 当时完全相同。**修复后的差异**为
-`eb5222a` 修改了 `E/src/sheng_input.c`，因此用 `a5cc42d` 代替
-`bcae1c1` 直接合并时增为 **20 个冲突**，新增一个同名新增冲突。逐提交
-重放时该修复可在已有文件上应用，不能把直接合并的冲突数当成 rebase 停顿次数。
-
-拆分文本和图形入口后，`8934bbe` 与 `c2c2428` 的直接合并另增
-`P/sheng-uboot-ui-preview.env` 同名新增冲突，共 **21 个路径**。在上面的
-模拟命令中以当前提交替换 `bcae1c1` 可复核。新文件
-`P/sheng-uboot-esp.{c,h}` 和 `U/sheng/0013-sheng-verified-esp.patch` 没有
-文本冲突，仍需显式接入编译和补丁序列。仅解决 21 个路径不足以启用这层检查。
-
-按每个原提交的父节点做三方重放，前一冲突在临时索引中暂取实验端整文件以便统计。
-在这个假设下 `c94bc1c` 首遇 android-bootimg.nix 与 direct.env 两项，
-`769cc12` 遇到 flake 和 11 个 EFI 文件，`506103f` 遇到 V4 封装和 4 份补丁。
-`7688903`、`8637dec`、`1518a87`、`bcae1c1` 无文本冲突。
-实际按接口移植会改变后续冲突分布，尤其要复核后续提交对前两项的再次修改。
+其余 8 个重叠路径中，`README.md`、`README_zh.md` 自动合并，仍需校对入口和验收范围。
+`E/include/{efi_min,sheng_boot,sheng_gfx,sheng_input}.h` 与
+`E/src/{sheng_gfx,sheng_input}.c` 两端逐字节一致。
 
 ### 最小移植顺序
 
-1. **保留候选的构建目标及触控栈。** `c2c2428` 的 `nixos/flake.nix:188–211,235–258,417–437`
-   分开提供文本 `shengUbootAndroidDirectV4ProbeBootimg` 和图形
-   `shengUbootUiPreviewBootimg`。本分支已按这两个入口拆分。仅在 Preview 追加
-   探针加载和可选消费者，保留 Direct 文本、普通 U-Boot 和 fastboot
-   的原有行为。保留 `shengEfiProbe`、`shengAndroidAEfi`、`shengBootUi`、
-   两个架构的包与 checks，避免重复注册。四份冲突补丁沿用候选版本。
-   **还需舍弃异名的** `U/sheng/0011-sheng-spi4-touch-dts.patch`，候选的
-   `0011-sheng-spi4-touch-probe.patch` 已含该 DTS 与诊断命令。
-   原对照两端按各自 Nix 顺序各应用 27 份补丁后，锁定源码中的 SPI、GENI、时钟、引脚、
-   DTS、触控驱动及 EFI 服务逐字节一致。差异只在候选的 cmd 诊断文件和实验端的
-   Snapdragon board.c 一次性变量处理。不能重复应用 0011，不能删掉 0012 的诊断配套改动。
-2. **在最终生效的环境里接消费者。** 移入 `U/sheng/0010-efi-oneshot-target.patch`
-   的属性、删除结果及目标白名单增量，配套编入 `P/sheng-uboot-handoff.c`、按键和哈希命令。
-   0010 虽可自动合并，仍依赖 Preview 的 `boot_unixnu_uefi` 存在。
-   共享请求处理需 `sheng_esp.o`、0013、`CONFIG_CMD_ENV_EXISTS` 和
-   `CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH`。仅 Preview 可传 `unixnuFdSha256`。
-   `P/sheng-uboot-android-bootimg.nix:83–96` 用 awk 删除与
-   `P/sheng-uboot-ui-preview.env` 同名的 Direct 变量再追加覆盖层。仅改 Direct 会丢掉
-   preboot、请求消费及 bootcmd 等改动。按 Preview 的 3–66 行接入第 2 节的
-   充电优先、提前采样维护键、同盘严格解码与清零、失败回退、限长读 UI 及
-   `boot_unixnu_uefi`，同步修改继承的 `efi_handle_oneshot` 和 Android 暂存调用。
-   不并存两套写入器或两套入口状态。诊断目标若保留，须显式增加精确字节白名单、
-   维护键拦截和日志写入测试，不回退到导入任意环境文本。
-3. **保留候选恢复语义。** Preview 的 68–103 行负责静默交接、阻断
-   linux-fallback 递归和 `bootmenu_4` 的显式恢复。保留这些接口，把失败后的
-   固定加载器限制到已验证的同一 ESP。未消费请求时保留候选的正常菜单流程。
-   不可在已处理 fallback 或 booti 已返回时继续执行外层无条件 `run boot_linux`。
-   同步核对 android-bootimg.nix 的 277–300、354–364 行及 V4 封装 29–33 行的
-   字符串断言。断言应区分两条镜像路径，检查最终编译环境每个键只有一个定义。
-4. **只叠加 EFI 差量。** `5dc6ae5..c2c2428` 的 `E` 无变化，可用
-   `git diff c2c2428 a5cc42d -- <表中 EFI 路径>` 逐文件核对。整目录替换会遗漏
-   候选独有的 `efi_util`、`android_a_shim` 和 `sheng_efi_probe`。让共用打包器的
-   `extraOutputs` 默认空，仅 UI 增加 preview。保留探针发现、嵌套禁用、第三项、
-   分页和双系统像素基准，并带上 `45ab9ed`、`eb5222a` 的读长、默认项、变量、
-   等待和绘制修复，以及 `a5cc42d` 的探针校验和转换器测试。
-5. **分开管理包与探针。** 有托管 ESP 时，先处理未完成事务并核对可信清单。
-   只把 `shengBootUi` 的默认输出目录交给 `sheng-efi install-optional`，
-   按 `nixos/scripts/sheng-efi-optional.py:11–12,60–80` 保留包内 manifest。
-   第 5 节的裸复制仅适用于未托管的实验 ESP。不得把含 SHENG 文件的整个增量目录、
-   PNG 或私有镜像装作可选包。探针与摘要单独核验和撤下，UI 回退走
-   `rollback-optional`，B 槽用独立备份。不能靠自动同步重新生成清单来认可未知变化。
-
-### 合入前复验
-
-- 候选的 `scripts/test-sheng-efi.sh` 已分别使用候选 UI 和本分支 UI 搭配同一个
-  Android A 垫片通过。合入前仍需修复自动同步重建清单掩盖无关损坏、独立同步绕过
-  安装中断标记、维护键晚于 Android 或诊断分发的问题，并复测清单丢失恢复。
-- 同时构建两个 V4 目标、三个 EFI 包及 `checks.x86_64-linux.shengEfiUpdate`，
-  运行第 4 节的离线 flake 检查与宿主机测试。先在候选原版复现 25 项入口测试，
-  再对合成后的 Preview 重跑两套沙盒。两套脚本对 bootcmd、Android 尾 NUL、
-  多行请求、诊断及 UI 缺失后的回退有不同预期，须按目标契约分别断言。
-  原版测试通过不能证明合成环境已通过。
-- 真机前仍须核实唯一 ESP、主备 GPT 与分区无重叠、前级 RAM 和实际保留区、
-  挂起与复位路径、固件来源及完整摘要。中间 EFI 的 BlockIO 限制不约束后级固件。
-  未完成这些核验前仅作离线探针，不放行根存储。
+1. **先落候选。** 以已包含 `3c61b05` 的主线为底，保留 `ae71ef2` 的可信清单、
+   事务锁与中断恢复，`e8c3e33` 的维护键优先级和同盘读取，以及 `275e267` 的
+   世代、超时和标题保护。以上修复已在候选源码中，尚未在组合镜像上验证。
+   从 `108b872` 的最终树按下列接口移植，避免整批重放旧 EFI 和触控栈。
+2. **接入校验器和构建参数。** 先带入 `scripts/` 下的转换器、沙盒构建器和
+   三个 UniXNU 测试。四份冲突补丁均取候选版，保留候选的
+   `U/sheng/0011-sheng-spi4-touch-probe.patch` 和配套 0012，舍弃实验端异名的
+   `0011-sheng-spi4-touch-dts.patch`，避免重复应用 DTS。合入实验端 0010 的属性、
+   删除结果和目标白名单。仅在 `androidDirectProbe` 下接入 0013、`P/sheng-uboot-esp.{c,h}`
+   和 `P/sheng-uboot-handoff.c`，编入 `sheng_esp.o`、`sheng_handoff.o`。
+   保留按键、哈希校验、`CONFIG_CMD_ENV_EXISTS` 和 FAT 扇区转换检查。
+   沿候选 flake → V4 包装 → 内层 `directProbe.override` 传递 `unixnuFdSha256`，
+   仅 Preview 接受绑定，空值拒绝跳转。保留两个架构的包、checks 和原 fastboot 行为。
+3. **先合共享 Direct 环境。** 保留候选 `P/sheng-uboot-android-direct.env:15–37`
+   的充电优先和提前锁存音量减，松键或 ESP 选择失败仍可维护。用
+   `sheng_handoff select/esp` 的唯一 GPT 与会话身份校验替换首个同名命中。
+   保留候选 39–48、211–217 行的 Android 配置限长和 `sheng_load_efi` 完整读取，
+   在读前复核 ESP。UI、充电、固定回退和显式恢复均须走 1 字节至 4 MiB 的检查。
+   用实验端 `pending/decode/encode`、`sheng_stage_next` 和 `sheng_owned_next`
+   统一消费与暂存，撤销前核对归属。保留候选 `touch-fw`、`touch-probe` 时，
+   在 C 解码器补齐两种精确 LF 请求，维护模式禁止诊断及日志。检查 0011 的日志
+   与 0012 的固件查找函数，校验失败不得自行重扫同名分区。诊断日志另计写入范围。
+4. **再合 Preview 覆盖层。** 候选 `P/sheng-uboot-android-bootimg.nix:83–96`
+   用 awk 移除同名变量再追加覆盖层。共享 `preboot` 和请求处理只定义一次。
+   仅 Preview 增加 `unixnu_load`、`boot_unixnu_uefi`。统一使用一套入口状态，
+   保留候选静默启动、UI 缺失时的正常回退和 `bootmenu_4`。已消费的探针校验失败
+   只走一次同盘固定加载器，忽略返回目标。禁止在 `fallback` 或 `stop` 之后执行
+   候选 `P/sheng-uboot-ui-preview.env:16` 末尾无条件的 `run boot_linux`。
+   同步调整内层和 V4 的字符串断言，检查最终环境每个键只有一个定义。
+5. **最后叠加 EFI 菜单。** 在候选 `sheng_bls.c` 保留重复 architecture 和
+   linux/efi 指令拒绝、八行 `android_profile_valid`，复用一份 `open_regular_file`
+   探测同盘 bin 和摘要。保留候选 `sheng_boot_ui.c` 的变量删除错误、文件名长度、
+   已有超时策略和清理结果处理。仅增加 `unixnu_present`、`unixnu_ready` 对应的发现与禁用逻辑、
+   `boot_systems` 容量、分页第三项及非嵌套的六字节交接。保留独立探针、Android
+   垫片与 `efi_util`。打包器 `extraOutputs` 默认空，仅 UI 增加 preview。保留
+   `--debian-android` 长标题检查，叠加 `--unixnu` 与双系统像素基准。
+6. **复验后再配套交付。** 同时构建 Direct V4、未绑定和绑定的 Preview V4、
+   `shengEfiProbe`、`shengAndroidAEfi`、`shengBootUi` 及
+   `checks.x86_64-linux.shengEfiUpdate`。重跑第 4 节和 `bash scripts/test-sheng-efi.sh`。
+   先在候选原版分别运行 `scripts/test-sheng-uboot-ui-entry.py` 的 Direct 与 Preview，
+   再适配到带校验器的沙盒，与 `scripts/test-unixnu-uboot.py` 一起回归。
+   候选脚本 154–162 行默认创建两个同名 ESP，正常用例要改为唯一目标，保留双盘
+   同名作为拒绝写入的负例。同步调整 86–90 行暂存与复位替身，覆盖提前松键、
+   保留待办、诊断和失败后禁止二次分发。单分支的 111 项结果不覆盖组合镜像。
+   完成配套校验前不进入第 5 节设备验收或根存储阶段。
