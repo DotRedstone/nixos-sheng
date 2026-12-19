@@ -57,13 +57,49 @@ nix build ./nixos#shengUbootEfiEsp --no-write-lock-file -o out/sheng-uboot-efi-e
    执行 `sha256sum --check --strict manifest.sha256`。将
    `EFI/NixOS/*/kernel.store-path` 与传统 boot 和 rootfs 的内核路径逐字
    比对。EFI 包构建还检查 AA64 PE/COFF、FAT 布局及默认 BLS 条目。
-4. 配对实机验收后，验收提交上的 `v*` tag 可触发 `publish-release.yml`，
-   从同提交的构建记录选取附件。也可在同一 ref 手动指定 `tag_name` 与三个 run ID。
-   可选 `release_name` 留空时，标题取 tag 和经过核对的 kernel 版本。
-   正式打包重新校验两份缩小后的 ext4，以 7-Zip 流式解包逐字节比对，
-   并生成 `build-provenance.txt` 与 `sha256sums.txt`。标准组合只包含
-   传统 boot 和两种 rootfs、来源记录、校验文件及许可声明。解压任一
-   rootfs 时应下载对应的全部分卷，再打开最后的 `.zip`。
+4. 核对两个 `rootfs.build.json` 的 `username` 和 `image_size` 一致，
+   `rootfs_flake_attr` 分别匹配上表的 minimal 和 GNOME。记录各自的
+   `run_id` 和 `run_attempt`。同一提交再次构建也会生成不同的随机密码哈希，
+   必须验收实际准备发布的镜像。
+
+### 签收三组附件
+
+完成配对实机验收后，由发布维护者设置 Actions 仓库变量 `SHENG_RELEASE_APPROVAL`。
+将三个成功任务摘要中的 `boot`、`minimal`、`gnome` 对象合入同一份 JSON，
+补充发布 tag、完整提交 SHA 及两种 rootfs 共用的公开测试配置。以下占位符须全部替换。
+
+```json
+{
+  "tag": "v0.0.0-example",
+  "sha": "<40 位提交 SHA>",
+  "username": "luser",
+  "image_size": "auto",
+  "boot":    {"run_id": 101, "run_attempt": 1, "artifact_id": 201, "sha256": "<boot 原图>", "artifact_sha256": "<boot 附件>"},
+  "minimal": {"run_id": 102, "run_attempt": 1, "artifact_id": 202, "sha256": "<minimal 原图>", "artifact_sha256": "<minimal 附件>"},
+  "gnome":   {"run_id": 103, "run_attempt": 1, "artifact_id": 203, "sha256": "<GNOME 原图>", "artifact_sha256": "<GNOME 附件>"}
+}
+```
+
+ID 和重跑次数使用正整数。两个摘要均为 64 位小写十六进制，分别核对缩容前
+`.img` 与 Actions 原始 ZIP 的 SHA-256。只允许发布维护者修改签收记录。
+该变量一次对应一个版本，保留独立的验收记录，不要填入凭据。
+发布会按 ID 核对运行来源、次数、附件归属、有效期和摘要，打包后再次查询。
+缺项、附件过期、重跑或配置不符就停止，不会自动选择同 SHA 的最新运行。
+更换附件须重新验收。旧版三个可选 run ID 输入已移除。
+
+### 创建 tag 与发布
+
+- 推送签收的版本 tag，或在同一提交手动运行 `Publish Release` 并指定已有的
+  `tag_name`。可选的 `release_name` 留空时使用 tag 与核对后的内核版本。
+  删除事件不发布。打包前及发布前均检查远端 tag，附注 tag 按解引用后的提交比对。
+- 如需由工作流建 tag，在指向签收提交的 `sheng` 分支手动选择
+  `create_tag_only=true`。该任务仅允许首次执行，只创建新 ref，不覆盖已有 tag。
+  核对远端后另行手动发布，保持 `create_tag_only=false`。撤销时同时清除签收变量，
+  取消在途发布。建议限制版本 tag 的移动和删除，远端检查与创建 Release 分属两次请求。
+- 正式打包保留传统 boot，对两份 rootfs 执行 `resize2fs -M` 并复查 ext4，
+  以 7-Zip 流式解包逐字节比对。`build-provenance.txt` 记录原始摘要和构建身份，
+  `sha256sums.txt` 校验最终发布附件。解压任一 rootfs 时须下载对应的全部分卷，
+  再打开最后的 `.zip`。
 
 ## 实机验收与回退
 

@@ -21,22 +21,42 @@ on:
       release_name:
         description: "Optional title; defaults to the tag and built kernel version"
         required: false
-      kernel_run_id:
-        description: "Boot run ID (optional, for the selected commit)"
-        required: false
-      minimal_rootfs_run_id:
-        description: "Minimal rootfs run ID (optional, for the selected commit)"
-        required: false
-      gnome_rootfs_run_id:
-        description: "GNOME rootfs run ID (optional, for the selected commit)"
-        required: false
+      create_tag_only:
+        description: "Only create a new approved tag from sheng (no release)"
+        type: boolean
+        default: false
 
 concurrency:
   group: publish-release-${{ inputs.tag_name || github.ref_name }}
 
 jobs:
+  create-tag:
+    if: >-
+      github.event_name == 'workflow_dispatch' && inputs.create_tag_only &&
+      github.ref == 'refs/heads/sheng' && github.run_attempt == '1'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - name: Create a new tag only
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
+          RELEASE_TAG: ${{ inputs.tag_name }}
+          CREATE_TAG_ONLY: ${{ inputs.create_tag_only }}
+        run: |
+          set -euo pipefail
+          python3 scripts/sheng-release-artifacts.py check
+          bash scripts/sheng-release-tag.sh create
+
   release:
-    if: github.event_name == 'push' || inputs.tag_name != ''
+    if: >-
+      (github.event_name == 'push' && github.event.deleted == false) ||
+      (github.event_name == 'workflow_dispatch' && !inputs.create_tag_only && inputs.tag_name != '')
     name: Publish Combined Release
     runs-on: ubuntu-latest
     permissions:
@@ -48,6 +68,16 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Check approved runs and existing tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: |
+          set -euo pipefail
+          bash scripts/sheng-release-tag.sh verify
+          python3 scripts/sheng-release-artifacts.py check
+
       - name: Install release packaging tools
         run: |
           sudo apt update
@@ -58,75 +88,28 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
-          INPUT_KERNEL_RUN: ${{ inputs.kernel_run_id }}
-          INPUT_MINIMAL_RUN: ${{ inputs.minimal_rootfs_run_id }}
-          INPUT_GNOME_RUN: ${{ inputs.gnome_rootfs_run_id }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-
           die() { echo "$*" >&2; exit 1; }
-
-          [[ $RELEASE_TAG =~ ^v[0-9]+\.[0-9]+\.[0-9]+([+-][A-Za-z0-9.+-]+)?$ ]] ||
-            die "Invalid release tag"
-          git check-ref-format "refs/tags/$RELEASE_TAG" || die "Invalid tag ref"
-          expected_sha="$(git rev-parse HEAD)"
-          test "$expected_sha" = "$GITHUB_SHA" || die "Checkout differs from the workflow SHA"
-
-          find_run() {
-            local workflow=$1 artifact=$2 runs run_id matches
-            runs="$(gh run list --workflow "$workflow" --commit "$expected_sha" \
-              --event workflow_dispatch --status success --limit 30 --json databaseId --jq '.[].databaseId')" || return
-            for run_id in $runs; do
-              matches="$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/artifacts" \
-                --jq ".artifacts[] | select(.name == \"$artifact\" and .expired == false) | .name")" || return
-              if [[ $matches == "$artifact" ]]; then
-                printf '%s\n' "$run_id"
-                return 0
-              fi
-            done
-            return 1
-          }
-
-          download_artifact() {
-            local workflow=$1 artifact=$2 run_id=$3 destination=$4
-            if [[ -z $run_id ]]; then
-              run_id="$(find_run "$workflow" "$artifact")" ||
-                die "No successful $workflow run with $artifact for $expected_sha"
-            fi
-            [[ $run_id =~ ^[1-9][0-9]*$ ]] || die "Invalid run ID"
-            gh api "repos/$GITHUB_REPOSITORY/actions/runs/$run_id" |
-              jq -e --arg sha "$expected_sha" --arg workflow ".github/workflows/$workflow" \
-                '.head_sha == $sha and .conclusion == "success" and .event == "workflow_dispatch" and (.path | split("@")[0]) == $workflow' \
-                >/dev/null || die "Run $run_id must be a successful $workflow run for $expected_sha"
-            echo "Downloading $artifact from run $run_id" >&2
-            gh run download "$run_id" --name "$artifact" --dir "$destination" >&2 || return
-            printf '%s\n' "$run_id"
-          }
-
-          mkdir release-artifacts
+          expected_sha="$GITHUB_SHA"
+          mkdir release-artifacts release-upload
+          provenance=release-upload/build-provenance.txt
           boot_dir=release-artifacts/boot
-          boot_run="$(download_artifact kernel.yml sheng-mobile-nixos-boot "$INPUT_KERNEL_RUN" "$boot_dir")"
+          python3 scripts/sheng-release-artifacts.py download boot > "$provenance"
           boot_kernel="$(bash scripts/sheng-verify-boot-artifact.sh "$boot_dir" "$expected_sha")"
           kernel_version=${boot_kernel#*-linux-}
 
           prefix="nixos-sheng-${RELEASE_TAG}-kernel-${kernel_version}"
-          mkdir release-upload
           mv "$boot_dir/boot_sheng_nixos.img" "release-upload/${prefix}-boot.img"
-          printf 'source_revision=%s\nkernel_version=%s\nkernel_store_path=%s\nboot_run=%s\n' \
-            "$expected_sha" "$kernel_version" "$boot_kernel" "$boot_run" > release-upload/build-provenance.txt
+          printf 'source_revision=%s\nkernel_version=%s\nkernel_store_path=%s\n' \
+            "$expected_sha" "$kernel_version" "$boot_kernel" >> "$provenance"
 
-          # Download and package one rootfs at a time to limit scratch usage.
+          # 每次只展开一个 rootfs，缩容前核对签收的原始镜像摘要。
           for flavor in minimal gnome; do
-            if [[ $flavor == minimal ]]; then
-              artifact=nixos-sheng-rootfs-mobileRootfsImage
-              requested_run=$INPUT_MINIMAL_RUN
-            else
-              artifact=nixos-sheng-rootfs-mobileRootfsImageGnome
-              requested_run=$INPUT_GNOME_RUN
-            fi
             directory="release-artifacts/rootfs-$flavor"
-            run_id="$(download_artifact nixos-rootfs.yml "$artifact" "$requested_run" "$directory")"
+            python3 scripts/sheng-release-artifacts.py download "$flavor" >> "$provenance"
             for file in rootfs.source-revision rootfs.kernel.store-path rootfs.sha256; do
               [[ -f $directory/$file && ! -L $directory/$file ]] || die "Invalid $flavor $file"
             done
@@ -139,7 +122,6 @@ jobs:
               die "Expected exactly one $flavor rootfs image"
             (cd "$directory" && sha256sum -- "${images[0]##*/}" | cmp - rootfs.sha256) ||
               die "$flavor rootfs image checksum mismatch"
-            printf '%s_rootfs_run=%s\n' "$flavor" "$run_id" >> release-upload/build-provenance.txt
 
             # Stage-1 grows this filesystem to fill linux on first boot.
             output="release-upload/${prefix}-rootfs-${flavor}.img"
@@ -209,6 +191,13 @@ jobs:
           printf "\n## Build provenance\n\nSource commit: \`%s\`. See \`build-provenance.txt\` and \`sha256sums.txt\`.\n" \
             "$RELEASE_SHA"
 
+      - name: Recheck artifact IDs after packaging
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHENG_RELEASE_APPROVAL: ${{ vars.SHENG_RELEASE_APPROVAL }}
+          RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
+        run: python3 scripts/sheng-release-artifacts.py check
+
       - name: Create Combined Release
         env:
           GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
@@ -218,16 +207,8 @@ jobs:
           RELEASE_SHA: ${{ steps.artifacts.outputs.head_sha }}
         run: |
           set -euo pipefail
-          # GitHub ignores --target when a tag already exists. Check both
-          # lightweight and annotated tags before attaching any files.
-          tag_refs="$(git ls-remote origin "refs/tags/$RELEASE_TAG" "refs/tags/$RELEASE_TAG^{}")"
-          if [[ -n $tag_refs ]]; then
-            tag_commit="$(awk 'NR == 1 { commit=$1 } $2 ~ /\^\{\}$/ { commit=$1 } END { print commit }' <<< "$tag_refs")"
-            test "$tag_commit" = "$RELEASE_SHA" || {
-              echo "Tag $RELEASE_TAG points to $tag_commit, expected $RELEASE_SHA" >&2
-              exit 1
-            }
-          fi
-          gh release create "$RELEASE_TAG" release-upload/* --target "$RELEASE_SHA" \
+          test "$RELEASE_SHA" = "$GITHUB_SHA"
+          bash scripts/sheng-release-tag.sh verify
+          gh release create "$RELEASE_TAG" release-upload/* --verify-tag \
             --title "${RELEASE_NAME:-NixOS Sheng $RELEASE_TAG (kernel $KERNEL_VERSION)}" \
             --notes-file release-body.md

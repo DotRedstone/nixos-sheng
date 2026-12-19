@@ -133,6 +133,7 @@ jobs:
           bash scripts/sheng-verify-boot-artifact.sh out/kernel "$GITHUB_SHA"
 
       - name: Upload kernel artifact
+        id: approved_candidate
         if: inputs.upload_artifact
         uses: actions/upload-artifact@v7
         with:
@@ -149,3 +150,11 @@ jobs:
           path: out/touchscreen-module/
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record candidate IDs and original checksums
+        if: inputs.upload_artifact
+        env:
+          ARTIFACT_ID: ${{ steps.approved_candidate.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.approved_candidate.outputs.artifact-digest }}
+          ROLE: boot
+        run: python3 scripts/sheng-release-artifacts.py summary "$ROLE" >> "$GITHUB_STEP_SUMMARY"

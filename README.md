@@ -239,8 +239,10 @@ Open the Actions tab and run these workflows on the `sheng` branch:
   file.
 
 Kernel and RootFS builds only upload artifacts. Disable `upload_artifact`
-for a build-only check. Only `Publish Release` can publish, on a version tag
-push or an explicit manual tag.
+for a build-only check. Before publishing, record all three accepted builds in
+the `SHENG_RELEASE_APPROVAL` repository variable. `Publish Release` requires an
+existing version tag at the approved commit for both tag pushes and manual runs.
+The separate `create_tag_only` option creates a tag without publishing.
 For Linux 7.3 candidate builds, use the same commit for boot and both rootfs
 variants. See the [Mobile NixOS candidate guide](docs/mobile-nixos-7.3-rc_zh.md)
 for workflow inputs, optional EFI pairing, and rollback.

@@ -1,5 +1,9 @@
 # 2026-12-19 GitHub Actions 与本地回归审计
 
+本文记录 `ff214ee` 的审计结果。后续修订取消了自动选包，正式发布按
+[三组签收记录](mobile-nixos-7.3-rc_zh.md#签收三组附件)核对已有 tag 和附件。
+新增发布回归与候选分支的双模式检查见[集成门禁](ci-merge-readiness_zh.md#集成后预期门禁)。
+
 审计基线为 `exp/ci-release-hardening` 的 `15c3d7b`，覆盖全部 8 个 workflow、
 宿主测试和相关打包脚本。验证环境为 x86_64 Linux、Nix 2.35.6，全程离线。
 修正后宿主测试 14 项全部通过，另有 2 个真机脚本明确排除。本机 flake 检查和

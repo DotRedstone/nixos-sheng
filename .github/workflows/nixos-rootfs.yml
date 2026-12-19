@@ -208,14 +208,22 @@ jobs:
 
       - name: Record rootfs provenance
         env:
+          ROOTFS_FLAKE_ATTR: ${{ inputs.rootfs_flake_attr }}
+          INPUT_USERNAME: ${{ inputs.username }}
+          IMAGE_SIZE: ${{ inputs.image_size }}
           KERNEL_PATH: ${{ steps.stage2.outputs.kernel }}
         run: |
           set -euo pipefail
           printf '%s\n' "$GITHUB_SHA" > out/rootfs.source-revision
           printf '%s\n' "$KERNEL_PATH" > out/rootfs.kernel.store-path
           (cd out && sha256sum nixos-sheng-*.img > rootfs.sha256)
+          jq -n --arg username "$INPUT_USERNAME" --arg image_size "$IMAGE_SIZE" \
+            --arg rootfs_flake_attr "$ROOTFS_FLAKE_ATTR" --argjson run_id "$GITHUB_RUN_ID" \
+            --argjson run_attempt "$GITHUB_RUN_ATTEMPT" \
+            '{ $username, $image_size, $rootfs_flake_attr, $run_id, $run_attempt }' > out/rootfs.build.json
 
       - name: Upload artifact
+        id: approved_candidate
         if: inputs.upload_artifact
         uses: actions/upload-artifact@v7
         with:
@@ -225,5 +233,14 @@ jobs:
             out/rootfs.source-revision
             out/rootfs.kernel.store-path
             out/rootfs.sha256
+            out/rootfs.build.json
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record candidate IDs and original checksums
+        if: inputs.upload_artifact
+        env:
+          ARTIFACT_ID: ${{ steps.approved_candidate.outputs.artifact-id }}
+          ARTIFACT_DIGEST: ${{ steps.approved_candidate.outputs.artifact-digest }}
+          ROLE: ${{ inputs.rootfs_flake_attr == 'mobileRootfsImageGnome' && 'gnome' || 'minimal' }}
+        run: python3 scripts/sheng-release-artifacts.py summary "$ROLE" >> "$GITHUB_STEP_SUMMARY"

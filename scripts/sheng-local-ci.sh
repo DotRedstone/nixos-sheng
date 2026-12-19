@@ -105,6 +105,46 @@ for test_file in scripts/test-* nixos/tests/test-*; do
       echo "EXCLUDE $test_file (device only)"
       excluded=$((excluded + 1))
       continue ;;
+    test-sheng-uboot-ui-entry.py)
+      # 候选分支才提供此脚本。两种路由都需要完整的 sandbox64 构建目录。
+      if $quick; then
+        echo "DEFER $test_file (full mode: DirectV4 + Preview)"
+        continue
+      fi
+      sandbox=${SHENG_UBOOT_SANDBOX:-${SANDBOX64:-out/sandbox64}/u-boot}
+      missing=()
+      for tool in python3 sfdisk mformat mmd mcopy mtype; do
+        command -v "$tool" >/dev/null || missing+=("$tool")
+      done
+      [[ -f $sandbox && -x $sandbox ]] || missing+=("SHENG_UBOOT_SANDBOX ($sandbox)")
+      for companion in u-boot.dtb lib/efi_loader/helloworld.efi; do
+        [[ -s $(dirname "$sandbox")/$companion ]] || missing+=("$companion")
+      done
+      if (( ${#missing[@]} )); then skip "missing: ${missing[*]}"; continue; fi
+
+      for mode in DirectV4 Preview; do
+        args=()
+        if [[ $mode == DirectV4 ]]; then
+          image=${SHENG_UBOOT_DIRECT_IMG:-}
+          attr=shengUbootAndroidDirectV4ProbeBootimg
+          args=(--direct)
+        else
+          image=${SHENG_UBOOT_PREVIEW_IMG:-}
+          attr=shengUbootUiPreviewBootimg
+        fi
+        if [[ -z $image ]]; then
+          command -v nix >/dev/null || { skip "$mode needs nix or a matching image"; continue; }
+          if ! image=$(nix build --offline "./nixos#$attr" --no-write-lock-file \
+              --option builders "" --no-link --print-out-paths); then
+            echo "FAIL $mode image build" >&2
+            failed=$((failed + 1))
+            continue
+          fi
+        fi
+        [[ -f $image && -s $image ]] || { skip "$mode image missing: $image"; continue; }
+        run_check "$test_file ($mode)" python3 -B "$test_file" "${args[@]}" "$image" "$sandbox"
+      done
+      continue ;;
     test-boot-animation.py)
       [[ -x $painter ]] || { skip 'SHENG_FB_PAINTER or cc + Pillow + fontTools + Inter.ttc'; continue; }
       [[ -d $assets ]] || { skip 'SHENG_BOOT_ANIMATION (directory with .sfb assets)'; continue; }
@@ -120,7 +160,8 @@ for test_file in scripts/test-* nixos/tests/test-*; do
       args=("$charging" "$painter") ;;
     test-sheng-boot-artifact.sh) needs=(cmp sha256sum) ;;
     test-sheng-device-preflight.py) needs=(bash cmp sha256sum xargs) ;;
-    test-sheng-efi.sh) needs=(flock sha256sum) ;;
+    test-sheng-efi.sh) needs=(python3 flock sha256sum) ;;
+    test-sheng-release.py) needs=(bash git awk) ;;
     test-sheng-reboot-bootloader-marker.pl) args=(nixos/scripts/sheng-reboot-bootloader.pl) ;;
     test-sheng-rootfs-image.sh)
       needs=(fakeroot mkfs.ext4 debugfs e2fsck dumpe2fs resize2fs tune2fs) ;;

@@ -181,19 +181,18 @@ class PreflightTests(unittest.TestCase):
         (boot_dir / (BOOT_NAME + ".source-revision")).write_text(COMMIT + "\n")
         esp = esp_dir / "sheng-uboot-efi-esp/esp"
         entry = f"nixos-sheng-{PAYLOAD_ID}.conf"
-        files = {"EFI/BOOT/BOOTAA64.EFI": "efi", "loader/loader.conf": f"default {entry}\n",
+        files = {"EFI/BOOT/BOOTAA64.EFI": "efi",
+                 "loader/loader.conf": f"default {entry}\ntimeout 3\nconsole-mode keep\neditor no\n",
                  "loader/entries.srel": "type1\n", f"{PAYLOAD}/kernel.store-path": KERNEL + "\n",
-                 f"loader/entries/{entry}": f"linux /{PAYLOAD}/linux\ninitrd /{PAYLOAD}/initrd\n"
+                 f"loader/entries/{entry}": f"title NixOS Sheng ({PAYLOAD_ID})\nversion {PAYLOAD_ID}\n"
+                 f"sort-key nixos-sheng\narchitecture aa64\nlinux /{PAYLOAD}/linux\ninitrd /{PAYLOAD}/initrd\n"
                  f"devicetree /{PAYLOAD}/sm8550-xiaomi-sheng.dtb\noptions private-cmdline\n"}
         files.update({f"{PAYLOAD}/{name}": name for name in ("initrd", "linux", "sm8550-xiaomi-sheng.dtb")})
         for path, contents in files.items():
             target = esp / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_text(contents)
-        manifest = "".join(f"{sha(data.encode())}  {path}\n" for path, data in files.items())
-        (esp / "manifest.sha256").write_text(manifest)
-        (esp_dir / "sheng-uboot-efi-esp.manifest.sha256").write_text(
-            f"{sha(manifest.encode())}  out/sheng-uboot-efi-esp/esp/manifest.sha256\n")
+        self.refresh_esp_manifest(esp)
         (esp_dir / "sheng-uboot-efi-esp.source-revision").write_text(COMMIT + "\n")
         rootfs = self.directory / "nixos-sheng-fake.img"
         rootfs.write_bytes(b"rootfs")
@@ -201,6 +200,51 @@ class PreflightTests(unittest.TestCase):
         (self.directory / "rootfs.kernel.store-path").write_text(KERNEL + "\n")
         (self.directory / "rootfs.sha256").write_text(f"{sha(b'rootfs')}  {rootfs.name}\n")
         return ["artifacts", "--commit", COMMIT, "--boot-dir", boot_dir, "--esp-dir", esp_dir, "--rootfs", rootfs], esp
+
+    def refresh_esp_manifest(self, esp):
+        paths = sorted(p for tree in ("EFI", "loader") for p in (esp / tree).rglob("*") if p.is_file())
+        manifest = "".join(f"{sha(p.read_bytes())}  {p.relative_to(esp)}\n" for p in paths)
+        (esp / "manifest.sha256").write_text(manifest)
+        (esp.parents[1] / "sheng-uboot-efi-esp.manifest.sha256").write_text(
+            f"{sha(manifest.encode())}  out/sheng-uboot-efi-esp/esp/manifest.sha256\n")
+
+    def test_artifact_contradictions_with_valid_checksums(self):
+        args, esp = self.artifact_fixture()
+        entry = esp / f"loader/entries/nixos-sheng-{PAYLOAD_ID}.conf"
+        conf = esp / "loader/loader.conf"
+        srel = esp / "loader/entries.srel"
+        cases = [(conf, "default other.conf\n" + conf.read_text()),
+                 (conf, conf.read_text() + "default other.conf\n"),
+                 (conf, conf.read_text() * 2),
+                 (srel, "type2\n"), (srel, "type1\nextra\n")]
+        for key in ("linux", "initrd", "devicetree", "options", "efi"):
+            cases.append((entry, entry.read_text() + f"{key} /other\n"))
+        for path, contents in cases:
+            with self.subTest(path=path.name, contents=contents.splitlines()[-1]):
+                original = path.read_text()
+                path.write_text(contents)
+                self.refresh_esp_manifest(esp)
+                self.assertIn("check artifact layout", self.sample(*args, status=1)["issues"][0])
+                path.write_text(original)
+        self.refresh_esp_manifest(esp)
+        self.sample(*args)
+
+    def test_artifact_extra_outer_records_and_top_level_content(self):
+        args, esp = self.artifact_fixture()
+        for path in (self.directory / "boot" / (BOOT_NAME + ".sha256"),
+                     esp.parents[1] / "sheng-uboot-efi-esp.manifest.sha256"):
+            original = path.read_bytes()
+            for suffix in (original, b"\n", b"extra"):
+                with self.subTest(path=path.name, length=len(suffix)):
+                    path.write_bytes(original + suffix)
+                    self.assertIn("SHA-256 mismatch", self.sample(*args, status=1)["issues"][0])
+            path.write_bytes(original)
+        for extra in (esp / ".hidden", esp / "SHENG", esp / "loader/entries/other.conf"):
+            with self.subTest(extra=extra.name):
+                extra.write_bytes(b"extra")
+                self.refresh_esp_manifest(esp)
+                self.sample(*args, status=1)
+                extra.unlink()
 
     def test_artifact_verifier_and_rootfs_pair(self):
         args, _ = self.artifact_fixture()

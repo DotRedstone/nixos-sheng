@@ -205,7 +205,9 @@ Home Manager profile，用户配置必须由下游模块提供。
 - `Check Public Flake`：验证公开构造器与仓库锁文件。
 
 Kernel 和 RootFS 只上传构建产物，关闭 `upload_artifact` 可仅做构建检查。
-只有 `Publish Release` 会在推送版本 tag 或手动指定 tag 时发布。
+正式发布前，将三组已验收的构建记录写入仓库变量 `SHENG_RELEASE_APPROVAL`。
+推送版本 tag 或手动运行 `Publish Release` 时，远端 tag 必须指向签收提交。
+单独选择 `create_tag_only` 只建 tag，不发布。
 Linux 7.3 的 boot 和两种 rootfs 从同一提交构建。工作流参数、可选 EFI 配对和
 回退步骤见 [Mobile NixOS 候选版指南](docs/mobile-nixos-7.3-rc_zh.md)。
 
