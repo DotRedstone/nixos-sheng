@@ -137,7 +137,9 @@ for patch in "${patches[@]}"; do
         a3) sed -n '/^int cs35l43_remove(/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3.h" ;;
         w1) sed -n -E '/^int ath12k_core_(suspend|resume_early|resume)\(/,/^}/p' \
                 "$ath/core.c" >"$tmp/w1.h" ;;
-        w2) sed -n '/^int ath12k_mhi_start(/,/^}/p' "$ath/mhi.c" >"$tmp/w2.h"
+        w2) sed -n '/^int mhi_reset_failed_start(/,/^}/p' "$tree/drivers/bus/mhi/host/pm.c" >"$tmp/w2.h"
+            sed -n -E '/^(static void ath12k_mhi_rddm|int ath12k_mhi_(start|cleanup_failed_start))\(/,/^}/p' \
+                "$ath/mhi.c" >>"$tmp/w2.h"
             sed -n '/^int ath12k_pci_power_up(/,/^}/p' "$ath/pci.c" >>"$tmp/w2.h" ;;
         g1) sed -n '/^int pmic_glink_send(/,/^}/p' "$tree/drivers/soc/qcom/pmic_glink.c" >"$tmp/g1.h" ;;
     esac
@@ -146,6 +148,6 @@ for patch in "${patches[@]}"; do
         cmp "$src/$path" "$tree/$path"
     done
 done
-gcc -std=gnu11 -Wall -Werror -I"$tmp" scripts/test-sheng-7.3-pm.c -o "$tmp/check-pm"
-"$tmp/check-pm"
+gcc -pthread -std=gnu11 -Wall -Werror -I"$tmp" scripts/test-sheng-7.3-pm.c -o "$tmp/check-pm"
+timeout 30s "$tmp/check-pm"
 echo 'sheng 7.3 independent patch, DTC, AArch64 and PM mock checks passed'

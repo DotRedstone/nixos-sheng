@@ -1,32 +1,298 @@
-Subject: [RFC] wifi: ath12k: unwind MHI preparation and PCI state on failed start
+Subject: [RFC] wifi: ath12k: gate failed-start cleanup on a checked MHI reset
 
 Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
 For isolated testing only. Not part of the distribution kernel.
 
+diff --git a/drivers/bus/mhi/host/pm.c b/drivers/bus/mhi/host/pm.c
+--- a/drivers/bus/mhi/host/pm.c
++++ b/drivers/bus/mhi/host/pm.c
+@@ -1317,6 +1317,57 @@
+ }
+ EXPORT_SYMBOL(mhi_sync_power_up);
+ 
++/*
++ * Only for a failed synchronous start, with new starts and recovery excluded.
++ * Link-down teardown can skip RESET. A failed disable enqueue leaves the
++ * controller outside DISABLE. Neither case permits unconditional unprepare.
++ */
++int mhi_reset_failed_start(struct mhi_controller *mhi_cntrl)
++{
++	enum mhi_ee_type ee;
++	u32 version, check, ready;
++	int ret;
++
++	flush_work(&mhi_cntrl->st_worker);
++	guard(mutex)(&mhi_cntrl->pm_mutex);
++	if (mhi_cntrl->pm_state != MHI_PM_DISABLE ||
++	    atomic_read(&mhi_cntrl->pending_pkts) ||
++	    atomic_read(&mhi_cntrl->dev_wake))
++		return -EBUSY;
++
++	ret = mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHIVER, &version);
++	if (ret || !version || version == U32_MAX)
++		return ret ?: -ENODEV;
++	ee = mhi_get_exec_env(mhi_cntrl);
++	if (ee >= MHI_EE_MAX || ee == MHI_EE_RDDM)
++		return -EIO;
++
++	ret = mhi_write_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
++				  MHICTRL_RESET_MASK, 1);
++	if (ret)
++		return ret;
++	ret = mhi_poll_reg_field(mhi_cntrl, mhi_cntrl->regs, MHICTRL,
++				 MHICTRL_RESET_MASK, 0, 25000, mhi_cntrl->timeout_ms);
++	if (ret)
++		return ret;
++
++	/* Require an accessible endpoint and a post-reset execution state. */
++	ret = mhi_read_reg(mhi_cntrl, mhi_cntrl->regs, MHIVER, &check);
++	if (ret || check != version)
++		return ret ?: -ENODEV;
++	ee = mhi_get_exec_env(mhi_cntrl);
++	if (MHI_IN_PBL(ee))
++		return 0;
++	if (ee != MHI_EE_AMSS || mhi_get_mhi_state(mhi_cntrl) != MHI_STATE_READY)
++		return -EIO;
++	ret = mhi_read_reg_field(mhi_cntrl, mhi_cntrl->regs, MHISTATUS,
++				 MHISTATUS_READY_MASK, &ready);
++	if (ret)
++		return ret;
++	return ready ? 0 : -EIO;
++}
++EXPORT_SYMBOL_GPL(mhi_reset_failed_start);
++
+ int mhi_force_rddm_mode(struct mhi_controller *mhi_cntrl)
+ {
+ 	struct device *dev = &mhi_cntrl->mhi_dev->dev;
+diff --git a/include/linux/mhi.h b/include/linux/mhi.h
+--- a/include/linux/mhi.h
++++ b/include/linux/mhi.h
+@@ -638,6 +638,7 @@
+  * @mhi_cntrl: MHI controller
+  */
+ int mhi_sync_power_up(struct mhi_controller *mhi_cntrl);
++int mhi_reset_failed_start(struct mhi_controller *mhi_cntrl);
+ 
+ /**
+  * mhi_power_down - Power down the MHI device and also destroy the
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1060,6 +1060,12 @@
+ 	struct work_struct restart_work;
+ 	struct workqueue_struct *workqueue_aux;
+ 	struct work_struct reset_work;
++	struct mutex mhi_power_lock;
++	spinlock_t mhi_start_lock; /* protects ownership shared with RDDM */
++	bool mhi_reset_pending;
++	bool mhi_starting;
++	bool mhi_start_crash;
++	bool mhi_blocked;
+ 	atomic_t reset_count;
+ 	atomic_t recovery_count;
+ 	bool is_reset;
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -1657,7 +1657,7 @@
+ 	complete(&ab->restart_completed);
+ }
+ 
+-static void ath12k_core_reset(struct work_struct *work)
++static void ath12k_core_do_reset(struct work_struct *work)
+ {
+ 	struct ath12k_base *ab = container_of(work, struct ath12k_base, reset_work);
+ 	struct ath12k_hw_group *ag = ab->ag;
+@@ -1750,6 +1750,15 @@
+ 	mutex_unlock(&ag->mutex);
+ }
+ 
++static void ath12k_core_reset(struct work_struct *work)
++{
++	struct ath12k_base *ab = container_of(work, struct ath12k_base, reset_work);
++
++	ath12k_core_do_reset(work);
++	guard(spinlock_irqsave)(&ab->mhi_start_lock);
++	ab->mhi_reset_pending = false;
++}
++
+ enum ath12k_qmi_mem_mode ath12k_core_get_memory_mode(struct ath12k_base *ab)
+ {
+ 	unsigned long total_ram;
+@@ -2270,6 +2279,8 @@
+ 	init_waitqueue_head(&ab->peer_mapping_wq);
+ 	init_waitqueue_head(&ab->wmi_ab.tx_credits_wq);
+ 	INIT_WORK(&ab->restart_work, ath12k_core_restart);
++	mutex_init(&ab->mhi_power_lock);
++	spin_lock_init(&ab->mhi_start_lock);
+ 	INIT_WORK(&ab->reset_work, ath12k_core_reset);
+ 	INIT_WORK(&ab->rfkill_work, ath12k_rfkill_work);
+ 	INIT_WORK(&ab->dump_work, ath12k_coredump_upload);
 diff --git a/drivers/net/wireless/ath/ath12k/mhi.c b/drivers/net/wireless/ath/ath12k/mhi.c
 --- a/drivers/net/wireless/ath/ath12k/mhi.c
 +++ b/drivers/net/wireless/ath/ath12k/mhi.c
-@@ -490,8 +490,10 @@
- 		goto out;
+@@ -135,6 +135,22 @@
+ 	}
+ }
  
- 	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_ON);
--	if (ret)
-+	if (ret) {
-+		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
- 		goto out;
++static void ath12k_mhi_rddm(struct ath12k_base *ab)
++{
++	guard(spinlock_irqsave)(&ab->mhi_start_lock);
++	if (ab->mhi_starting) {
++		WRITE_ONCE(ab->mhi_start_crash, true);
++		return;
 +	}
++	if (ab->mhi_blocked || ab->mhi_reset_pending ||
++	    test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))
++		return;
++
++	set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
++	set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
++	ab->mhi_reset_pending = queue_work(ab->workqueue_aux, &ab->reset_work);
++}
++
+ static void ath12k_mhi_op_status_cb(struct mhi_controller *mhi_cntrl,
+ 				    enum mhi_callback cb)
+ {
+@@ -149,23 +165,20 @@
+ 		ath12k_warn(ab, "firmware crashed: MHI_CB_SYS_ERROR\n");
+ 		break;
+ 	case MHI_CB_EE_RDDM:
+-		if (ab_pci->mhi_pre_cb == MHI_CB_EE_RDDM) {
++		if (READ_ONCE(ab_pci->mhi_pre_cb) == MHI_CB_EE_RDDM &&
++		    !READ_ONCE(ab->mhi_starting)) {
+ 			ath12k_dbg(ab, ATH12K_DBG_BOOT,
+ 				   "do not queue again for consecutive RDDM event\n");
+ 			break;
+ 		}
  
- 	return 0;
+-		if (!(test_bit(ATH12K_FLAG_UNREGISTERING, &ab->dev_flags))) {
+-			set_bit(ATH12K_FLAG_CRASH_FLUSH, &ab->dev_flags);
+-			set_bit(ATH12K_FLAG_RECOVERY, &ab->dev_flags);
+-			queue_work(ab->workqueue_aux, &ab->reset_work);
+-		}
++		ath12k_mhi_rddm(ab);
+ 		break;
+ 	default:
+ 		break;
+ 	}
  
+-	ab_pci->mhi_pre_cb = cb;
++	WRITE_ONCE(ab_pci->mhi_pre_cb, cb);
+ }
+ 
+ static int ath12k_mhi_op_read_reg(struct mhi_controller *mhi_cntrl,
+@@ -499,6 +512,27 @@
+ 	return ret;
+ }
+ 
++/* Caller owns mhi_power_lock, masked MSI and excluded reset_work. */
++int ath12k_mhi_cleanup_failed_start(struct ath12k_pci *ab_pci)
++{
++	struct ath12k_base *ab = ab_pci->ab;
++	int ret;
++
++	if (!test_bit(ATH12K_MHI_INIT, &ab_pci->mhi_state))
++		return 0;
++	if (READ_ONCE(ab->mhi_start_crash))
++		return -EBUSY;
++
++	/* sync_power_up already requested shutdown on a mission timeout. */
++	ret = mhi_reset_failed_start(ab_pci->mhi_ctrl);
++	if (ret)
++		return ret;
++	if (READ_ONCE(ab->mhi_start_crash))
++		return -EBUSY;
++
++	return ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
++}
++
+ void ath12k_mhi_stop(struct ath12k_pci *ab_pci, bool is_suspend)
+ {
+ 	/* During suspend we need to use mhi_power_down_keep_dev()
+diff --git a/drivers/net/wireless/ath/ath12k/mhi.h b/drivers/net/wireless/ath/ath12k/mhi.h
+--- a/drivers/net/wireless/ath/ath12k/mhi.h
++++ b/drivers/net/wireless/ath/ath12k/mhi.h
+@@ -32,6 +32,7 @@
+ };
+ 
+ int ath12k_mhi_start(struct ath12k_pci *ar_pci);
++int ath12k_mhi_cleanup_failed_start(struct ath12k_pci *ab_pci);
+ void ath12k_mhi_stop(struct ath12k_pci *ar_pci, bool is_suspend);
+ int ath12k_mhi_register(struct ath12k_pci *ar_pci);
+ void ath12k_mhi_unregister(struct ath12k_pci *ar_pci);
 diff --git a/drivers/net/wireless/ath/ath12k/pci.c b/drivers/net/wireless/ath/ath12k/pci.c
 --- a/drivers/net/wireless/ath/ath12k/pci.c
 +++ b/drivers/net/wireless/ath/ath12k/pci.c
-@@ -1457,6 +1457,8 @@
+@@ -1439,7 +1439,22 @@
+ int ath12k_pci_power_up(struct ath12k_base *ab)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+-	int ret;
++	int ret, cleanup = 0;
++
++	if (!mutex_trylock(&ab->mhi_power_lock))
++		return -EBUSY;
++
++	spin_lock_irq(&ab->mhi_start_lock);
++	if (ab->mhi_blocked ||
++	    (ab->mhi_reset_pending && current_work() != &ab->reset_work) ||
++	    test_bit(ATH12K_MHI_INIT, &ab_pci->mhi_state)) {
++		spin_unlock_irq(&ab->mhi_start_lock);
++		mutex_unlock(&ab->mhi_power_lock);
++		return -EBUSY;
++	}
++	ab->mhi_start_crash = false;
++	WRITE_ONCE(ab->mhi_starting, true);
++	spin_unlock_irq(&ab->mhi_start_lock);
+ 
+ 	ab_pci->register_window = 0;
+ 	clear_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags);
+@@ -1457,21 +1472,40 @@
  
  	ret = ath12k_mhi_start(ab_pci);
  	if (ret) {
+-		ath12k_err(ab, "failed to start mhi: %d\n", ret);
+-		return ret;
+-	}
+-
+-	if (ab->static_window_map)
 +		ath12k_pci_msi_disable(ab_pci);
++		cleanup = ath12k_mhi_cleanup_failed_start(ab_pci);
++	} else if (ab->static_window_map) {
+ 		ath12k_pci_select_static_window(ab_pci);
++	}
+ 
+-	return 0;
++	spin_lock_irq(&ab->mhi_start_lock);
++	WRITE_ONCE(ab->mhi_starting, false);
++	if (ab->mhi_start_crash)
++		cleanup = cleanup ?: -EBUSY;
++	ab->mhi_blocked = !!cleanup;
++	spin_unlock_irq(&ab->mhi_start_lock);
++
++	if (cleanup) {
++		if (!ret) {
++			ath12k_pci_msi_disable(ab_pci);
++			ret = -EIO;
++		}
++		ath12k_err(ab, "MHI start %d, restart blocked: %d\n", ret, cleanup);
++	} else if (ret) {
 +		ath12k_pci_aspm_restore(ab_pci);
- 		ath12k_err(ab, "failed to start mhi: %d\n", ret);
- 		return ret;
- 	}
++		ath12k_err(ab, "failed to start mhi: %d\n", ret);
++	}
++	mutex_unlock(&ab->mhi_power_lock);
++	return ret;
+ }
+ 
+ void ath12k_pci_power_down(struct ath12k_base *ab, bool is_suspend)
+ {
+ 	struct ath12k_pci *ab_pci = ath12k_pci_priv(ab);
+ 
+-	if (!test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
++	guard(mutex)(&ab->mhi_power_lock);
++	if (ab->mhi_blocked ||
++	    !test_bit(ATH12K_PCI_FLAG_INIT_DONE, &ab_pci->flags))
+ 		return;
+ 
+ 	/* restore aspm in case firmware bootup fails */
