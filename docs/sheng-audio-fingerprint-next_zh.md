@@ -64,7 +64,7 @@ logs=$(mktemp -d "$HOME/sheng-audio.XXXXXXXX")
 
 ### 先固定真正的用户态接口
 
-基于内核 PR #5 的 `drivers/input/misc/fpc1552.c` blob `a0719be389da6047163327b8c74c50371b6898e0`。本地缺少 `fdd45d29` 完整提交，行号按经哈希核对的归档补丁结果。先单独移植 Kconfig、Makefile、资源驱动和板级节点，保留 `125eb0c` 的显示修复。当前主线没有该驱动，单加 `CONFIG_INPUT_FPC1552=y` 会被 olddefconfig 丢弃。
+基于内核 PR #5 的 `drivers/input/misc/fpc1552.c` blob `a0719be389da6047163327b8c74c50371b6898e0`。本地缺少 `fdd45d29` 完整提交，行号按经哈希核对的归档补丁结果。[参考补丁](patches/fpc1553-wake-cleanup-draft.patch)以 `125eb0c` 为目标，携带原候选的 Kconfig、Makefile、板级节点及修订过的资源驱动。它是独立草案，不能叠加到已应用内核 PR #5 的树上。当前主线没有该驱动，单加 `CONFIG_INPUT_FPC1552=y` 会被 olddefconfig 丢弃。
 
 `nixos/packages/xiaomi-sheng-fingerprint.nix:23–42` 固定 `xiaomi-sheng-fingerprint@76e7301163b0e708f609c9864b3e5833e9f57402`。`patches/libfprint/0001-libfprint-add-fpc1553.patch:33` 默认访问 `/sys/bus/platform/devices/fingerprint_fpc`。以下行号来自其 `backend/src/fpc_qtee_client.c`，另计本仓补丁。
 
@@ -77,56 +77,23 @@ logs=$(mktemp -d "$HOME/sheng-audio.XXXXXXXX")
 
 本仓 `nixos/patches/xiaomi-sheng-fingerprint/0001-qualify-finger-before-immediate-capture.patch` 已改变采集资格判断。命令完成 IRQ 也可能是短脉冲，不能据此确认手指或解锁。不要把资源控制驱动扩展为生物识别判定器。
 
-### 补丁一　按所有权回收唤醒资源
+### 草案中的唤醒、事件与下电
 
-原 268–332 行在请求线程 IRQ 后执行 `device_init_wakeup(true)` 和 `dev_pm_set_wake_irq()`，只在 remove 清理。probe 失败不会调用 remove。`include/linux/pm_wakeup.h:234–260` 先设 capable 再启用唤醒源，后者可能失败。此版本 `devm_device_init_wakeup()` 未传播内部初始化错误。可在设备原本不具备唤醒能力时先登记回收动作，再显式检查返回值。
+- **资源所有权。** 原 268–332 行在 probe 失败时不会运行 remove。草案限制在 `xiaomi,sheng`，只对带 `wakeup-source` 的节点注册 `devm_pm_set_wake_irq`。若平台没有预设 capability，驱动用 `device_set_wakeup_capable(dev, true)` 创建可选能力，**默认不开启唤醒**，紧接着用 `devm_add_action_or_reset` 登记撤销。保留平台已有能力和策略。详见 `include/linux/pm_wakeup.h:224–260`、`drivers/base/power/wakeirq.c:84–133`。避免依赖不传播内部错误的 `devm_device_init_wakeup`，不叠加手工 IRQ wake 操作。
+- **回收顺序。** 线程 IRQ 从 `IRQF_NO_AUTOEN` 开始，申请成功后才登记关闭电源的动作，最后登记 wake IRQ。probe 失败与解绑均由 devres 按已取得的资源逆序执行，先解绑 wake IRQ，再同步停用已准备的 IRQ、下电，随后释放线程 IRQ，最后只撤销本驱动创建的能力。下电动作必须早于释放 IRQ。
+- **统一开关。** 删除私有 `wakeup_enabled`，`wakeup_enable` 和 `power/wakeup` 读同一 PM 状态。私有写入支持旧参数、幂等和错误传播。线程仅在 `device_may_wakeup` 为真时提交 2 秒事件。预先授权、传感器上电与物理 IRQ 是不同状态，仍需验证用户态异常退出后的唤醒策略。
+- **保留单读者语义。** 线程累计 `irq_count`、置 pending 再通知。`irq` 先成功读 GPIO，再以 `atomic_xchg` 消费未读边沿。多个脉冲可合并，`ack` 不清 pending，其他写入报 `-EINVAL`。观察者只能读 `irq_count`。`fingerdown_wait` 保留参数及准备状态检查，未准备报 `-EHOSTDOWN`，取消无消费者的布尔存储，不过滤失指 IRQ。
+- **串行化。** 同一 mutex 覆盖 prepare、reset、读 IRQ、兼容等待和清理。IRQ 线程不取该锁。旧会话同步禁用后清 pending，复位前重新开 IRQ 以保留新的短脉冲。复位与电平读取成功才提交 prepared，失败返回首错并回滚。仅在 regulator_disable 成功时清 powered，失败时保留电源引用供后续清理。软件 pending 清理不能保证控制器没有锁存的旧边沿。
 
-以下 helper 放在 probe 前。在原 `devm_add_action_or_reset(dev, fpc1552_power_off, fpc)` 成功之后，用第二段替换原 308–321 行。
+### 离线复核
 
-```c
-static void fpc1552_disable_wakeup(void *data)
-{
-	device_init_wakeup(data, false);
-}
+```bash
+bash scripts/test-sheng-fpc1553-patch.sh "$KERNEL_REPO"
 ```
 
-```c
-if (!device_can_wakeup(dev)) {
-	ret = devm_add_action_or_reset(dev, fpc1552_disable_wakeup, dev);
-	if (ret)
-		return ret;
-	ret = device_init_wakeup(dev, true);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to enable wakeup\n");
-}
+`KERNEL_REPO` 指向本地 linux-sheng 仓库。脚本对其工作区只做 `git apply --check --whitespace=error-all`，在 `125eb0c` 临时归档内实际应用并核对文件、反向试贴。随后用支持 GNU C11 的 `cc` 编译草案中的函数和单线程桩，检查 ack 后短脉冲、GPIO 读错、唤醒开关失败、重置、下电失败及恢复路径。桩不模拟内核并发、devres 或硬件时序。
 
-ret = devm_request_threaded_irq(dev, fpc->irq, NULL,
-				fpc1552_irq_thread,
-				IRQF_TRIGGER_RISING | IRQF_ONESHOT,
-				dev_name(dev), fpc);
-if (ret)
-	return dev_err_probe(dev, ret, "failed to request IRQ\n");
-
-ret = devm_pm_set_wake_irq(dev, fpc->irq);
-if (ret)
-	return dev_err_probe(dev, ret, "failed to configure wake IRQ\n");
-```
-
-删除旧 `fpc1552_remove()` 及 342 行回调注册。按 `drivers/base/power/wakeirq.c:84–133`，devres 逆序先解除 wake IRQ，随后释放并同步线程 IRQ，再撤销本驱动创建的 wakeup，最后执行已有下电动作。平台预设的 capability 保持原样，避免清理别人的资源。不叠加手工 `enable_irq_wake()`、`IRQF_NO_SUSPEND` 或第二套清理。该步沿用候选默认策略，后续再单独改变默认值。
-
-### 补丁二　统一唤醒策略，保留事件语义
-
-- 删掉 35、279 行 `wakeup_enabled` 成员和初始化。104 行用 `device_may_wakeup(fpc->dev)` 决定是否提交 2000 ms 事件。172–201 行 show 读 `device_may_wakeup(dev)`，store 保留解析、相同值短路和 `device_set_wakeup_enable()` 错误返回，删除私有写回和两个多余局部变量。标准接口见 `drivers/base/power/sysfs.c:323–343`。两入口并发时最终以 PM 核心状态为准，写失败后读回，不能假定用户态会检查退出时的关闭错误。
-- 后续独立评审默认关闭策略。板级声明 `wakeup-source` 才提供可选能力，区分 `device_can_wakeup` 和 `device_may_wakeup`。新建能力时可用 `device_set_wakeup_capable(dev, true)` 替代默认启用，继续保留回收动作。没有该属性时不注册 wake IRQ，普通 IRQ 仍可工作。不要在首次移植时同时改掉旧 ABI 或默认开启 GNOME 唤醒解锁。
-- 98–110、139–161 行保留 `atomic64_inc(irq_count)`、先置 pending 再通知、`irq_show` 先成功读 GPIO 再 `atomic_xchg` 的顺序。明确 `irq` 表示“当前高电平或有一次未读边沿”，多个脉冲可合并。旧 `ack` 是兼容写入，接受该字符串但不丢弃 pending，非法值返回 `-EINVAL`。不得用 `cat irq` 做旁路观测，它会抢走客户端事件。旁观者只读 `irq_count`。若未来要多读者确认，新增带序号的独立接口并迁移客户端后再弃用旧接口。
-- 231–248 行的 `fingerdown_wait` 目前只写不读。最低风险方案是保留写文件、参数校验及未准备时的 `-EHOSTDOWN`，删除无消费者的存储并明确为旧客户端兼容入口。不要凭名称控制电源或屏幕。另为 `hw_reset`、`device_prepare`、`irq`、`irq_count`、`wakeup_enable`、`fingerdown_wait` 编写 `Documentation/ABI/testing/` 说明，保留既有权限。补齐 DT binding 与真实型号说明前不要改节点名或只凭旧 compatible 宣称支持 FPC1020。
-
-### 补丁三　串行化准备和下电
-
-68–95、203–228 行的供电与复位分两次加锁，中间可被 disable 打断。将供电辅助函数改为调用者持锁的 `*_locked()`，增加 `lockdep_assert_held()`。由 prepare、显式 reset、兼容等待写入及 devres 下电入口各自取得同一 mutex，覆盖供电、复位、提交状态和错误回滚。不要在已持锁时再调用原有加锁函数。
-
-- 上电成功才置 powered，复位和 IRQ 电平读成功才置 prepared。失败时优先返回原错误，另记下电失败。下电先撤销 prepared，再拉低 reset，只有 regulator_disable 成功才清 powered。失败后仍需允许后续清理电源引用。
-- 在旧会话结束、阻止新 IRQ 并同步已运行线程后清 pending，保留累计计数。若引入 IRQ 屏蔽，必须成对管理启停，不能在持有 IRQ 线程也会等待的锁时调用同步禁用。不要只在 reset 后清 pending，以免抹掉新的边沿。唤醒授权、设备准备和物理 IRQ 为不同状态，分别验收。
+本地工作区为 7.0 `bb2af7b1bcd70`，只确认补丁适用。另在临时目录使用发行版固定的 7.3 源码、`config.aarch64`、`ARCH=arm64 LLVM=1 HOSTCC=gcc` 执行 `olddefconfig`，确认 `CONFIG_INPUT_FPC1552=y`，编译 `drivers/input/misc/fpc1552.o` 和 `qcom/sm8550-xiaomi-sheng.dtb`。`fdtget` 确认 `/fingerprint_fpc` 的 interrupts 为 `40 1`、reset GPIO 为 41、IRQ GPIO 为 40，含 wakeup-source。手工 olddefconfig 提示已有 NETFILTER_NETLINK 的 m 值无效，结果为 y。`checkpatch.pl --no-tree --no-signoff` 无错误，有一项新增文件是否需维护者条目的提醒。正式内核提交前需评审 MAINTAINERS、专用 DT binding 和 `Documentation/ABI/testing/`，保留六个 sysfs 文件及权限。
 
 ### 合入条件与回退
 
@@ -138,4 +105,4 @@ if (ret)
 | 唤醒与电源 | 分别由标准和私有接口开关，双方读回一致。对比未准备、已准备、取消后 IRQ 与 wakeup_sources，确认停用时不额外保持系统唤醒。真实唤醒需单独值守验收 |
 | 用户态 | 先验证无指、失指、取消、权限和服务退出，再用专用测试账户分别验收登记、正确和错误匹配、删除、锁屏。避免记录模板、原始生物信息及 TEE 数据 |
 
-本次在临时目录按归档源码试编了补丁一和补丁二的唤醒状态改动，使用 `125eb0c` 对应源码、ARM64、LLVM 和外部模块方式生成 `fpc1552.o`。这只验证编译接口，未验证链接、失败注入、并发生命周期、功耗或指纹功能。未修改内核源码仓库。实际候选异常时停止指纹服务与唤醒解锁实验，恢复不含该设备节点的原内核、DTB 和匹配 rootfs，保持原有登录方式。
+尚未验证整核链接、失败注入、真实并发、功耗或指纹功能。草案未接入 Nix 构建，无需刷写。实际候选异常时停止指纹服务与唤醒解锁实验，恢复不含该设备节点的原内核、DTB 和匹配 rootfs，保持原有登录方式。
