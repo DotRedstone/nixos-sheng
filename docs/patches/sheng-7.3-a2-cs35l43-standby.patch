@@ -1,0 +1,56 @@
+Subject: [RFC] arm64: dts: qcom: sheng: isolate six CS35L43 standby properties from 024eda338
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+--- a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
++++ b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+@@ -1140,6 +1140,7 @@
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+ 		cirrus,vpbr-enable = <1>;
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1160,6 +1161,7 @@
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+ 		cirrus,vpbr-enable = <1>;
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1180,6 +1182,7 @@
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+ 		cirrus,vpbr-enable = <1>;
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1205,6 +1208,7 @@
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+ 		cirrus,vpbr-enable = <1>;
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1225,6 +1229,7 @@
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+ 		cirrus,vpbr-enable = <1>;
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1245,6 +1250,7 @@
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+ 		cirrus,vpbr-enable = <1>;
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;

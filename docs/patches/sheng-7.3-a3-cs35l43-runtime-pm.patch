@@ -1,0 +1,42 @@
+Subject: [RFC] ASoC: cs35l43: match runtime PM teardown to hibernate-only setup
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
+--- a/sound/soc/codecs/cs35l43.c
++++ b/sound/soc/codecs/cs35l43.c
+@@ -2809,8 +2809,10 @@
+ 	return 0;
+ 
+ err_pm:
+-	pm_runtime_disable(cs35l43->dev);
+-	pm_runtime_put_noidle(cs35l43->dev);
++	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE) {
++		pm_runtime_disable(cs35l43->dev);
++		pm_runtime_put_noidle(cs35l43->dev);
++	}
+ 	wm_adsp2_remove(&cs35l43->dsp);
+ 	mutex_destroy(&cs35l43->hb_lock);
+ err:
+@@ -2820,12 +2822,17 @@
+ 
+ int cs35l43_remove(struct cs35l43_private *cs35l43)
+ {
+-	pm_runtime_get_sync(cs35l43->dev);
+-	pm_runtime_disable(cs35l43->dev);
++	bool hibernate = cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE;
++
++	if (hibernate) {
++		pm_runtime_get_sync(cs35l43->dev);
++		pm_runtime_disable(cs35l43->dev);
++	}
+ 	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
+ 	snd_soc_unregister_component(cs35l43->dev);
+ 	wm_adsp2_remove(&cs35l43->dsp);
+-	pm_runtime_put_noidle(cs35l43->dev);
++	if (hibernate)
++		pm_runtime_put_noidle(cs35l43->dev);
+ 	mutex_destroy(&cs35l43->hb_lock);
+ 
+ 	return 0;

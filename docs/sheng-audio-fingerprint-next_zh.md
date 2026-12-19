@@ -4,6 +4,35 @@
 
 ## #48　测量播放后的整机静置功耗
 
+### 2026-12-20 的六路定位
+
+B 槽 Linux 7.3.0 的 `04-suspend-hw.txt:33–41,106–107,126–129,181,345–368` 可通过控制器物理地址、TLMM 线号和板级 DTS:1128–1251 交叉匹配。六颗均报告 35a42、修订 A1。当时中断计数均为零，不能由此判断播放、保护中断或睡眠时的电流。
+
+| Linux 设备 | 控制器（sm8550.dtsi:1311、2206） | 声道前缀 | TLMM | 当次 Linux IRQ |
+| --- | --- | --- | --- | --- |
+| 1-0040 | i2c8 / 880000 | BLH | 8 | 217 |
+| 1-0041 | i2c8 / 880000 | BLL | 17 | 218 |
+| 1-0042 | i2c8 / 880000 | BRL | 85 | 238 |
+| 5-0040 | i2c5 / a94000 | TRL | 98 | 239 |
+| 5-0041 | i2c5 / a94000 | TLH | 99 | 240 |
+| 5-0042 | i2c5 / a94000 | TLL | 119 | 241 |
+
+脚本要求六组完整地址和前缀一一匹配，逐行保留 `amps.<前缀>.address`，离线核算也检查。旧 JSONL 缺少总线证据，须重采。IRQ 可动态分配，不作硬编码准入条件。总线编号变化时先用 `readlink -f /sys/bus/i2c/devices/*-004[012]`、设备树前缀和 `grep cs35l43 /proc/interrupts` 重建映射。不能把 `0-0042` 的 FSA4480 算作功放。
+
+### 分开验证三个候选
+
+以下均为独立的 [7.3 离线候选](patches/sheng-7.3-suspend-candidates-draft.md#离线复核)，每次从同一原版重新开始。A1、A2、A3 是补丁编号，后文 A1、B1 等文件名是实验轮次。
+
+| 补丁 | 预期结果与否决条件 |
+| --- | --- |
+| [A1 布尔属性](patches/sheng-7.3-a1-cs35l43-vpbr.patch) | 六个 `cirrus,vpbr-enable = <1>` 改为空属性。`cs35l43.c:2423–2424,2379–2383` 仍按存在性设置 VPBR 保护位。对照启动后六条布尔告警应消失，六路均绑定，阈值、共享复位、正常播放和保护行为不变。不能据此推断省电。 |
+| [A2 待机模式](patches/sheng-7.3-a2-cs35l43-standby.patch) | 与 PR #48 的内核提交 `024eda338` 的板级 DTS 逐字节相同，只增加六处属性。用于下文 B 组，保留基线上的布尔属性写法。与 A1 的上下文重叠，勿叠加。 |
+| [A3 驱动清理](patches/sheng-7.3-a3-cs35l43-runtime-pm.patch) | `cs35l43.c:2792–2815,2821–2843` 仅 hibernate 初始化 runtime PM，注册失败和 remove 却无条件 disable/put。让两处清理与 setup 配对。在隔离驱动测试中分别用两种模式注入组件注册失败及正常移除，standby 不应释放未取得的 PM 引用，hibernate 原有配对保留。不得在设备上强制解绑单颗。该修复不改变正常播放期间的电源策略。 |
+
+**VA、VP 供电仍待确认。** `Documentation/devicetree/bindings/sound/cs35l43.txt:3–11` 要求两路 supply，六节点均未声明。`cs35l43.c:2669–2699` 的 bulk get/enable 可在 `drivers/regulator/core.c:2458` 回退 dummy，能读出芯片 ID 只说明当时有电。Android 仓库 `9e39dbffd` 的 `android/device/xiaomi/sheng/prebuilts/dtbo.img` 中第 47、48 项（从零计）均含六个 standby、VPBR 数值属性，也未给出 VA/VP phandle。预置覆盖层不证明实际选择或供电接线。
+
+后续先查板图或已确认的电源树，将每颗 VA、VP 对应到真实供电和共享消费者，再用只读 `/sys/kernel/debug/regulator/regulator_summary` 比对播放前后及恢复后的引用数。确认后单独补齐六组 `VA-supply`、`VP-supply` 并复核电压、时序、探测延迟和音频恢复。当前三个候选均预计保留 12 条 dummy 告警。不要虚构固定电压、关闭必需供电检查或直接开关共享电源。
+
 ### 先确定变量
 
 | 项目 | A | B |
