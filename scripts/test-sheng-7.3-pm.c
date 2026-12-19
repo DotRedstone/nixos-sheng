@@ -372,11 +372,14 @@ static void check_remove(void)
 	assert(gets == 1 && disables == 1 && puts_pm == 1 && supplies_off == 2);
 }
 
+void check_glink(void);
+
 int main(void)
 {
 	check_remove();
 	check_resume();
 	check_unwind();
 	check_service();
+	check_glink();
 	return 0;
 }

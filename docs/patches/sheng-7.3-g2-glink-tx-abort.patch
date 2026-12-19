@@ -21,7 +21,71 @@ diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native
  
  		if (qcom_glink_tx_avail(glink) >= tlen)
  			glink->sent_read_notify = false;
-@@ -1951,11 +1956,9 @@
+@@ -421,7 +426,7 @@
+ 	qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
+ }
+ 
+-static void qcom_glink_send_open_ack(struct qcom_glink *glink,
++static int qcom_glink_send_open_ack(struct qcom_glink *glink,
+ 				     struct glink_channel *channel)
+ {
+ 	struct glink_msg msg;
+@@ -433,7 +438,7 @@
+ 	trace_qcom_glink_cmd_open_ack_tx(glink->label, channel->name,
+ 					 channel->lcid, channel->rcid);
+ 
+-	qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
++	return qcom_glink_tx(glink, &msg, sizeof(msg), NULL, 0, true);
+ }
+ 
+ static void qcom_glink_handle_intent_req_ack(struct qcom_glink *glink,
+@@ -1281,7 +1286,7 @@
+ 	/* Release qcom_glink_alloc_channel() reference */
+ 	kref_put(&channel->refcount, qcom_glink_channel_release);
+ 
+-	return ERR_PTR(-ETIMEDOUT);
++	return ERR_PTR(ret ?: -ETIMEDOUT);
+ }
+ 
+ /* Remote initiated rpmsg_create_ept */
+@@ -1290,11 +1295,18 @@
+ {
+ 	int ret;
+ 
+-	qcom_glink_send_open_ack(glink, channel);
++	ret = qcom_glink_send_open_ack(glink, channel);
++	if (ret)
++		return ret;
+ 
+ 	ret = qcom_glink_send_open_req(glink, channel);
+-	if (ret)
+-		goto close_link;
++	if (ret) {
++		/* No OPEN on the wire and no lcid for a future CLOSE_ACK.
++		 * Drop only the send reference. The rcid still owns its ref.
++		 */
++		kref_put(&channel->refcount, qcom_glink_channel_release);
++		return ret;
++	}
+ 
+ 	ret = wait_for_completion_timeout(&channel->open_ack, 5 * HZ);
+ 	if (!ret) {
+@@ -1454,12 +1466,12 @@
+ 				 READ_ONCE(channel->intent_req_result) == 0 ||
+ 				 (READ_ONCE(channel->intent_req_result) > 0 &&
+ 				  READ_ONCE(channel->intent_received)) ||
+-				 glink->abort_tx,
++				 READ_ONCE(glink->abort_tx),
+ 				 10 * HZ);
+ 	if (!ret) {
+ 		dev_err(glink->dev, "intent request timed out\n");
+ 		ret = -ETIMEDOUT;
+-	} else if (glink->abort_tx) {
++	} else if (READ_ONCE(glink->abort_tx)) {
+ 		ret = -ECANCELED;
+ 	} else {
+ 		ret = READ_ONCE(channel->intent_req_result) ? 0 : -EAGAIN;
+@@ -1951,11 +1963,9 @@
  	int cid;
  	int ret;
  
@@ -35,7 +99,7 @@ diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native
  	wake_up_all(&glink->tx_avail_notify);
  	spin_unlock_irqrestore(&glink->tx_lock, flags);
  
-@@ -1965,6 +1968,8 @@
+@@ -1965,6 +1975,8 @@
  		qcom_glink_intent_req_abort(channel);
  	spin_unlock_irqrestore(&glink->idr_lock, flags);
  

@@ -146,12 +146,16 @@ for patch in "${patches[@]}"; do
                 "$tree/drivers/soc/qcom/pmic_glink.c" >>"$tmp/g1.h"
             sed -n -E '/^static void pmic_glink_ucsi_(unregister|register|pdr_notify)\(/,/^}/p' \
                 "$tree/drivers/usb/typec/ucsi/ucsi_glink.c" >"$tmp/ucsi.h" ;;
+        g2) sed -n -E '/^#define GLINK_CMD_/p
+                /^(static )?(int|void|size_t) qcom_glink_(tx|tx_avail|tx_write|tx_kick|send_read_notify|send_open_ack|send_open_req|send_close_req|send_close_ack|rx_close_ack|intent_req_abort|create_remote|request_intent|native_remove)\(/,/^}/p
+                /^static struct glink_channel \*qcom_glink_create_local\(/,/^}/p' \
+                "$tree/drivers/rpmsg/qcom_glink_native.c" >"$tmp/g2.h" ;;
     esac
     git -C "$tree" apply -R "$patch"
     for path in "${paths[@]}"; do
         cmp "$src/$path" "$tree/$path"
     done
 done
-gcc -pthread -std=gnu11 -Wall -Werror -I"$tmp" scripts/test-sheng-7.3-pm.c -o "$tmp/check-pm"
+gcc -pthread -std=gnu11 -Wall -Werror -I"$tmp" scripts/test-sheng-7.3-{pm,glink}.c -o "$tmp/check-pm"
 timeout 30s "$tmp/check-pm"
 echo 'sheng 7.3 independent patch, DTC, AArch64 and PM mock checks passed'
