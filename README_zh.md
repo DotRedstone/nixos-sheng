@@ -20,7 +20,8 @@ Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目�
 完整发布验收尚未完成。U-Boot 已直接加载现有 Android A 镜像；ADB 报告 `sys.boot_completed=1`，Fastboot 仍显示活动槽位 B。Alpine 与 Debian 仅通过短时 EFI PID 1 探针。
 本实验分支保留 Direct V4 文本菜单，独立的 `shengUbootUiPreviewBootimg` 提供
 [可选的 UniXNU 一级 EFI 入口](docs/unixnu-multiboot-plan_zh.md)。默认未绑定 FD 时拒绝交接。
-仅完成离线构建与沙盒验证，尚未验证实机存储隔离或 iPadOS 引导。
+首次跳转前先按指南用 `unixnu-fdt` 采集活树与 LMB，在 ESP 回读 `SHENG/UXFDT.TXT`。
+当前构建只通过离线验证，尚未验证实机存储隔离或 iPadOS 引导。
 双系统基线的构建配对、硬件回归与验收见
 [候选版交接指南](docs/uboot-dualboot-rc_zh.md)。历史实现与证据见
 [U-Boot / EFI 实验记录](docs/uboot-efi-experiment_zh.md)，后续多系统范围见

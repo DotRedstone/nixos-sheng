@@ -3,11 +3,12 @@
 适用 Xiaomi Pad 6S Pro 12.4（SM8550）。基线为 `sheng@15c3d7b`，实验仅覆盖
 B 槽 Preview 版 U-Boot、一级 EFI 菜单及跨复位启动 BootShim → Mu-Silicium 的空
 ramdisk 探针。**尚未证实 BootShim 已在本机执行。** 第三项 UniXNU 用于验证
-固件点亮，不含 iPadOS、OS 负载、分区工具或安装流程。所有新测试均在宿主机进行。
+固件点亮，不含 iPadOS、OS 负载、分区工具或安装流程。先用第 5 节的
+`unixnu-fdt` 采集当前启动的布局，复核后再决定是否允许第一次跳转。
 
-**仅限离线探针。不能签署 userdata 零风险。** 本级只为一次性交接写入
-经检查的 ESP 上的 `NEXT.ENV`。固件变量、后级驱动、日志与原生根另有写入路径。
-未核对实机分区身份和后级访问范围前，禁止部署、自动分区及启用原版 ShengUfs 根配置。
+**不能签署 userdata 零风险。** 本级一次性交接只写经检查的 ESP 上的
+`NEXT.ENV`，显式诊断还会创建 `UXFDT.TXT`。固件变量、后级驱动与原生根另有写入路径。
+未核对实机分区身份和后级访问范围前，不跳转、不自动分区、不启用原版 ShengUfs 根配置。
 
 ## 1. 末行能定位到哪里
 
@@ -66,11 +67,36 @@ v0 的 `kernel_addr=0x8000` 是 Android 容器字段。原始 ARM64 Image 头另
 无法独立证明原始缓冲区的分配长度。FD 至 Image 末尾、工作树各自须完整落在
 单个已映射且 ABL memory 覆盖的 bank，并通过 LMB、源树、保留表和静态区间检查。
 根节点和 `/reserved-memory` 必须分别显式声明地址与长度各两个 cell。
-后者还须有长度恰为零的 `ranges`，每个子节点须有非空、完整且区间长度非零的
-静态 `reg`。同时声明 `reg` 和 `size`、地址转换、动态分配或缺少映射信息时拒绝复制，避免把
-总线地址直接当作物理地址。只在副本上改属性。固件其余内存描述符、运行中的
-DMA 及最终 fixup 后的树仍需复查。检查拒绝时先核对实际表，不能沿用 Android
-低地址读窗口的结论放行 FD，也不能删掉保留区。
+后者还须有长度恰为零的 `ranges`。空或残缺的 `reg`、回绕、混合静态和动态
+描述或未知占位均拒绝。只在副本上改属性，保留原保留区。固件其余内存描述符、
+运行中的 DMA 及最终 fixup 后的树仍需复查。
+
+### 原厂 FD 窗口与 Linux pstore
+
+本地 `uefi-sheng-device@66421cb` 的 `Resources/Configs/sheng.toml:10–12`、
+`Platforms/Xiaomi/shengPkg/sheng.fdf:22–23` 和 `BootShim/BootShim.S` 共同固定目标。
+`shengPkg/PORTING.md:15–17` 明确选择原厂 4 MiB FD 窗口。
+`Library/MemoryMapLib/MemoryMapLib.c:41–51` 将前 1 MiB 和后 3 MiB 分别列为
+`FD Reserved` 和 `UEFI FD`，均为 `SYS_MEM/BsData`，随后是固件工作区。
+未找到另一个 sheng FD 基址。只移动 U-Boot 加载地址无法改变 shim 的复制目的地，
+改 FD 还需要重做 PCD、内存描述符、shim、卷及独立摘要的配套验证。
+
+Linux 的 `sm8550-xiaomi-sheng.dts` 和实机 ABL 布局把同一段交给 ramoops。
+上游明确复用了原厂窗口，未承诺保全 Linux 日志，也无法据此证明所有固件版本的
+安全世界权限。**真实跳转会覆盖 pstore 后 3 MiB**，可能丢失 console 与 pmsg，
+先离机保存所需日志。仅允许一次精确匹配的 `ramoops@0xa7000000` 或
+`ramoops@a7000000`、唯一兼容串 `ramoops`、单段 `[0xa7000000,0xa7400000)`，
+属性按 `pstore_window()` 白名单检查。多段、重复节点、`no-map`、其他用途标志、
+任何其他静态重叠、FDT 保留表及 LMB 冲突都不能获豁免。
+
+`ShengBootMemoryDxe.c:78–95` 仅接收非零静态区间。按 2026-12-19 样本，
+零长度 memory 段不贡献容量，零长保留段仅接受两个 `demura_region_{0,1}` 的
+单个全零元组。无 `reg` 时只接受 `unallocated()` 列出的占位和动态池。
+例如 `oem_vm_region@f7c00000` 须为可复用 `shared-dma-pool`、4 MiB 对齐，
+无尺寸、选址范围及 `no-map`。动态池检查非零双 cell 尺寸、对齐、选址范围与
+回绕。`alloc-ranges` 表示允许 Linux 分配的范围，尚未给出物理占用。
+若选址受限且找不到避开交接窗口的对齐位置则拒绝。任何实际 `reg` 仍逐段检查，包括 TZ、HYP、
+PIL、QSEE、显示与未知节点。该规则只适用于此空 ramdisk 固件探针。
 
 BootShim 只保留 x0。SEC 将入口参数传入 HOB，`ShengBootMemoryDxe` 按 FDT
 的 memory 和 reserved-memory 补充 GCD 内存，缺树时可跳过，无法据此认定
@@ -87,7 +113,7 @@ SEC 必然停机。`SHENG_VENDOR_HW=0` 的 `SimpleFbDxe` 从平台内存描述�
 在独立的 Preview 上移植 `DotRedstone/exp-uboot-ui-entry@93ee8ff` 的一级入口、
 GENI SPI4、NT36532E 和 EFI AbsolutePointer。保留原有 Android A 直启、NixOS
 世代及社区 Linux 入口。未合并整条分支，未引入独立 Android shim、触控诊断
-命令、日志写入、安装服务或 BootOrder 修改。普通 U-Boot 和 fastboot 探针不启用
+命令、触控日志、安装服务或 BootOrder 修改。普通 U-Boot 和 fastboot 探针不启用
 这批触控补丁。只构建或只复制 EFI 文件无法更新 B 槽消费者。
 
 `shengUbootAndroidDirectV4ProbeBootimg` 使用 `sheng_text_entry`，保留文本菜单，
@@ -130,7 +156,8 @@ UniXNU 请求时只清零并回退。**普通 Preview 构建不批准任何 FD**
 5. 新一轮 `preboot` 的 `sheng_consume_next` 最多读取 256 字节，按字节匹配，
    不执行环境导入。完整读出的请求和确定超长的标记均先清空并回读为零，
    仅分发合法请求。读取失败不覆盖，清零或回读失败阻止本次分发和再次暂存。
-   除上述两个目标外仅接受显式 `sheng_next=boot-ui\n`，不支持触控诊断请求。
+   除上述两个目标外接受显式 `sheng_next=boot-ui\n` 和 `sheng_next=unixnu-fdt\n`。
+   仅 Preview 有布局诊断命令，EFI 变量不能发起诊断，文本 Direct 清零后回退。
    `unixnu` 调用 `boot_unixnu_uefi`。它检查 `efi_init_obj_list()` 尚未执行
    （允许 `efi_init_early()`），在 EFI 取得 LMB 页之前检查 ABL 树与内存，
    限长读探针，校验长度、转换后 shim 摘要、卷头、编译期固定的完整 FD
@@ -143,8 +170,19 @@ UniXNU 请求时只清零并回退。**普通 Preview 构建不批准任何 FD**
 
 `sheng-uboot-esp.c` 在成功扫描后检查已枚举的 SCSI LUN。未识别为 GPT 的
 设备只检查保护 MBR 和两端签名，有残留 GPT 标志或读取失败时拒绝选择。
-仅支持 512 或 4096 字节逻辑块、GPT 1.0、128 至 256 个 128 字节表项。
-检查主备头及数组 CRC、镜像 LBA、可用边界、磁盘 GUID 和表项逐字节一致性。
+仅支持 512 或 4096 字节逻辑块、GPT 1.0、128 字节表项。表容量为逻辑块
+所容表项数的正整数倍，上限 256，主备两侧各留至少 16 KiB 表空间。
+按各自表头的 LBA 读表，允许备表末端留白。实测六个 4 KiB LUN 依次为
+32、32、32、32、96、32 项，唯一目标为 sda31，LBA 63745024–64006911（含末端）。
+这些位置仅用于对照，固件不按设备编号硬选。
+
+各盘都核验两份头 CRC、镜像 LBA、可用边界、磁盘 GUID 及主数组 CRC。
+含任意 ESP 类型或 `linux-boot` 的盘要求两份数组及其 CRC 一致。实测 sde
+仅第 44 项 `boot_b` 的偏移 54 从主表 `0x27` 变为备表 `0x2f`，备表数组
+CRC 滞后。现象与切槽更新相符，日志无法断言写入者。仅在 **4 KiB 非 ESP 盘**
+允许已用且成对的 `_a`、`_b` 表项的属性字节 54（位 48–55）有差异，
+并仅在存在该差异时容忍备表数组 CRC 滞后。两个数组相同但 CRC 异常、
+单侧改名、起止 LBA、GUID 或其他字节变化均拒绝，绝不修表。
 同盘所有已用分区须在界内、互不重叠且 PARTUUID 非零、不重复，覆盖合成测试中
 的 userdata。所有已枚举 GPT 中只允许一个精确的 UTF-16LE `linux-boot`，
 类型须为 ESP，并与 U-Boot 分区解析结果交叉检查。
@@ -170,7 +208,7 @@ EFI 可写句柄和文件系统发布条件，并限制 FAT 写目标和扇区�
 | 关机充电 | `sheng_charger_boot=1` 时只走固定 `BOOTAA64.EFI`。跳过请求读取、清除、触控、按键菜单和 UI，忽略 EFI 返回目标。待办保留到下一次普通启动。依赖板级 ABL 启动原因识别正确 |
 | 触控 DMA | 保留原有 GENI 停机保护。ExitBootServices 回调先标记退出、停定时器、清空队列，再关闭触控。释放 SPI 总线先于释放轮询缓冲区。通道或事件命令未确认时停机。跨复位的 UniXNU 消费在 EFI 对象初始化之前，不以退出回调代替硬件复位验证 |
 | 音量减 | `common/main.c` 先跑 preboot，后跑 `process_button_cmds()`。因此在消费前额外采样 Volume Down，命中则尝试清除请求、禁止分发，回文本维护菜单。保留 `button_cmd_0`。Preview 的 `bootmenu_4` 可直接打开原标准加载器的恢复菜单。须从上电前按住，跳转后才按无法拦截 |
-| 写隔离 | 本级 Hush 只写选定 ESP 的 `/SHENG/NEXT.ENV`。EFI 可在该 ESP 内写入其他文件。限制不覆盖人工原始块命令、后续 OS 或另一个固件。Android 原有复制 1 MiB DTB 的路径也不享受 UniXNU 的源树检查 |
+| 写隔离 | 本级 Hush 仅写选定 ESP 的 `/SHENG/NEXT.ENV`。显式诊断通过 C 接口另建同盘 `/SHENG/UXFDT.TXT`，创建后回读比对。EFI 可在该 ESP 内写入其他文件。限制不覆盖人工原始块命令、后续 OS 或另一个固件。Android 原有复制 1 MiB DTB 的路径也不享受 UniXNU 的源树检查 |
 | 坏请求或探针 | 消费时先置回退状态。未知目标、文件缺失、截断、超长、错误的 shim、卷头、摘要或 ABL 布局均禁止跳转。清零失败时即使看到合法目标也不执行，原标记可能仍在。回退直接读原 `BOOTAA64.EFI`，不再处理其返回目标，不经 BootOrder 或图形前端重试 |
 | 晚期失败 | ACM 释放失败时恢复控制台并回退。若已执行 booti 后返回，设备可能已被停用，只请求一次 reset，若复位仍返回也不再进入 EFI。标记已经清零。标准加载器故障需走硬件恢复，不能保证任意第三方固件或外部看门狗不会重启 |
 
@@ -213,7 +251,9 @@ EFI 可写句柄和文件系统发布条件，并限制 FAT 写目标和扇区�
 ### 候选布局和停止条件
 
 给定布局为 `userdata → linux (76.7 GiB) → linux-boot (1 GiB)`。
-容量为近似值，未重新采样。本项目早期扩容文档中的历史容量不能用于计算 LBA。
+容量为近似值。第 2 节的 sda 样本共 32 个表项，已用 31 个，仅剩一个名额。
+空表项不代表存在未分配的连续空间，不为新增分区扩表或移动现有 ESP。
+本项目早期扩容文档中的历史容量不能用于计算 LBA。
 [上游分区工具](https://unixnu.com/zh/porting/dual-system-partition)要求 userdata
 位于末尾并会调整 F2FS，直接写入[默认根镜像](https://unixnu.com/zh/concepts/userdata)
 也会覆盖 Android 数据。**两条路线均禁用**。不重命名、缩小、格式化、写入
@@ -299,9 +339,12 @@ python3 scripts/test-unixnu-uboot.py "$work/preview.img" "$work/sandbox/u-boot" 
 `NIX_CFLAGS_COMPILE="$(pkg-config --cflags openssl)"` 和
 `NIX_LDFLAGS="$(pkg-config --libs-only-L openssl)"`。沙盒使用 3072 MiB 虚拟 RAM。
 
-先以 `c2c2428` 原版入口通过 25 项对照，再以 `8934bbe` 的 Direct 和绑定版
-Preview 通过 111 项回归。沙盒仅提取编译后的环境命令，实际运行的 C 校验器
+沙盒提取 Direct 与绑定版 Preview 的编译后环境命令，实际运行的 C 校验器
 绑定测试生成的固件卷。另对交叉产物核对绑定值、未绑定版本和转换后的完整卷。
+新增合成 4 KiB 双盘、32/96 项短表、切槽、损坏主备表、动态池、精确 pstore、
+相邻及额外重叠，以及诊断单次消费、旧日志保护和充电、维护、回退失败用例。
+模拟 booti 前根据实际选中的分区回读零长度请求，覆盖第 31 项 ESP 与第 44 项
+槽位差异同时存在的交接。
 
 | 验证层 | 已验证 | 未覆盖 |
 | --- | --- | --- |
@@ -338,12 +381,12 @@ nix build --offline --no-write-lock-file --impure --expr '
 **原始二进制**摘要 `UNIXNU-UEFI.sha256`，不要用文本清单替代。附带 DTB、空
 initrd 和 JSON 留在主机。更换 shim 必须重审代码、布局、转换前后摘要及测试。
 
-## 5. 一键点亮前的核验与回退
+## 5. 先采活树，再验证首次跳转
 
 以下仅供另行授权的设备验收。使用第 4 节同一待测提交生成的绑定版
 `boot_b.img`、配套 EFI 和探针，禁止混用旧产物或把文本 Direct 当作 Preview。
-现有 `out/unixnu-preview/` 对应 `108b872`，未包含第 6 节的候选修复。
-合入后重新构建并生成整套清单。四张预览图分别是
+`out/unixnu-preview/` 是实验分支的交付目录。第 6 节集成后需重新构建和制表。
+四张预览图分别是
 `boot-ui-main.png`（双系统）、`boot-ui-three.png`（三系统）、
 `boot-ui-focus.png` 和 `boot-ui-press.png`（第三项焦点与按下）。目录中的
 `esp/` 只有增量文件，不含完整 ESP、ROM 配置、触控固件或预置启动请求。
@@ -370,31 +413,87 @@ data = probe.read_bytes()
 pin = os.environ["SHENG_FD_SHA256"]
 boot = Path("boot_b.img").read_bytes()
 if (len(data) != 0x3000c0 or hashlib.sha256(data[192:]).hexdigest() != pin
-        or pin.encode() not in boot or b"boot_unixnu_uefi=" not in boot
+        or boot.count(pin.encode()) != 1 or b"boot_unixnu_uefi=" not in boot
+        or b"unixnu_fdt=if sheng_handoff diagnose" not in boot
         or probe.with_suffix(".sha256").read_bytes() != hashlib.sha256(data).digest()):
     raise SystemExit("探针、独立摘要或绑定版 Preview 不匹配")
 PY
 )
 ```
 
-### 设备验收顺序
+### 只采集布局的预检
 
-1. 按[双系统验收指南](uboot-dualboot-rc_zh.md)确认 sheng、当前 B 槽、配套
-   DTBO、可用 fastboot 和恢复键，备份并校验原 `boot_b` 与 ESP。只读核对实际 LUN、
-   主备 GPT、唯一 `linux-boot` 的磁盘 GUID、PARTUUID、起止 LBA、逻辑块大小及
-   与所有受保护分区无重叠。确认原标准加载器、NixOS 默认 BLS、Android A 配置和空的或不存在的
-   `NEXT.ENV`。核对 ABL 内存、保留区、splash、LMB 和工作树窗口。须确认探针来源可信、
-   不会自动安装或写 Android 分区。上述条件无法确认时停止。
-2. 先备份并移出旧探针和摘要。未托管实验 ESP 仅将 `esp/EFI/sheng/sheng-boot-ui.efi`
-   放到原 ESP 同路径。已用候选工具托管时，先执行 `sudo sheng-efi status`，有中断或
-   漂移先恢复。用 `sudo sheng-efi install-optional "$UI_PACKAGE"` 安装同版
-   `shengBootUi` 的完整默认输出（含 `manifest.sha256`），再查 `status`。
-   不把增量目录当作应用包。两种方式均须回读核对 EFI。保留 `BOOTAA64.EFI`、
-   `loader.conf`、`ANDROID.ENV`、BLS、可选的
-   `NVTFW.BIN`。不切槽，不改 A、dtbo、linux/rootfs、GPT 或 userdata。
-   仅在 ABL fastboot 再确认设备和当前 B 槽后，从仓库根执行
+已有两份设备记录。首份在 `oem_vm_region@f7c00000` 被拒，第二份记录了
+4 MiB 对齐占位、`x0=prevbl_fdt_addr=0xb602f000`、EL1、`totalsize=0xe0e58`、
+`RAM/LMB OK`、一处 pstore 覆盖提示和 `layout=PASS`。日志中未绑定构建摘要，
+不能代替新镜像复验。每次启动重新判断，历史日志不参与放行。
+另按第二份日志的 8 段 memory 和 65 个保留节点重建合成树，补入日志未列出的
+OEM 池兼容串和 reusable 标志。沙盒复现了 memory 至末行的布局输出，能够到达
+模拟 booti，另加 TZ 重叠时拒绝。该对照未还原完整 DTB、真实 x0 或设备 LMB。
+
+1. 按[双系统验收指南](uboot-dualboot-rc_zh.md)核对 sheng、当前 B 槽、配套
+   DTBO、fastboot 和恢复键。先离机备份并校验原 `boot_b` 全分区、ESP 和所需
+   pstore。按第 2 节只读复查所有 LUN、两侧 GPT、唯一 ESP 的磁盘 GUID、PARTUUID、
+   块大小、起止 LBA 及所有分区不重叠。出现其他差异、缺同盘配对槽或仅 CRC 异常即停，
+   不执行 GPT 修复。确认标准加载器（1 字节至 4 MiB）、默认 NixOS BLS 及 Android A
+   配置有效。保留原 `BOOTAA64.EFI`、`loader.conf`、`ANDROID.ENV`、BLS 和触控固件。
+2. 先备份并移走旧探针、摘要、`UXFDT.TXT`。有非空 `NEXT.ENV` 时先查明来源，禁止覆盖。
+   诊断无需安装图形 EFI。只在 ABL fastboot 再确认设备和当前 B 槽后，从主机仓库根执行
    `fastboot flash boot_b out/unixnu-preview/boot_b.img`。成功后执行
-   `fastboot reboot`，确认双系统曲面、NixOS 默认项、Android 入口、充电和按键维护。
+   `fastboot reboot`，正常返回 NixOS，回读 B 槽与镜像等长的前缀核对摘要。
+   不切槽，不动 A、dtbo、linux/rootfs、GPT 或 userdata，不整盘覆盖 ESP。
+3. 在设备上确认 `/boot` 就是上述 FAT 分区且无其他写入者。示例使用现有世代锁，
+   要求锁文件已存在。仅写入单行 ASCII 请求（含 LF 共 22 字节），不添加 EFI 变量。
+
+```bash
+sudo bash <<'SH'
+set -euo pipefail
+cd /boot/SHENG
+esp=$(readlink -e /dev/disk/by-partlabel/linux-boot)
+test -b "$esp"
+test "$(findmnt -rn -t vfat -o SOURCE --mountpoint /boot)" = "$esp"
+exec 9</boot/.sheng-efi-generations.lock
+flock -xn 9
+test ! -e UXFDT.TXT
+test ! -e UNIXNU-UEFI.bin
+test ! -e UNIXNU-UEFI.sha256
+if test -e NEXT.ENV; then
+  test -f NEXT.ENV
+  test ! -s NEXT.ENV
+fi
+tmp=$(mktemp .ux.XXXXXX)
+trap 'rm -f -- "$tmp"' EXIT
+printf 'sheng_next=unixnu-fdt\n' > "$tmp"
+sync -f "$tmp"
+mv -T -- "$tmp" NEXT.ENV
+sync -f /boot
+cmp NEXT.ENV <(printf 'sheng_next=unixnu-fdt\n')
+SH
+```
+
+仅在写入和回读成功后执行 `sudo systemctl reboot`。正常启动，不按维护键。
+Preview 在 preboot 清零并复核请求，使用与真实跳转相同的 `inspect_tree()`
+只读检查，不复制树、不装载探针、不停 ACM、不执行 booti、不主动复位。
+除消费请求外，仅在原 ESP 创建并回读小于 32 KiB 的 `SHENG/UXFDT.TXT`，
+不记录 bootargs。拒绝覆盖旧文件。日志写入失败可能留下部分文件，不重试。
+无论布局通过与否都只尝试固定标准加载器，后续 EFI 和 OS 仍有各自的写入行为。
+
+回到 NixOS 后核对 `sudo stat -c %s /boot/SHENG/NEXT.ENV` 为零，离机保存并检查
+`sudo cat /boot/SHENG/UXFDT.TXT`。需完整记录 `UXFDT v1` 至 `END UXFDT`，
+确认 x0 和源树地址相同、EL、RAM bank、LMB、splash、各静态段和动态池符合预期，
+仅一处精确的 `PERSISTENT_LOG_OVERWRITE`、`RAM/LMB OK`、`layout=PASS` 且无
+`BLOCK`。记录对应镜像和日志摘要。缺日志、截断、残留请求或异常均停止后续流程并排查，
+禁止用真实跳转替代诊断。PASS 只说明本轮布局通过。
+
+### 点亮与回退
+
+1. 独立核实探针来源、后级存储访问与无自动安装行为，确认接受 pstore 覆盖后，
+   才能进入本阶段。无法确认时保留诊断结果并停止。
+2. 未托管实验 ESP 仅将 `esp/EFI/sheng/sheng-boot-ui.efi` 放到原 ESP 同路径。
+   若已由第 6 节候选工具托管，先执行 `sudo sheng-efi status`，有中断或漂移先恢复。
+   用 `sudo sheng-efi install-optional "$UI_PACKAGE"` 安装同版 `shengBootUi` 的完整
+   默认输出（含 `manifest.sha256`），再查 `status`。不把增量目录当作应用包。
+   两种方式均须回读核对 EFI，确认双系统曲面、NixOS 默认项、Android 入口、充电和按键维护。
 3. 在已核实的同一 ESP 上先只放入本次核验的
    `esp/SHENG/UNIXNU-UEFI.bin`，确保没有同名摘要。应显示不可用，确认后不写
    请求、不复位。若再验证固件拒绝路径，使用故意不匹配的 32 字节旁置摘要，
@@ -470,7 +569,8 @@ PY
 1. **先落候选。** 以已包含 `3c61b05` 的主线为底，保留 `ae71ef2` 的可信清单、
    事务锁与中断恢复，`e8c3e33` 的维护键优先级和同盘读取，以及 `275e267` 的
    世代、超时和标题保护。以上修复已在候选源码中，尚未在组合镜像上验证。
-   从 `108b872` 的最终树按下列接口移植，避免整批重放旧 EFI 和触控栈。
+   上表只对固定提交有效。按下列接口取实验分支最新版本，保留第 1、2 节的
+   ABL 布局检查、UFS 短表、槽位例外及同盘诊断日志，避免整批重放旧 EFI 和触控栈。
 2. **接入校验器和构建参数。** 先带入 `scripts/` 下的转换器、沙盒构建器和
    三个 UniXNU 测试。四份冲突补丁均取候选版，保留候选的
    `U/sheng/0011-sheng-spi4-touch-probe.patch` 和配套 0012，舍弃实验端异名的
@@ -491,7 +591,7 @@ PY
    与 0012 的固件查找函数，校验失败不得自行重扫同名分区。诊断日志另计写入范围。
 4. **再合 Preview 覆盖层。** 候选 `P/sheng-uboot-android-bootimg.nix:83–96`
    用 awk 移除同名变量再追加覆盖层。共享 `preboot` 和请求处理只定义一次。
-   仅 Preview 增加 `unixnu_load`、`boot_unixnu_uefi`。统一使用一套入口状态，
+   仅 Preview 增加 `unixnu_fdt`、`unixnu_load`、`boot_unixnu_uefi`。统一使用一套入口状态，
    保留候选静默启动、UI 缺失时的正常回退和 `bootmenu_4`。已消费的探针校验失败
    只走一次同盘固定加载器，忽略返回目标。禁止在 `fallback` 或 `stop` 之后执行
    候选 `P/sheng-uboot-ui-preview.env:16` 末尾无条件的 `run boot_linux`。
@@ -510,5 +610,5 @@ PY
    再适配到带校验器的沙盒，与 `scripts/test-unixnu-uboot.py` 一起回归。
    候选脚本 154–162 行默认创建两个同名 ESP，正常用例要改为唯一目标，保留双盘
    同名作为拒绝写入的负例。同步调整 86–90 行暂存与复位替身，覆盖提前松键、
-   保留待办、诊断和失败后禁止二次分发。单分支的 111 项结果不覆盖组合镜像。
+   保留待办、诊断和失败后禁止二次分发。实验分支的结果不覆盖组合镜像。
    完成配套校验前不进入第 5 节设备验收或根存储阶段。
