@@ -14,6 +14,38 @@ ESP、Android A 槽直启、EFI 世代同步及离线充电启动。保留主线
 此前构建，不能外推至本候选。当前分支不得视为已发布版本，正式发布前须完成下列
 构建和实机验收，并解决或明确接受硬件回归。
 
+### 可选 EFI 图形菜单
+
+单独构建 `nix build ./nixos#packages.x86_64-linux.shengBootUi -o out/sheng-boot-ui`，
+产物为 `EFI/sheng/sheng-boot-ui.efi`。主屏上 NixOS 与 Android 的整块色面均可点按。
+按下时，触点周围出现沿色面轮廓裁切的短暂扩散反馈。在同一色面抬起即启动，
+在另一面、接缝或空白处抬起会取消。
+有效按压或实体键会暂停倒计时。已解析的 NixOS 默认项在其名称下显示计时，否则计时独立显示。
+触摸空白处时，原倒计时继续。
+音量键移动独立焦点，电源键确认。
+
+Generations 页可点选条目，再点 Start 启动；Default 标明已配置的默认项。
+自定义标题按可用宽度折行，标题相同的条目显示各自的 BLS 文件名。多页时显示当前页码及
+可用方向的翻页按钮，首尾不循环。往返翻页和离开该子页再返回会保留页内选择。
+Tools 提供重启。图形菜单最多保留 48 个 NixOS 条目，包括可解析的默认世代。
+无论点选 NixOS、选定世代还是倒计时结束，图形菜单都一次性隐藏 systemd-boot 的菜单。
+倒计时无法确定默认项时，由标准启动器按 ESP 配置选择。手动点选 NixOS 时，可见组中的首个
+条目作为未配置默认项时的启动目标。目录超量或需要选择其他 EFI 条目时，
+从实体音量减键打开 U-Boot 的维护菜单并选择 **System boot entries (recovery)**。
+详细的默认匹配、目录容量和发行版身份规则见[图形菜单的只读目录](community-linux-efi-entry_zh.md#图形菜单的只读目录)。
+
+主屏在两个系统时使用曲面，系统更多时使用按页浏览的大触控区域。只在系统具有多个条目
+时提供版本选择，NixOS 保留 Generations 入口。其他发行版通过各自的 Linux Type #1 条目
+加载。Android A 仍使用专用交接。USB 和外部介质的发现依赖固件的设备支持。
+
+包构建会运行主机预览及模拟输入检查。预览器
+`nixos/packages/sheng-efi-apps/tools/preview_boot_ui.c` 与 EFI 共用绘制代码。
+三个输出文件名依次对应主屏、Android 按键焦点和世代页。可继续指定宽、高、
+`--long-catalog`（或 `--sample`），Android 按下态的输出文件名和从 1 开始的世代页码。
+`--multiboot` 和 `--debian-android` 各输出一张对应组合的首页。
+实机验收应从已有菜单显式打开该 EFI 应用，检查触点映射、实体键和系统交接；
+回退时从原入口打开 systemd-boot，或恢复 ESP 上此前的 `EFI/sheng/sheng-boot-ui.efi`。
+
 ## 内核与用户态兼容性
 
 | 项目 | 源码审计 | 候选处理及验收 |

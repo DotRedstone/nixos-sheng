@@ -15,17 +15,21 @@ let
   shengEfiGenerations = pkgs.writeShellApplication {
     name = "sheng-efi-generations";
     inherit runtimeInputs;
-    text = builtins.readFile generations;
+    text = ''
+      state=${lib.escapeShellArg cfg.statePath}
+      ${builtins.readFile generations}
+    '';
   };
   shengEfi = pkgs.writeShellApplication {
     name = "sheng-efi";
-    inherit runtimeInputs;
+    runtimeInputs = runtimeInputs ++ [ pkgs.python3 ];
     extraShellCheckFlags = [ "-x" ];
     text = ''
       # shellcheck source=${generations}
       source ${generations}
       # shellcheck source=${../scripts/sheng-efi.sh}
       source ${../scripts/sheng-efi.sh}
+      optional_helper=${../scripts/sheng-efi-optional.py}
       esp=${lib.escapeShellArg cfg.espPath}
       state=${lib.escapeShellArg cfg.statePath}
       profiles=/nix/var/nix/profiles

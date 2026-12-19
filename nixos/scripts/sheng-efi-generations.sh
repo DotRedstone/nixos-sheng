@@ -197,5 +197,7 @@ if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   profiles=${2:-/nix/var/nix/profiles}
   nix_store=/nix/store
   lock_esp
+  [[ ! -e ${state:-/var/lib/sheng-efi}/optional-pending ]] ||
+    efi_error 'Run sheng-efi rollback-optional before syncing generations.'
   sync_generations
 fi

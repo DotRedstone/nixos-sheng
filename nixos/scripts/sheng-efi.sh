@@ -7,6 +7,9 @@ Usage:
   sheng-efi status
   sheng-efi install /path/to/sheng-uboot-efi-esp/esp
   sheng-efi rollback
+  sheng-efi install-optional /path/to/efi-package
+  sheng-efi remove-optional sheng-<name>.conf|<application>.efi
+  sheng-efi rollback-optional
   sheng-efi sync-generations
 USAGE
   exit 2
@@ -41,9 +44,61 @@ status() {
   fi
   base=$(resolve_base "$(field default "$loader_conf")")
   read_payload "$entries/$base" "$esp"
+  # 完整比对也能发现清单中遗漏的应用。保留原有逐文件校验输出。
+  verify_esp_manifest
   (cd "$esp" && sha256sum --strict -c manifest.sha256)
   echo "Entries:"
   find "$entries" -maxdepth 1 -type f -name 'nixos-sheng-*.conf' -printf '  %f\n' | sort
+  echo "Optional applications and entries:"
+  if [[ -d $esp/EFI/sheng ]]; then
+    find "$esp/EFI/sheng" -maxdepth 1 -type f -name '*.efi' -printf '  %f\n' | sort
+  fi
+  find "$entries" -maxdepth 1 -type f -name 'sheng-*.conf' -printf '  %f\n' | sort
+}
+
+verify_esp_manifest() (
+  local temp
+  temp=$(mktemp -d)
+  trap 'rm -rf -- "$temp"' EXIT
+  write_manifest "$esp" | LC_ALL=C sort > "$temp/actual"
+  LC_ALL=C sort -- "$esp/manifest.sha256" > "$temp/expected"
+  cmp -- "$temp/actual" "$temp/expected"
+)
+
+update_optional() {
+  local operation=$1 base rel expected
+  require_settled
+  base=$(resolve_base "$(field default "$loader_conf")")
+  read_payload "$entries/$base" "$esp"
+  start_staging
+  install -d -m 0700 -- "$state"
+  write_manifest "$esp" > "$staging/actual.sha256"
+  python3 -I "$optional_helper" "$esp" "$state" "$staging" "$@"
+  [[ -s $staging/plan ]] || return 0
+
+  # 快照与系统载荷快照相互独立。清单落盘前失败时保留恢复记录。
+  sync -f "$state"
+  sync -f "$esp"
+  while read -r expected rel; do
+    if [[ $expected == remove ]]; then
+      rm -f -- "$esp/$rel"
+    else
+      install -d -m 0755 -- "$esp/${rel%/*}"
+      mv -T -- "$staging/${rel##*/}" "$esp/$rel"
+      printf '%s  %s\n' "$expected" "$esp/$rel" | sha256sum --strict -c -
+    fi
+    sync -f "$esp"
+  done < "$staging/plan"
+  write_manifest "$esp" > "$staging/manifest.sha256"
+  mv -T -- "$staging/manifest.sha256" "$esp/manifest.sha256"
+  sync -f "$esp"
+  if [[ $operation == rollback-optional ]]; then
+    rm -- "$state/optional-pending"
+  else
+    mv -T -- "$state/optional-pending" "$state/optional-previous"
+  fi
+  sync -f "$state"
+  echo "Completed $operation."
 }
 
 snapshot_previous() {
@@ -234,12 +289,15 @@ mark_successful() {
 
 main() {
   case "${1:-}" in
-    install) [[ $# -eq 2 ]] || usage ;;
-    status | rollback | sync-generations | mark-successful) [[ $# -eq 1 ]] || usage ;;
+    install | install-optional | remove-optional) [[ $# -eq 2 ]] || usage ;;
+    status | rollback | rollback-optional | sync-generations | mark-successful) [[ $# -eq 1 ]] || usage ;;
     *) usage ;;
   esac
   lock_esp
+  [[ $1 == rollback-optional || ! -e $state/optional-pending ]] ||
+    efi_error 'Optional EFI update interrupted. Run sheng-efi rollback-optional first.'
   case "$1" in
+    install-optional | remove-optional | rollback-optional) update_optional "$@" ;;
     install) install_payload "$2" ;;
     status) status ;;
     rollback) rollback ;;
