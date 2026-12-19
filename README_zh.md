@@ -18,7 +18,9 @@ Xiaomi Pad 6S Pro 12.4 (`sheng`, Qualcomm SM8550) 的 Mobile NixOS 移植项目�
 关机插墙充进入电池画面、音量加加电源键进入 TWRP，以及刷回原 B 槽镜像并核对完整分区哈希。
 最新关机充电测试未出现 U-Boot 或 EFI 菜单，直接进入电池界面；显示时钟修复候选在多次 EFI 正常启动实测中未见白闪，
 完整发布验收尚未完成。U-Boot 已直接加载现有 Android A 镜像；ADB 报告 `sys.boot_completed=1`，Fastboot 仍显示活动槽位 B。Alpine 与 Debian 仅通过短时 EFI PID 1 探针。
-本分支整合双系统候选，尚未发布。构建配对、硬件回归与验收见
+本实验分支在双系统候选上增加[可选的 UniXNU 一级 EFI 入口](docs/unixnu-multiboot-plan_zh.md)，
+仅完成离线构建与沙盒验证。第三项用于空载固件点亮，尚未验证 iPadOS 引导。
+双系统基线的构建配对、硬件回归与验收见
 [候选版交接指南](docs/uboot-dualboot-rc_zh.md)。历史实现与证据见
 [U-Boot / EFI 实验记录](docs/uboot-efi-experiment_zh.md)，后续多系统范围见
 [路线图](docs/uboot-multiboot-roadmap_zh.md)。

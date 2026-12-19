@@ -26,7 +26,9 @@ EFI menus. A scoped Linux display clock fix removed
 the EFI handoff flash in repeated device runs; release validation remains.
 U-Boot directly booted the installed Android A image; ADB reported
 `sys.boot_completed=1` and Fastboot still reported slot B. Alpine and Debian
-have only passed short EFI PID 1 probes. This branch integrates the dual-boot release candidate, not a published release.
+have only passed short EFI PID 1 probes. This experimental branch adds an [optional UniXNU entry](docs/unixnu-multiboot-plan_zh.md)
+to the dual-boot candidate. Offline tests cover the menu and one-shot firmware probe.
+Hardware bring-up and iPadOS boot remain unverified.
 See the [RC build and device acceptance guide](docs/uboot-dualboot-rc_zh.md) for paired artifacts, hardware regressions and rollback. See the [EFI experiment record](docs/uboot-efi-experiment_zh.md)
 and [multiboot roadmap](docs/uboot-multiboot-roadmap_zh.md).
 

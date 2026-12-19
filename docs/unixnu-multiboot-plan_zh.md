@@ -1,9 +1,9 @@
 # sheng 三系统交接与独立根存储
 
 适用 Xiaomi Pad 6S Pro 12.4（SM8550）。基线为 `sheng@15c3d7b`，实验仅覆盖
-B 槽 direct 版 U-Boot → BootShim → Mu-Silicium 的空 ramdisk 探针。**尚未证实
-BootShim 已在本机执行。** 保持 Android A、NixOS、充电、恢复入口和默认菜单。
-当前不提供 iPadOS 选项、OS 负载、分区工具或安装流程。所有新测试均在宿主机进行。
+B 槽 direct 版 U-Boot、一级 EFI 菜单及跨复位启动 BootShim → Mu-Silicium 的空
+ramdisk 探针。**尚未证实 BootShim 已在本机执行。** 第三项 UniXNU 用于验证
+固件点亮，不含 iPadOS、OS 负载、分区工具或安装流程。所有新测试均在宿主机进行。
 
 ## 1. 末行能定位到哪里
 
@@ -70,37 +70,63 @@ SEC 必然停机。`SHENG_VENDOR_HW=0` 的 `SimpleFbDxe` 从平台内存描述�
 保留显示，后级换树不能让已关闭的面板恢复。B 槽 v4 的 ABL 输入也不同于
 直接启动上游 v0。需分别验证扫描是否持续、GOP 是否安装和菜单是否绘制。
 
-## 2. 一次性请求
+## 2. 一级菜单与一次性请求
 
-本分支在 `sheng-uboot-android-direct.env` 实现消费者，未合并图形分支。
-`feat/uboot-boot-ui@5dc6ae5` 的 `sheng_boot_ui.c` 已有 Android 的顶层变量与
-嵌套文件两条路径，目前不会主动生成 UniXNU 请求。
+### 入口和可选探针
 
-1. 未来顶层 EFI 应用按 GUID `f14997e2-2327-432f-9f1c-115399fbe7a7` 设置
-   `ShengOneShotTarget`，属性仅 `EFI_VARIABLE_BOOTSERVICE_ACCESS`，推荐 6 字节
-   ASCII `unixnu`，然后 Exit。补丁 0010 的公共回调先删除变量，删除失败则拒绝
-   分发。兼容 UTF-16LE，仅带 `sheng_stage_next` 的 direct 环境接收新目标。
-2. `efi_handle_oneshot` 不在已有 EFI 分配的地址空间执行探针。
-   `sheng_stage_next` 写同一 ESP 的 `/SHENG/NEXT.ENV`，回读比对目标后 reset。
-   嵌套前端若不能直接返回 U-Boot，应仿照 Android shim 在自己的 ESP 新建或截断、
-   精确写入、Flush、回读、Close 后 EfiResetCold。两条路径只能选一条。
-   写入失败或 reset 返回时应撤销请求。FAT 非事务性，断电或清除失败后须检查残留。
-3. 请求内容严格为 `sheng_next=unixnu\n`（18 字节，LF，无 NUL、BOM 或第二行）。
-   Android 兼容 21 字节 `sheng_next=android-a\n` 及旧 export 多出的一个 NUL。
-   依照 `DotRedstone/exp-uboot-ui-entry@93ee8ff`，preboot 选首个 `linux-boot`，
-   旧 Hush 不依赖 break。充电绕过请求并保留文件至普通启动。正常启动先查长度，
-   最多读 256 字节，按字节白名单解析，不执行 env import。无效非空请求也清除。
-   必须清零并回读为零后才分发，同时清掉内存请求。未合入的 `boot-ui`、
-   `touch-probe` 和 `touch-fw` 不在本分支白名单内，合并时要显式保留其独立分支。
-4. “EFI 前”指 `efi_init_obj_list()` 之前，U-Boot 的 `efi_init_early()` 仍可执行。
-   完整 EFI 页分配与 LMB 关联，仅恢复 shell 无法重建初始内存图。探针检查锁定版
-   `efi_obj_list_initialized` 的未初始化值，不允许热跳。先检查 ABL 树和内存，
-   再限长读文件、校验长度、转换后 shim 摘要、固件卷头和全文件 SHA-256。
-   校验成功才释放 ACM 并执行 `booti 0xa8000000 - 0xb4000000`。
-   预检失败回到原有菜单，booti 若返回则请求复位，避免继续使用已清理的设备。
-   不改 BootOrder、BootNext、槽位或持久环境。
-5. 同盘摘要仅检测损坏，无法认证固件来源。只使用独立可信渠道核对过的本地构建。
-   未接入任意 EFI 文件、路径或参数。已有菜单中的 Android A 直启行为保持独立。
+本分支从 `feat/uboot-boot-ui@5dc6ae5` 引入独立的 `shengBootUi` 和主机测试，
+在 direct 探针上移植 `DotRedstone/exp-uboot-ui-entry@93ee8ff` 的一级入口、
+GENI SPI4、NT36532E 和 EFI AbsolutePointer。保留原有 Android A 直启、NixOS
+世代及社区 Linux 入口。未合并整条分支，未引入独立 Android shim、触控诊断
+命令、日志写入、安装服务或 BootOrder 修改。普通 U-Boot 和 fastboot 探针不启用
+这批触控补丁。只构建或只复制 EFI 文件无法更新 B 槽消费者。
+
+1. 正常启动时 `preboot` 先处理待办，`bootcmd=run sheng_boot_entry` 随后从同一
+   `linux-boot` 读取 `/EFI/sheng/sheng-boot-ui.efi`。读前限制为 1 字节至 4 MiB，
+   读后核对实际长度，直接 `bootefi`，保留最后一次 FAT 加载的设备路径。
+   未安装、读取失败或 EFI 启动报错走原文本菜单。不要替换 `/EFI/BOOT/BOOTAA64.EFI`
+   或将图形程序注册为其默认 BLS 子项，以免回退绕回自身。
+2. `sheng_bls_load_catalog_from_esp` 在 LoadedImage 的 DeviceHandle 上只读
+   `Open` 和 `GetInfo`，只认 `/SHENG/UNIXNU-UEFI.bin` 非空普通文件，随即关闭。
+   目录、空文件、不可访问或嵌套启动均不显示。此处只做发现，**可见不代表已校验**。
+   必须有 NixOS BLS 和非空 `/SHENG/ANDROID.ENV` 才有完整的三项。
+   有探针时按 NixOS、Android、UniXNU、其他 Linux 排列，多系统沿用分页视图。
+   NixOS 多世代可展开，倒计时仍走原默认项。无探针时沿用原排序，恰好两项时
+   保持曲面、计时器和按压反馈。触控另需可信的本机 `/SHENG/NVTFW.BIN`，
+   缺少时使用音量键和电源键。镜像不内嵌该固件。
+3. 触控按下并在同一行释放，或移到该行并确认，调用 `handoff_uboot_oneshot`。
+   按 GUID `f14997e2-2327-432f-9f1c-115399fbe7a7` 设置 `ShengOneShotTarget`，
+   仅 `EFI_VARIABLE_BOOTSERVICE_ACCESS`，6 字节 ASCII `unixnu`，无 NUL。
+   EFI 成功退出，失败则留在菜单。嵌套启动无法保证返回 U-Boot，UniXNU 不走
+   嵌套 Android A 的文件写入路径。补丁 0010 在 EFI 返回时先删除变量，再按
+   白名单转交环境，删除失败不分发。仅带 `sheng_stage_next` 的 direct 版接受
+   新目标，兼容 UTF-16LE。
+4. `efi_handle_oneshot` 调用 `sheng_stage_next`，发现已有非空请求便拒绝覆盖。
+   写同一 ESP 的 `/SHENG/NEXT.ENV`，回读并解码为预期目标才 reset。请求是
+   `sheng_next=unixnu\n`（18 字节、LF、无 BOM、NUL 或第二行）。Android 使用
+   `sheng_next=android-a\n`（21 字节，兼容旧 export 多出的一个 NUL）。
+   写入失败、回读不符或 reset 返回时尝试清空并回退。FAT 无断电事务保证，
+   写保护、读错或异常掉电后需离线检查残留。
+5. 新一轮 `preboot` 的 `sheng_consume_next` 最多读取 256 字节，按字节匹配，
+   不执行环境导入。非空请求包括非法文本均先清空并回读为零，随后才分发。
+   除上述两个目标外仅接受显式 `sheng_next=boot-ui\n`，不支持触控诊断请求。
+   `unixnu` 调用 `boot_unixnu_uefi`。它检查 `efi_init_obj_list()` 尚未执行
+   （允许 `efi_init_early()`），在 EFI 取得 LMB 页之前检查 ABL 树与内存，
+   限长读探针，校验长度、转换后 shim 摘要、卷头和全文件 SHA-256。
+   通过后才释放 ACM、清空 bootargs、执行 `booti 0xa8000000 - 0xb4000000`。
+   仅退回 shell 无法恢复 EFI 分配前的内存图。全文件摘要与文件同盘，检测损坏
+   但不能认证来源。EFI 程序及探针均须另行校验来源和回读哈希。
+
+### 安全自审
+
+| 场景 | 分支行为与限制 |
+| --- | --- |
+| Android A | `android-a` 同样跨重启，进入原 `boot_android_a`。保留 ROM 配置、分区窗口、DTB 和 ACM 步骤。首个 LUN 命中后用变量短路，避免旧 Hush 的 `break`。维护菜单仍可直接选择 Android。沙盒只验证分发，不读取实际 A 槽 |
+| 关机充电 | `sheng_charger_boot=1` 时只走固定 `BOOTAA64.EFI`。跳过请求读取、清除、触控、按键菜单和 UI，忽略 EFI 返回目标。待办保留到下一次普通启动。依赖板级 ABL 启动原因识别正确 |
+| 音量减 | `common/main.c` 先跑 preboot，后跑 `process_button_cmds()`。因此在消费前额外采样 Volume Down，命中则尝试清除请求、禁止分发，回文本维护菜单。保留 `button_cmd_0`。须从上电前按住，跳转后才按无法拦截 |
+| 写隔离 | 补丁 0009 仅为同名 SCSI ESP 开放 EFI SFS 与可写 BlockIO，整盘及其他分区只读。Hush 的 FAT 命令绕过 EFI，故 `sheng_handoff esp` 另查 SCSI、GPT、分区名 `linux-boot` 及 ESP 位。只写 `/SHENG/NEXT.ENV`。部署前确认唯一同名 ESP，代码按首个命中选择，不验证 PARTUUID。此隔离不约束人工 shell、后续 OS 或另一个固件 |
+| 坏请求或探针 | 消费时先置回退状态。未知目标、文件缺失、截断、超长、错误的 shim、卷头、摘要或 ABL 布局均禁止跳转。清零失败时即使看到合法目标也不执行，原标记可能仍在。回退直接读原 `BOOTAA64.EFI`，不再处理其返回目标，不经 BootOrder 或图形前端重试 |
+| 晚期失败 | ACM 释放失败时恢复控制台并回退。若已执行 booti 后返回，设备可能已被停用，只请求一次 reset，若复位仍返回也不再进入 EFI。标记已经清零。标准加载器故障需走硬件恢复，不能保证任意第三方固件或外部看门狗不会重启 |
 
 ## 3. 根存储定位与共存约束
 
@@ -185,76 +211,86 @@ SEC 必然停机。`SHENG_VENDOR_HW=0` 的 `SimpleFbDxe` 从平台内存描述�
 
 ## 4. 离线复验
 
-依赖 Python 3、dtc（含 fdtget）、C++、pkg-config、OpenSSL 开发文件、ShellCheck、
-U-Boot 主机构建工具、Clang、llvm-objcopy、sfdisk 和 mtools。使用普通用户及
-空的临时目录。下面的源码变量分别指向前述锁定版本的已解包 U-Boot、
-uefi-sheng 和 ShengUfs 源码，`V4_IMAGE` 指向本分支 direct v4 包或其 `u-boot.bin`。
-不需要私有固件或已连接的设备。
+依赖已缓存的 flake 输入、工具链和 Inter 4.1。EFI 使用 Pillow 按字体族与样式加载
+字形。宿主机若只有已安装的同版 Inter，可先用
+`nix store add --mode flat --name Inter.ttc "$INTER_TTC"` 导入单个文件。
+Nix 按 `sheng-boot-ui.nix` 中固定的 SHA-256 匹配，其他内容不会满足该依赖。
+默认输出只含 EFI 与清单，独立的 `preview` 输出为四张原生分辨率 PNG。
+
+```sh
+work=$(mktemp -d)
+nix build --offline ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
+  --no-write-lock-file -o "$work/boot_b.img"
+nix build --offline ./nixos#packages.x86_64-linux.shengBootUi \
+  --no-write-lock-file -o "$work/ui"
+nix build --offline './nixos#packages.x86_64-linux.shengBootUi^preview' \
+  --no-write-lock-file -o "$work/ui"
+(cd "$work/ui" && sha256sum -c manifest.sha256)
+ls "$work/ui-preview"
+nix flake check --offline ./nixos --no-build --all-systems --no-write-lock-file
+```
+
+沙盒还需要 Python 3、dtc（含 fdtget）、C++、pkg-config、OpenSSL 开发文件、
+ShellCheck、U-Boot 主机构建工具、Clang、llvm-objcopy、sfdisk 和 mtools。
+源码变量分别指向上述版本的 U-Boot、uefi-sheng 和 ShengUfs 解包目录。
+使用普通用户，不需要私有固件、块设备或已连接的平板。
 
 ```sh
 python3 scripts/test-prepare-unixnu-uboot.py
 python3 scripts/test-sheng-android-rom-config.py
 python3 scripts/test-unixnu-root-layout.py "$SHENG_UFS"
 shellcheck scripts/build-unixnu-sandbox.sh
-nix flake check --offline ./nixos --no-build --all-systems --no-write-lock-file
-
-work=$(mktemp -d)
 clang --target=aarch64-none-elf -c -DREQUIRES_KERNEL_HEADER=1 \
   -DFD_BASE=0xa7100000 -DFD_SIZE=0x300000 \
   "$UEFI_SHENG/BootShim/BootShim.S" -o "$work/shim.o"
 llvm-objcopy -O binary "$work/shim.o" "$work/shim.bin"
 scripts/build-unixnu-sandbox.sh "$U_BOOT" "$work/sandbox"
-python3 scripts/test-unixnu-uboot.py "$V4_IMAGE" "$work/sandbox/u-boot" "$work/shim.bin"
+python3 scripts/test-unixnu-uboot.py "$work/boot_b.img" "$work/sandbox/u-boot" "$work/shim.bin"
 ```
 
-若宿主机 Nix 编译器未自动发现 OpenSSL，可为 sandbox 构建设置
-`NIX_CFLAGS_COMPILE="$(pkg-config --cflags openssl)"` 及
-`NIX_LDFLAGS="$(pkg-config --libs-only-L openssl)"`。沙盒需要 3072 MiB 虚拟 RAM。
-测试使用临时 GPT/FAT 文件、公开汇编和合成固件卷。替换 SCSI 后端、控制台、
-充电回退、Android 直启、reset 和最终 booti，保留真实 EFI 变量、`bootefi hello`
-返回钩子、Hush、FAT、libfdt、LMB 检查和 SHA-256。主机不会执行 ARM64 固件。
+宿主机 Nix 编译器若未自动发现 OpenSSL，可为 sandbox 构建设置
+`NIX_CFLAGS_COMPILE="$(pkg-config --cflags openssl)"` 和
+`NIX_LDFLAGS="$(pkg-config --libs-only-L openssl)"`。沙盒使用 3072 MiB 虚拟 RAM。
 
-缓存齐备时构建 direct 探针：
+| 验证层 | 已验证 | 未覆盖 |
+| --- | --- | --- |
+| Nix | x86_64 主机交叉构建 direct V4 和 AA64 PE32+ EFI，检查头、尺寸、DTB、配置、命令、导入表、内存原语及浮点指令。全平台 flake 离线求值通过 | 其他平台的实际构建、ABL 接受性和硬件运行 |
+| EFI 主机测试 | 以模拟协议运行实际 `efi_main`，验证目录、分页、触控、按键、默认项、GUID、属性、目标字节及拒写。对照 `5dc6ae5` 的 3048×2032 首页、Android 焦点与世代页，三个 PPM 逐字节相同 | 实机 GOP、NT36532E、物理键、EFI 设备路径与退出 |
+| sandbox64 | 从 V4 提取真实命令，使用补丁 0009（总线替为 host）、0010、`sheng_handoff`、`bootefi hello`、Hush、临时 GPT/FAT、libfdt、LMB 和 SHA-256。52 个场景通过，包含同盘跨进程消费、第三次启动不重放、错误 GPT 类型、其他 ESP 整盘哈希不变、充电、维护与坏镜像回退 | UI 和标准加载器用替身，模拟按键状态、控制台、Android 入口、reset 和最终 booti。没有执行 ARM64 代码，无法证明 ACM 注销、缓存维护或点亮 |
+| 工具与存储 | 5 组转换、12 组 Android 配置、两版 ShengUfs 共 8 项断言通过 | 真实 UFS 读写、GPT 调整、根文件系统启动 |
 
-```sh
-nix build --offline ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
-  --no-write-lock-file --no-link --print-out-paths
-```
-
-本次全平台离线求值、5 组转换测试、12 组 Android 配置测试、ShengUfs 两版共 8 项
-断言及 34 个沙盒场景通过。完整 Nix 构建缺本地依赖，已停止。独立验证采用
-同一 U-Boot 源码、derivation 补丁顺序及 configurePhase，使用已有 AArch64 GCC、
-U-Boot 自带 dtc，禁用缺 GnuTLS 的宿主机 `TOOLS_MKEFICAPSULE`。交叉编译
-`u-boot.bin` 后将 derivation 的输入路径指向本地输出，运行 gzip、v0 与 v4 封装
-及校验脚本，通过后从 v4 包提取环境运行沙盒。结果不代表完整 Nix 构建成功，
-也不覆盖 ABL、真机电源状态、USB 注销、缓存维护和固件点亮。
-
-本地另以已授权的空 ramdisk 探针运行
-`python3 scripts/prepare-unixnu-uboot.py "$PROBE_V0" "$work/converted"`。
-仅支持当前固定 shim 和 3 MiB 卷，输入上限 8 MiB，拒绝非空 initrd、未知
-指令摘要、二次转换、非 sheng DTB 和已有输出目录。只将 `UNIXNU-UEFI.bin`
-与 32 字节**原始二进制**摘要 `UNIXNU-UEFI.sha256` 配对。JSON、附带 DTB
-和空 initrd 留在主机，所有产物都不得提交。更换 shim 时须重审源代码、
-布局、转换前后摘要与测试，不允许只取消校验。
+私有空 ramdisk 探针另用
+`python3 scripts/prepare-unixnu-uboot.py "$PROBE_V0" "$work/converted"` 转换。
+仅支持固定 shim 和 3 MiB 卷，输入上限 8 MiB，拒绝非空 initrd、未知指令摘要、
+二次转换、非 sheng DTB 和已有输出目录。只配对 `UNIXNU-UEFI.bin` 与 32 字节
+**原始二进制**摘要 `UNIXNU-UEFI.sha256`，不要用文本清单替代。附带 DTB、空
+initrd 和 JSON 留在主机。更换 shim 必须重审代码、布局、转换前后摘要及测试。
 
 ## 5. 后续最小点亮与回退
 
-以下仅供另行授权的设备验收。先完成可复现构建并按[双系统验收指南](uboot-dualboot-rc_zh.md)
-确认 sheng 身份、B 槽、DTBO、恢复键、可用 fastboot、可信 boot_b 和 ESP 备份及
-完整回读校验。没有恢复通道或无法确认固件不自动安装、不写 Android 分区时停止。
+以下仅供另行授权的设备验收。主机交付目录 `out/unixnu-preview/` 可用
+`(cd out/unixnu-preview && sha256sum -c SHA256SUMS)` 复核。四张预览图分别是
+`boot-ui-main.png`（双系统）、`boot-ui-three.png`（三系统）、
+`boot-ui-focus.png` 和 `boot-ui-press.png`（第三项焦点与按下）。目录中的
+`esp/` 只有增量文件，不含完整 ESP、ROM 配置、触控固件或预置启动请求。
 
-1. 先不放请求。仅评估 direct v4 的 `boot_b` 和原 `linux-boot` 上的探针文件，
-   不切槽、不动 A、dtbo、linux/rootfs、GPT 或 userdata。确认普通启动、充电、
-   按键恢复和 B 槽回退。不能以 ABL 的临时启动 OKAY 代替验证。
-2. 核对实际 ESP 上旧 bin 的全文件摘要、规范头和已知来源，无法匹配则停止。
-   核对 ABL 的内存、保留区、splash、LMB 和工作树窗口，仅记录脱敏范围。
-   先用缺少摘要的负对照验证请求清空、拒绝跳转并返回原菜单。
-3. 确认没有其他待处理请求，放入已核对的 bin 和摘要，回读后最后写入
-   `/SHENG/NEXT.ENV` 的 18 字节请求，同步并正常重启一次。不携带 OS 或根镜像。
-   记录 preboot EL、ABL 检查、verified、ACM 退出及外部视频。若有独立串口，
-   再记录进入 booti、Starting kernel 和 SEC/DXE。以固件可辨认的菜单或 GOP
-   标记为点亮证据，随后检查请求长度为零、再次普通重启无重复。
-4. 未点亮立即停止。通过已验证的硬件恢复路径移除残留请求，恢复 ESP 文件和
-   原 boot_b，核对整分区哈希及 NixOS 返回。若需要分界，另审独立的
-   `BootShimProbe.S` 入口画条后复位实验，再单独比较进入 FD 的版本。
-   当前转换器有意拒绝这些不同指令，不可直接替换。没有入口证据前不进入存储阶段。
+1. 按[双系统验收指南](uboot-dualboot-rc_zh.md)确认 sheng、当前 B 槽、配套
+   DTBO、可用 fastboot 和恢复键，备份并校验原 `boot_b` 与 ESP。复核唯一
+   `linux-boot`、原标准加载器、NixOS 默认 BLS、Android A 配置和空的或不存在的
+   `NEXT.ENV`。核对 ABL 内存、保留区、splash、LMB 和工作树窗口。须确认探针来源可信、
+   不会自动安装或写 Android 分区。上述条件无法确认时停止。
+2. 只对 `boot_b` 使用配套 `boot_b.img`，仅把 `esp/EFI/sheng/sheng-boot-ui.efi`
+   合并到原 ESP 同路径。保留 `BOOTAA64.EFI`、`ANDROID.ENV`、BLS、可选的
+   `NVTFW.BIN`。不切槽，不改 A、dtbo、linux/rootfs、GPT 或 userdata。
+   先备份并移出旧探针文件，确认双系统曲面、NixOS 默认项、Android 入口、充电和按键维护。
+3. 核对旧 bin 与可信构建的完整摘要，来源不明或不一致时停止。先只放入已核对的
+   `esp/SHENG/UNIXNU-UEFI.bin`，确保没有同名摘要，选择 UniXNU。预期复位后拒绝
+   跳转、请求清零、直接回原标准加载器。未通过负对照时不要继续。
+4. 补齐配对的 `esp/SHENG/UNIXNU-UEFI.sha256`，同步并回读两文件。普通启动时
+   **点第三项 UniXNU**，或菜单出现后用音量键选中、电源键确认。无需手写
+   `NEXT.ENV`。预期自动复位一次，提前录制屏幕与独立串口，观察 preboot EL、
+   ABL 检查、verified、ACM 退出、booti、SEC/DXE。以可辨识固件菜单或 GOP 标记
+   为点亮证据，再核对请求长度为零、下一次启动无重复。不得附带 OS 或根镜像。
+5. 未点亮立即停止。优先从上电前按住音量减进入维护，必要时使用已验证的硬件恢复
+   通道，清除残留请求、恢复 ESP 文件与原 `boot_b`，核对分区哈希及 NixOS 返回。
+   仅撤下探针及摘要可隐藏第三项，撤下图形 EFI 则回文本菜单。无入口证据前不进入存储阶段。
