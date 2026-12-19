@@ -159,6 +159,8 @@ Android `V/display-drivers/msm/sde/sde_kms.c:4945–5117,5157–5174` 有 splash
 
 ## 最小变更和回退
 
+确认首个异常后，再对照[无线、GLINK 与显示的六个候选补丁](patches/sheng-7.3-suspend-candidates-draft.md)选择单项实验。诊断模块不应用这些草案。
+
 **目前没有证据支持直接放开 systemd 睡眠或永久禁用外设。** 原有 logind、GNOME 和 KMSCON 的亮灭屏策略保持不变。以下只在命中相应证据后单独做 A/B，均未应用。
 
 1. 若无线路径首错，优先用同一内核和 stage-2 的一次性启动参数 `systemd.mask=sheng-wifi-modules.service` 做冷启动对照。已有 blacklist 阻止自动匹配，须以 `lsmod` 和 PCI 驱动绑定确认确实未加载。此法同时略过服务中的辅助模块，只能初筛整条链路。更窄的 NixOS 实验可在 `nixos/hardware/hardware.nix:66–78` 暂时跳过最后的加载与接口等待，保留前置模块。以下为仅供诊断的服务脚本差异。
