@@ -61,6 +61,7 @@ let
       ../patches/u-boot/sheng-baseline/sheng/0011-sheng-spi4-touch-probe.patch
       ../patches/u-boot/sheng-baseline/sheng/0012-sheng-nt36532e-efi-touch.patch
     ] ++ lib.optionals androidDirectProbe [
+      ../patches/u-boot/sheng-baseline/sheng/0013-sheng-verified-esp.patch
       ../patches/u-boot/sheng-baseline/sheng/0006-charger-bypass-direct-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0007-abl-boot-reason-embedded-dt.patch
       ../patches/u-boot/sheng-baseline/sheng/0008-charger-exclude-hard-reset.patch
@@ -82,6 +83,9 @@ let
       scripts/kconfig/merge_config.sh -m .config board/qualcomm/qcom-phone.config
       cp ${./sheng-uboot.env} board/qualcomm/sheng.env
       ${lib.optionalString androidDirectProbe ''
+        cp ${./sheng-uboot-esp.h} include/sheng-uboot-esp.h
+        cp ${./sheng-uboot-esp.c} cmd/sheng_esp.c
+        echo 'obj-y += sheng_esp.o' >> cmd/Makefile
         ${if bootUiPreview then ''
           # 每个变量仅保留一个定义；其余命令沿用直启候选的环境。
           awk '
@@ -284,8 +288,9 @@ else
     strings ${firmwareImage} | grep -Fq '/SHENG/ANDROID.ENV'
     strings ${firmwareImage} | grep -Fq 'android_profile_version'
     strings ${firmwareImage} | grep -Fq 'preboot=setenv android_esp_dev; setenv sheng_oneshot_target; setenv sheng_next;'
-    strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${android_esp_dev}"; then'
-    strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${android_esp_dev}"; then'
+    strings ${firmwareImage} | grep -Fq 'scsi scan && sheng_esp select'
+    strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${scriptaddr}" && sheng_esp pending'
+    strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${scriptaddr}"'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0x100'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0'
     strings ${firmwareImage} | grep -Fq 'sheng_next}" = touch-probe'
