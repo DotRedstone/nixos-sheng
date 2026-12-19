@@ -15,7 +15,7 @@ ENV_KEYS = (
     "sheng_boot_entry", "sheng_boot_ui", "efi_handle_oneshot", "boot_linux",
     "boot_linux_fallback", "sheng_load_legacy", "sheng_loader_quiet", "sheng_recovery_entries",
     "menucmd", "bootcmd", "button_cmd_0",
-    "sheng_stage_android_next",
+    "sheng_stage_android_next", "sheng_load_efi", "sheng_read_next", "sheng_decode_next",
 )
 UI_REQUEST = b"sheng_next=boot-ui\n"
 OFFSET = 2048 * 512
@@ -26,13 +26,15 @@ def run(*args, **kwargs):
     return subprocess.run(args, check=True, capture_output=True, **kwargs).stdout
 
 
-def image_environment(path):
+def image_environment(path, direct):
     data = path.read_bytes()
     assert data[:8] == b"ANDROID!" and struct.unpack_from("<I", data, 40)[0] == 4
     size = struct.unpack_from("<I", data, 8)[0]
     entries = data[4096:4096 + size].split(b"\0")
     commands = {}
     for key in ENV_KEYS:
+        if direct and key in ("sheng_boot_entry", "sheng_boot_ui", "sheng_recovery_entries", "sheng_loader_quiet"):
+            continue
         prefix = f"{key}=".encode()
         matches = [entry[len(prefix):] for entry in entries if entry.startswith(prefix)]
         assert len(matches) == 1, (key, matches)
@@ -40,16 +42,17 @@ def image_environment(path):
     return commands
 
 
-def fat_image(path, label, request, preview):
+def fat_image(path, label, request, preview, legacy=b"legacy EFI fixture", kind="uefi"):
     with path.open("wb") as image:
         image.truncate(66 * 1024**2)
-    partition = f'label: gpt\n\nstart=2048,size=131072,type=uefi,name="{label}"\n'
+    partition = f'label: gpt\n\nstart=2048,size=131072,type={kind},name="{label}"\n'
     run("sfdisk", "--quiet", path, input=partition.encode())
     fat = f"{path}@@{OFFSET}"
     run("mformat", "-i", fat, "-F", "-T", "131072", "::")
     for directory in ("SHENG", "EFI", "EFI/BOOT", "EFI/sheng"):
         run("mmd", "-i", fat, f"::/{directory}")
-    run("mcopy", "-i", fat, "-", "::/EFI/BOOT/BOOTAA64.EFI", input=b"legacy EFI fixture")
+    if legacy is not None:
+        run("mcopy", "-i", fat, "-", "::/EFI/BOOT/BOOTAA64.EFI", input=legacy)
     if request is not None:
         run("mcopy", "-i", fat, "-", NEXT, input=request)
     if preview is not None:
@@ -59,12 +62,17 @@ def fat_image(path, label, request, preview):
 
 def execute(sandbox, directory, image, second, compiled, *, charger=False, rescue=False,
             preview_target="", legacy_target="", bootmgr_ok=False, clear=None,
-            real_preview=False, commands=None):
+            real_preview=False, commands=None, released=False, bad_readback=False, reset_returns=False):
     # Execute the real hush functions and FAT/GPT commands. Stub the hardware
     # interfaces, EFI exit hook, UI rendering and reset at their call sites.
     env = dict(compiled)
     assert env["preboot"].count("run serial_gadget; scsi scan") == 1
     env["preboot"] = env["preboot"].replace("run serial_gadget; scsi scan", "true")
+    assert 'button "Volume Down"' in env["preboot"]
+    env["preboot"] = env["preboot"].replace('button "Volume Down"', "true" if rescue else "false")
+    if "sheng_boot_ui" not in env:
+        env["bootcmd"] = env["bootcmd"].replace("; reset", "")
+        env["sheng_boot_ui"] = env["sheng_recovery_entries"] = "false"
     for name in env:
         env[name] = env[name].replace(" scsi ", " host ")
     env["menucmd"] = env["menucmd"].replace("bootmenu 15", "echo ROUTE_MENU")
@@ -76,7 +84,10 @@ def execute(sandbox, directory, image, second, compiled, *, charger=False, rescu
                                                                           "echo ROUTE_RECOVERY_ENTRIES")
     env["boot_linux"] = env["boot_linux"].replace("vidconsole,serial,usbacm", "serial")
     env["boot_linux"] = env["boot_linux"].replace("bootefi bootmgr", "run test_bootmgr")
-    env["sheng_stage_android_next"] = env["sheng_stage_android_next"].replace("reset;", "echo ROUTE_ANDROID_RESET; exit;")
+    reset = "echo ROUTE_ANDROID_RESET;" + ("" if reset_returns else " exit;")
+    env["sheng_stage_android_next"] = env["sheng_stage_android_next"].replace("reset;", reset)
+    if bad_readback:
+        env["sheng_stage_android_next"] = env["sheng_stage_android_next"].replace("run sheng_read_next", "false")
     env["sheng_dispatch_next"] = env["sheng_dispatch_next"].replace("sheng_touch_probe --", "echo ROUTE_TOUCH --")
     if clear is not None:
         env["sheng_clear_next"] = clear + " && " + env["sheng_clear_next"].split(" && ", 1)[1]
@@ -106,8 +117,8 @@ def execute(sandbox, directory, image, second, compiled, *, charger=False, rescu
     sequence += [f'host load hostfs - 0x4000000 "{env_file}"', "env import -t ${fileaddr} ${filesize}", "run preboot"]
     if commands is not None:
         sequence += commands
-    elif not charger:
-        if rescue:
+    else:
+        if rescue and not released and not charger:
             sequence.append("run button_cmd_0")
         sequence.append("run bootcmd")
     sequence.append('if test -n "${sheng_next}${sheng_oneshot_target}"; then echo ROUTE_STALE; fi')
@@ -128,13 +139,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("sandbox", type=Path, help="sandbox64 u-boot binary")
+    parser.add_argument("--direct", action="store_true", help="test the DirectV4 text menu")
     args = parser.parse_args()
     hello = args.sandbox.parent / "lib/efi_loader/helloworld.efi"
-    env = image_environment(args.image)
-    quiet_value = env["sheng_loader_quiet"].split(" LoaderConfigTimeout =H", 1)[1]
-    assert bytes.fromhex(quiet_value).decode("utf-16-le") == "menu-disabled\0"
-    force_value = env["sheng_recovery_entries"].split(" =H", 1)[1].split(";", 1)[0]
-    assert bytes.fromhex(force_value).decode("utf-16-le") == "menu-force\0"
+    env = image_environment(args.image, args.direct)
+    if not args.direct:
+        quiet_value = env["sheng_loader_quiet"].split(" LoaderConfigTimeout =H", 1)[1]
+        assert bytes.fromhex(quiet_value).decode("utf-16-le") == "menu-disabled\0"
+        force_value = env["sheng_recovery_entries"].split(" =H", 1)[1].split(";", 1)[0]
+        assert bytes.fromhex(force_value).decode("utf-16-le") == "menu-force\0"
     with TemporaryDirectory(prefix="sheng-boot-ui-test-") as temp:
         directory = Path(temp)
         disk = directory / "boot.img"
@@ -143,8 +156,9 @@ def main():
         normal = ["BOOTMGR", "LEGACY"]
         preview = ["PREVIEW", *normal]
 
-        def case(name, request, expected, remaining=None, app=b"preview fixture", log_contains=None, **kwargs):
-            fat = fat_image(disk, "linux-boot", request, app)
+        def case(name, request, expected, remaining=None, app=b"preview fixture", log_contains=None,
+                 legacy=b"legacy EFI fixture", kind="uefi", **kwargs):
+            fat = fat_image(disk, "linux-boot", request, app, legacy, kind)
             observed, log = execute(args.sandbox.resolve(), directory, disk, alternate, env, **kwargs)
             assert observed == expected, (name, expected, observed, log)
             if request is not None:
@@ -153,6 +167,36 @@ def main():
                 assert log_contains in log, (name, log)
             print(f"PASS {name}")
 
+        android = b"sheng_next=android-a\n"
+        for request in (android, b"sheng_next=touch-probe\n", b"sheng_next=touch-fw\n", UI_REQUEST):
+            label = request.decode().strip()
+            case("held key " + label, request, ["MENU", "MENU"], rescue=True)
+            case("early release " + label, request, ["MENU"], rescue=True, released=True)
+        case("maintenance despite FAT failure", android, ["MENU"], rescue=True,
+             released=True, remaining=android, clear="false")
+        case("charger overrides maintenance", android, ["LEGACY"], charger=True, rescue=True, remaining=android)
+        default = ["MENU", *normal] if args.direct else normal
+        case("reject extra directive", android + b"extra=ignored\n", default)
+        case("reject non-NUL suffix", android + b"x", default)
+        case("reject oversized Android request", android + bytes(256), default)
+        case("reject changed byte", android[:-1] + b"!", default)
+        case("false truncation suppresses Android", android, default, clear="true", remaining=android)
+        case("legacy NUL", android + b"\0", ["ANDROID", *default])
+        case("exact Android", android, ["ANDROID", *default])
+        case("wrong GPT type", android, default[:-1], kind="linux", remaining=android)
+        case("missing manager stays on first ESP", b"bad", default[:-1], legacy=None)
+        case("oversized manager", b"bad", default[:-1], legacy=bytes(0x400001))
+        stage = ["setenv sheng_oneshot_target android-a", "run efi_handle_oneshot"]
+        case("pending target cannot be replaced", UI_REQUEST, [], commands=stage,
+             clear="false", remaining=UI_REQUEST)
+        case("write then readback failure", b"", [], commands=stage, bad_readback=True)
+        case("reset returned", b"", ["ANDROID_RESET"], commands=stage, reset_returns=True)
+        case("verified Android write", b"", ["ANDROID_RESET"], commands=stage, remaining=android)
+        if args.direct:
+            case("normal boot keeps text menu", None, default)
+            assert run("mtype", "-i", f"{alternate}@@{OFFSET}", NEXT) == UI_REQUEST
+            return
+        case("oversized UI", None, normal, app=bytes(0x400001))
         case("regular boot launches UI before the text menu", None, preview)
         case("empty request still launches UI by default", b"", ["PREVIEW", "BOOTMGR"],
              bootmgr_ok=True)
@@ -165,9 +209,9 @@ def main():
              real_preview=True, log_contains="No UEFI binary known")
         case("real EFI application launches by default and can return", None, normal,
              app=hello.read_bytes(), real_preview=True, log_contains="Hello, world!")
-        case("request imports only sheng_next", UI_REQUEST + b"bootcmd=echo ROUTE_INJECTED\n", preview)
+        case("reject multiline UI request", UI_REQUEST + b"bootcmd=echo ROUTE_INJECTED\n", normal)
         case("unknown request", b"sheng_next=unknown\nbootcmd=echo ROUTE_INJECTED\n", normal)
-        case("256-byte request stays within the bound", UI_REQUEST + b"#" * (255 - len(UI_REQUEST)) + b"\n", preview)
+        case("256-byte request stays within the bound", UI_REQUEST + b"#" * (255 - len(UI_REQUEST)) + b"\n", normal)
         case("oversized request with valid prefix", UI_REQUEST + b"#" * 256 + b"\n", normal)
         case("failed FAT truncation", UI_REQUEST, normal, remaining=UI_REQUEST, clear="false")
         case("truncation reported successful but size is unchanged", UI_REQUEST, normal,
@@ -182,7 +226,7 @@ def main():
              preview_target="linux-fallback", legacy_target="linux-fallback", bootmgr_ok=True)
         case("obsolete MENU request continues to quiet fallback", UI_REQUEST, preview, preview_target="menu")
         case("Android EFI return stages one reset", UI_REQUEST,
-             ["PREVIEW", "ANDROID_RESET", *normal], remaining=b"sheng_next=android-a\n\0",
+             ["PREVIEW", "ANDROID_RESET", *normal], remaining=android,
              preview_target="android-a")
         android_request = run("mtype", "-i", f"{disk}@@{OFFSET}", NEXT)
         case("staged Android request runs once before EFI", android_request, ["ANDROID", *normal])
