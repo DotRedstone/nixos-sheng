@@ -28,6 +28,7 @@ static EFI_FILE_PROTOCOL root, loader, entries, file;
 static UINT8 linux_image[512], dtb[40], manager_image[512];
 static UINTN initrd_size = 1;
 static BOOLEAN missing_initrd, short_read, dtb_directory;
+static const char *short_text;
 
 static EFI_STATUS opened(EFI_FILE_PROTOCOL **out, const void *data, UINTN size)
 {
@@ -120,6 +121,7 @@ static EFI_STATUS read_text(EFI_FILE_PROTOCOL *self, UINTN *size, VOID *data)
     if (short_read && *size && text == (const char *)linux_image) {
         (*size)--;
     }
+    if (text == short_text && *size >= 5) *size -= 5;
     memcpy(data, text + text_pos, *size);
     text_pos += *size;
     return EFI_SUCCESS;
@@ -368,6 +370,13 @@ static void error_checks(void)
     fixture_count = 0;
     static const char exact[] = "default nixos-sheng-generation-24.conf\n";
     add_generation(24);
+    short_text = "default nixos-sheng-generation-24.conf.bak\n";
+    assert(load(short_text, NULL) == EFI_DEVICE_ERROR);
+    check_selection(-1);
+    short_text = nixos;
+    assert(load(exact, NULL) == EFI_DEVICE_ERROR && !catalog.nixos_count);
+    check_selection(-1);
+    short_text = NULL;
     add_fixture(".hidden.conf", nixos);
     add_fixture("menu.conf", "efi /EFI/sheng/sheng-boot-ui.efi\n");
     add_fixture("nixos-sheng-no-linux.conf", "version 5\nlinux\n");

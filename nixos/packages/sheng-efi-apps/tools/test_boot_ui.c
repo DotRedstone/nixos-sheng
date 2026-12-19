@@ -11,6 +11,7 @@ extern void __real_sheng_ui_build_cards(SHENG_UI_STATE *, const SHENG_BLS_CATALO
 static SHENG_UI_STATE *menu;
 static UINT32 fixture_count = 9;
 static BOOLEAN partial_catalog, probe_present, reject_probe;
+static EFI_STATUS entry_write_status, entry_clear_status;
 static BOOLEAN menu_suppressed;
 static unsigned loader_clears;
 static unsigned quiet_handoffs;
@@ -246,10 +247,14 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
         return EFI_SUCCESS;
     }
     if (!n) {
-        if (name[0] == 'L') loader_clears++;
+        if (name[0] == 'L') {
+            loader_clears++;
+            return entry_clear_status;
+        }
         return EFI_SUCCESS;
     }
     if (name[0] == 'L') {
+        if (EFI_ERROR(entry_write_status)) return entry_write_status;
         const CHAR16 *value = data;
         UINTN i = 0;
         while (i < n/2 && i+1 < sizeof(last_target) && value[i]) {
@@ -552,6 +557,13 @@ int main(void)
     exercise(touch_flow, "android-a", 1);
     exercise(keys_flow, "android-a", 1);
     exercise(timeout_flow, "android-a", 1);
+    const STEP rejected[] = {
+        {PRESS,MAIN,0}, {LIFT,MAIN,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
+    };
+    entry_write_status = EFI_WRITE_PROTECTED;
+    exercise(rejected, "android-a", 0);
+    assert(!quiet_handoffs);
+    entry_write_status = EFI_SUCCESS;
     probe_present = TRUE;
     const STEP tap[] = {
         {INITIAL,MAIN,0}, {PRESS,MAIN,2}, {PRESSED,MAIN,2}, {LIFT,MAIN,2}, {END,MAIN,0}
@@ -577,8 +589,13 @@ int main(void)
     for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++)
         if (counts[i] > 1) pagination(counts[i]);
     partial_catalog = TRUE;
+    entry_clear_status = EFI_WRITE_PROTECTED;
+    exercise(rejected, "android-a", 0);
+    assert(loader_clears == 1 && !quiet_handoffs);
+    entry_clear_status = EFI_NOT_FOUND;
     const STEP fallback[] = {
         {TICK,MAIN,3}, {TICK,MAIN,2}, {TICK,MAIN,1}, {DELEGATED,MAIN,2},
+        {PRESS,MAIN,0}, {LIFT,MAIN,0}, {DELEGATED,MAIN,4},
         {PRESS,MAIN,3}, {LIFT,MAIN,3},
         {BACK,TOOLS,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
     };

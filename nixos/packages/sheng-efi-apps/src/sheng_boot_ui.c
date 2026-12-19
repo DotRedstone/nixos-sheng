@@ -180,10 +180,9 @@ static EFI_STATUS set_loader_entry_oneshot(EFI_RUNTIME_SERVICES *rt, const char 
     UINTN i = 0;
 
     if (!entry_filename || entry_filename[0] == '\0') {
-        if (rt && rt->SetVariable) {
-            (VOID)rt->SetVariable((CHAR16 *)L"LoaderEntryOneShot", &EFI_LOADER_GUID, 0, 0, NULL);
-        }
-        return EFI_SUCCESS;
+        if (!rt || !rt->SetVariable) return EFI_UNSUPPORTED;
+        EFI_STATUS status = rt->SetVariable((CHAR16 *)L"LoaderEntryOneShot", &EFI_LOADER_GUID, 0, 0, NULL);
+        return status == EFI_NOT_FOUND ? EFI_SUCCESS : status;
     }
 
     while (entry_filename[i] && i + 1 < 128) {
@@ -584,7 +583,12 @@ static EFI_STATUS handoff_nixos_entry(
         return EFI_UNSUPPORTED;
     }
 
-    (VOID)set_loader_entry_oneshot(st->RuntimeServices, entry_filename);
+    /* 选择写入失败或旧选择无法清除时，静默启动可能进入另一个世代。 */
+    status = set_loader_entry_oneshot(st->RuntimeServices, entry_filename);
+    if (EFI_ERROR(status)) {
+        if (entry_filename) (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
+        return status;
+    }
 
     dp = build_file_device_path(bs, self_image->DeviceHandle, systemd_boot_path);
     if (!dp) {
@@ -821,7 +825,8 @@ static BOOLEAN execute_card(
         BOOLEAN version = card->action == SHENG_CARD_BOOT_VERSION;
         const SHENG_UI_SYSTEM *system = &ui->boot_systems[version ? ui->versions_system : (UINT32)card->entry_idx];
         INT32 entry = version ? card->entry_idx : system->default_index;
-        if (entry < 0) entry = 0;
+        /* NixOS 默认项不确定时与倒计时一致，交由标准引导器解析。 */
+        if (entry < 0 && system->action == SHENG_CARD_BOOT_LINUX_ENTRY) entry = 0;
         const char *entry_name = entry >= 0 ? system->entries[entry].filename : NULL;
         set_status_msg(ui, "Starting system...", FALSE);
         sheng_ui_draw_footer(gfx, ui);

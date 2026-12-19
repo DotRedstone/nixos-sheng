@@ -561,6 +561,10 @@ VOID sheng_bls_finalize(SHENG_BLS_CATALOG *cat)
 }
 
 /* [UEFI File Reading Helpers] */
+static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path, BOOLEAN allow_empty,
+                                    EFI_FILE_PROTOCOL **out, UINT64 *size);
+static EFI_STATUS read_exact(EFI_FILE_PROTOCOL *file, VOID *buf, UINTN bytes);
+
 static EFI_STATUS read_small_file(
     EFI_FILE_PROTOCOL *dir,
     CHAR16 *name,
@@ -569,27 +573,20 @@ static EFI_STATUS read_small_file(
     UINTN *out_len)
 {
     EFI_FILE_PROTOCOL *file = NULL;
-    EFI_STATUS status;
-    UINTN to_read = buf_cap;
-
-    status = dir->Open(dir, &file, name, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status) || !file) {
-        return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
-    }
-
-    status = file->Read ? file->Read(file, &to_read, buf) : EFI_UNSUPPORTED;
-    if (file->Close) {
-        file->Close(file);
-    }
+    UINT64 size;
+    EFI_STATUS status = open_regular_file(dir, name, TRUE, &file, &size);
     if (EFI_ERROR(status)) {
         return status;
     }
-    /* 缓冲区读满时无法区分恰好读完和文件还有内容，统一交给标准引导器。 */
-    if (to_read >= buf_cap) {
-        return EFI_BAD_BUFFER_SIZE;
+    /* 短读可能恰好留下完整的 default 或 linux 行，不能据此前缀选择世代。 */
+    if (size >= buf_cap) {
+        status = EFI_BAD_BUFFER_SIZE;
+    } else if (size) {
+        status = read_exact(file, buf, (UINTN)size);
     }
-    *out_len = to_read;
-    return EFI_SUCCESS;
+    (VOID)file->Close(file);
+    if (!EFI_ERROR(status)) *out_len = (UINTN)size;
+    return status;
 }
 
 /* EFI_NOT_FOUND 表示无需解析的目录项，其他错误表示扫描不完整。 */
@@ -726,7 +723,7 @@ static VOID scan_entries(EFI_FILE_PROTOCOL *dir, SHENG_BLS_CATALOG *cat,
     }
 }
 
-static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path,
+static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path, BOOLEAN allow_empty,
                                     EFI_FILE_PROTOCOL **out, UINT64 *size)
 {
     EFI_FILE_PROTOCOL *file = NULL;
@@ -745,7 +742,7 @@ static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path,
             if (info_size < __builtin_offsetof(EFI_FILE_INFO, FileName) ||
                 info_size > sizeof(storage) || info->Size > info_size ||
                 info->Size < __builtin_offsetof(EFI_FILE_INFO, FileName) ||
-                !info->FileSize || (info->Attribute & EFI_FILE_DIRECTORY)) {
+                (!allow_empty && !info->FileSize) || (info->Attribute & EFI_FILE_DIRECTORY)) {
                 status = EFI_LOAD_ERROR;
             } else {
                 *out = file;
@@ -813,7 +810,7 @@ EFI_STATUS sheng_bls_load_catalog_from_esp(
         /* 只查本次启动 ESP 上的普通文件。镜像及摘要由复位后的 preboot 校验。 */
         EFI_FILE_PROTOCOL *probe = NULL;
         UINT64 size;
-        if (!EFI_ERROR(open_regular_file(root, (CHAR16 *)L"\\SHENG\\UNIXNU-UEFI.bin", &probe, &size))) {
+        if (!EFI_ERROR(open_regular_file(root, (CHAR16 *)L"\\SHENG\\UNIXNU-UEFI.bin", FALSE, &probe, &size))) {
             cat->unixnu_present = TRUE;
             probe->Close(probe);
         }
@@ -982,7 +979,7 @@ static EFI_STATUS check_linux_payload(EFI_FILE_PROTOCOL *root, const char *value
     }
     path[len] = 0;
 
-    EFI_STATUS status = open_regular_file(root, path, &file, &size);
+    EFI_STATUS status = open_regular_file(root, path, FALSE, &file, &size);
     if (EFI_ERROR(status)) {
         return status;
     }
@@ -1106,7 +1103,7 @@ EFI_STATUS sheng_bls_check_linux_entry(EFI_BOOT_SERVICES *bs, EFI_HANDLE device,
             ? find_linux_entry(dir, id, filename) : EFI_DEVICE_ERROR;
     }
     if (!EFI_ERROR(status)) {
-        status = open_regular_file(dir, filename, &file, &text_size);
+        status = open_regular_file(dir, filename, FALSE, &file, &text_size);
     }
     if (!EFI_ERROR(status)) {
         status = text_size >= sizeof(text) ? EFI_BAD_BUFFER_SIZE : read_exact(file, text, (UINTN)text_size);
