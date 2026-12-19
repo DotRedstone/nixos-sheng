@@ -59,7 +59,7 @@ nix build --offline --no-write-lock-file -o out/pm-rootfs "$(jq -er .rootfs <<<"
 
 ### 逐档运行
 
-以下为后续有人值守的设备操作。保存工作，确认电量和强制重启恢复手段。直接写电源 sysfs 会绕过 logind、抑制器、桌面锁屏和 systemd sleep hooks。先排除并发电源管理、定时唤醒和其他诊断进程。不要依赖 SSH、ADB 或蓝牙键盘作为唯一控制通道。
+以下为后续有人值守的设备操作。保存工作，确认电量和强制重启恢复手段。直接写电源 sysfs 会绕过 logind、抑制器、桌面锁屏和 systemd sleep hooks。**只允许本地交互控制台值守。必须先排除其他 PM、RTC 写入者（含服务、定时唤醒和并发 root 会话）。** 每档手动输入 `SHENG` 确认。TTY 与 SSH 环境检查不能证明操作者在场。不能保证独占时只用 `--collect`。测试路径先核对 root、完整 DT 标识并取得非阻塞锁，再采集前置日志，持锁至恢复和后置采集结束。
 
 ```bash
 uname -r
@@ -68,7 +68,7 @@ cat /sys/power/state /sys/power/mem_sleep
 sudo bash scripts/sheng-suspend-diag.sh --collect
 ```
 
-默认仅采集，除日志目录外不写系统状态。检查输出 `before/status` 中各 RTC 的 `name`、`device/power/wakeup` 和 `wakealarm`，选择有唤醒能力且空闲的 PMIC RTC，编号可能随 EFI 改变。确认 debugfs 已挂载，`/sys/kernel/debug/wakeup_sources` 可读。测试还需 `/sys/power/pm_test` 选中 `[none]`，`autosleep` 若存在须为 `off`。`--trace` 需要可写的 `/sys/kernel/tracing/instances`，只在本次新建的实例中采集电源事件。若不具备 tracefs，可省略该选项，但会缺少回调时间线。
+默认仅采集，除日志目录外不写系统状态。检查输出 `before/status` 中各 RTC 的 `name`、驱动链接、`device/power/wakeup` 和 `wakealarm`。EFI 可改变编号，因此没有默认 RTC。显式指定 `rtc-pm8xxx`、DT 兼容 `qcom,pmk8350-rtc` 且无 `qcom,no-alarm` 的空闲设备，要求唤醒已开启、`before/interrupts` 可见 `pm8xxx_rtc_alarm`。该名称只能证明已注册中断，实际唤醒能力须另验。确认 debugfs 已挂载，`/sys/kernel/debug/wakeup_sources` 可读。测试还需 `/sys/power/pm_test` 选中 `[none]`，`autosleep` 若存在须为 `off`。`--trace` 需要可写的 `/sys/kernel/tracing/instances`，只在本次新建的实例中采集电源事件。若不具备 tracefs，可省略该选项，但会缺少回调时间线。
 
 **每次只选一行，确认日志、显示及输入全部正常才继续。** 表中以 `rtc0` 为例。`s2idle` 使用 `freeze`，不改 `mem_sleep`。仅在 `mem_sleep` 明列 `deep` 时才能测试该路径，使用 `mem` 并临时选择 `deep`。换模式须从第一档重新建立对照。
 
@@ -82,7 +82,7 @@ sudo bash scripts/sheng-suspend-diag.sh --collect
 
 `kernel/power/suspend.c:337–362,381–394,427–472,521–546,581–586,613–617` 与 Android `ws/common/kernel/power/suspend.c:451–477,544,601,630` 均在 s2idle 拒绝后两档。内核到达测试点后默认等 5 秒再返回，pending wakeup 可缩短等待。脚本只接受 1–10 秒的 `suspend.pm_test_delay`，拒绝 `none`。无 `pm_test`、不支持所选模式、已有闹钟或回读不符时均不写 `state`。
 
-使用 RTC 自身的 `since_epoch` 加 30 秒，核对绝对闹钟值后才触发。`drivers/rtc/sysfs.c:124–212` 对已有闹钟可返回 `-EBUSY`。脚本不预清闹钟，退出或可捕获中断时仅清理匹配的闹钟，恢复所改的模式和测试级别。sysfs 缺少跨属性原子事务，不能与其他写入者并用。**RTC 仅是后备唤醒源，无法解除驱动死锁、冻结的 IRQ 或固件卡死。** SIGKILL、掉电和硬挂可能无法清理；恢复控制后先核对 `pm_test`、`mem_sleep`、`wakealarm` 和独立 trace 实例，按 `result` 原值恢复本次改动。禁止清除来历不明的闹钟。无自动重试、无人值守任务或真实挂起回退路径。
+使用 RTC 自身的 `since_epoch` 加 30 秒。写 `state` 前复查 RTC 身份、IRQ、wakeup、autosleep、测试时长、绝对闹钟和余量（须大于 delay 加 5 秒）、所需的 deep 和测试档位。30 秒只覆盖预期等待，慢回调可能耗尽余量。`drivers/rtc/sysfs.c:124–212` 对已有闹钟可返回 `-EBUSY`。脚本不预清闹钟，退出或可捕获中断时仅清理匹配的闹钟，恢复所改的模式和测试级别。`flock` 只约束本脚本。sysfs 缺少跨属性原子事务，其他 root 进程仍可在最后一次回读后将 `pm_test` 改回 `none`，导致真实睡眠。**RTC 仅是后备唤醒源，无法解除驱动死锁、冻结的 IRQ 或固件卡死。** SIGKILL、掉电和硬挂可能无法清理；恢复控制后先核对 `pm_test`、`mem_sleep`、`wakealarm` 和独立 trace 实例，按 `result` 原值恢复本次改动。禁止清除来历不明的闹钟。无自动重试、无人值守任务或真实挂起回退路径。
 
 ### 判断结果
 
@@ -97,7 +97,7 @@ grep -E 'suspend_resume|device_pm_callback_(start|end)|wakeup_source_' trace
 ```
 
 - 仅比较同一 boot ID、同一测试窗口。先找本轮 `PM: suspend entry`、`suspend debug: Waiting`、`PM: suspend exit`，再对齐 trace 的设备名、阶段、返回码及时间差。并行 PM 的相邻两行可能属于不同设备。无等待标记、首错或异常长回调都应停止升级，保留原始文件。控制台停显本身符合 `console_suspend_all()` 的行为。
-- `kernel/power/main.c:428–440,490–535`、`drivers/base/power/main.c:881–939,1027–1089,1203–1268,1371–1376` 显示 resume 错误独立计数，`state` 写成功也可能恢复失败。脚本要求成功数恰加一且失败计数不变。`last_failed_*` 可保留上轮值，`pm_wakeup_irq` 可能无数据。检查唤醒源增量与 IRQ 对应关系，单个累计值不能定因。
+- `kernel/power/main.c:428–440,490–535`、`drivers/base/power/main.c:881–939,1027–1089,1203–1268,1371–1376` 显示 resume 错误独立计数，`state` 写成功也可能恢复失败。脚本要求成功数恰加一且各失败计数有效、不变。清理和计数正常才从完整前缀提取 `dmesg.new`，检查同一模式的单组顺序标记、显式 pending、常见回调错误与写入耗时下限（允许 20 ms 读数偏差）。日志滚动或缺证据按失败处理。慢回调可能掩盖提前返回，debug 消息也可能关闭，退出码 0 不能证明等满、RTC 唤醒或设备已恢复。仍须逐项人工核对。`last_failed_*` 可保留上轮值，`pm_wakeup_irq` 可能无数据。检查唤醒源增量与 IRQ 对应关系，单个累计值不能定因。
 - 返回后核实实屏背光、触控、`ip link`、`iw dev`、`/sys/class/typec`、USB role、远程核状态、传感器数值变化与低音量播放。日志可能含网络和设备标识，留在本地，摘录须脱敏。硬挂时可能仅留下前置快照；[已有 ramoops 验证](sheng-7.3-upstream-audit.md)未证明重启后留存可靠。
 
 ## 六条链路的源码对照
