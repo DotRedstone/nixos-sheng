@@ -1,6 +1,6 @@
 # U-Boot 一级图形入口
 
-`shengUbootUiPreviewBootimg` 是独立的 `boot_b` 实验镜像。正常启动时，U-Boot 从已选定的 `linux-boot` ESP 直接启动同分区的 `/EFI/sheng/sheng-boot-ui.efi`。普通 EFI 交接与关机充电隐藏系统加载器菜单，固件诊断走串口。音量减键进入维护菜单，其中的 **System boot entries (recovery)** 可显式显示标准 EFI 条目。图形应用由图形界面分支单独提供。
+`shengUbootUiPreviewBootimg` 是独立的 `boot_b` 实验镜像。正常启动时，U-Boot 从已选定的 `linux-boot` ESP 直接启动同分区的 `/EFI/sheng/sheng-boot-ui.efi`。普通 EFI 交接与关机充电隐藏系统加载器菜单，固件诊断走串口。音量减键进入维护菜单，其中的 **System boot entries (recovery)** 可显式显示标准 EFI 条目。图形应用由同一提交的 `shengBootUi` 单独提供。普通 `shengUbootAndroidDirectV4ProbeBootimg` 保留文本菜单。
 
 ## 构建与离线检查
 
@@ -23,33 +23,52 @@ make olddefconfig
 make NO_PYTHON=1 CONFIG_PYLIBFDT= -j3 u-boot u-boot.dtb
 ```
 
-实验沿用原 v4 候选的 ABL 封装配置。启用实验时只需配套的 B 槽启动镜像及 ESP 上的可选应用。核对适用条件、配套分区和恢复备份后，再按 [RC 指南](uboot-dualboot-rc_zh.md) 安排设备测试。已有 `linux` rootfs、`dtbo_b`、`vendor_boot_b` 和 Android A 分区继续使用。
+实验沿用原 v4 候选的 ABL 封装配置。启用实验时只需配套的 B 槽启动镜像及 ESP 上的可选应用。核对适用条件、配套分区和恢复备份后，再按 [RC 指南](uboot-dualboot-rc_zh.md) 安排设备测试。已有 `dtbo_b`、`vendor_boot_b` 和 Android A 分区继续使用。若现有 rootfs 缺少新版管理工具，需先更新 NixOS 系统闭包或部署匹配的 rootfs。
 
 ## 从 NixOS 安装图形应用或提交显式启动请求
 
-先核对图形 EFI 应用的来源、架构和 SHA-256。确认 NixOS 通过 B 槽启动，且 `/boot` 是可写的 `linux-boot` FAT ESP。若 ESP 已有可用的 `/EFI/sheng/sheng-boot-ui.efi`，先校验并复用。初次安装时，将应用分支 `shengBootUi` 构建产物中 `EFI/sheng/sheng-boot-ui.efi` 的实际路径作为下一段脚本的第一个参数。命令以 root 身份运行。默认图形启动无需写请求。最后一段可用于单独验证显式请求的兼容性。
+使用包含新版 `sheng-efi` 的 NixOS 系统。确认 B 槽启动、专用 FAT ESP 已挂载，
+核对现有备份和包来源。传入包含 `manifest.sha256` 的完整应用包目录。
+包内清单只校验完整性，部署前还需与可信构建的 SHA-256 比对。
+
+```sh
+sudo sheng-efi status
+sudo sheng-efi install-optional /path/to/sheng-boot-ui
+sudo sheng-efi status
+```
+
+同一命令也接受 `shengEfiProbe` 和 `shengAndroidAEfi` 的构建目录。可选包只允许
+`EFI/sheng/*.efi` 和引用包内应用的 `loader/entries/sheng-*.conf`。图形应用不需要
+BLS 条目。触控还需匹配的 `SHENG/NVTFW.BIN`，Android A 直启需按当前 ROM
+核对 `SHENG/ANDROID.ENV`。这些文件由设备维护者另行准备。
+
+可选操作与系统载荷共用 ESP 锁，单独保存最近一次实际变更前的文件。
+应用更新不会改写 `BOOTAA64.EFI`、`loader.conf`、系统载荷回退快照或 `SHENG/`。
+校验失败时先查明差异，避免把未确认的修改写入新清单。
+
+| 操作 | 命令 |
+| --- | --- |
+| 卸载无条目的图形应用 | `sudo sheng-efi remove-optional sheng-boot-ui.efi` |
+| 移除 Android 垫片条目，保留仍被其他条目引用的应用 | `sudo sheng-efi remove-optional sheng-android-a.conf` |
+| 撤销最近一次应用变更，或恢复中断的可选事务 | `sudo sheng-efi rollback-optional` |
+
+中断后先执行 `rollback-optional`，复核 `status` 后再安装或同步。系统载荷的
+`rollback` 不处理应用。若已安装的应用在更新后被外部修改，应先核对备份与来源。
+主机可执行 `nix build ./nixos#checks.x86_64-linux.shengEfiUpdate --no-link`
+在合成 ESP 上以真实包验证上述流程。
+
+### 可选的单次入口测试
+
+Preview 普通启动无需写请求。仅测试显式入口时，确认 `/boot` 为专用 ESP 后运行下列命令。
 
 ```bash
-sudo bash -s -- /path/to/shengBootUi/EFI/sheng/sheng-boot-ui.efi <<'SH'
+sudo bash <<'SH'
 set -euo pipefail
 esp=$(readlink -f /dev/disk/by-partlabel/linux-boot)
 test -b "$esp"
 test "$(findmnt -n -t vfat -o SOURCE --mountpoint /boot)" = "$esp"
-test -s /boot/EFI/BOOT/BOOTAA64.EFI
-install -d /boot/EFI/sheng /boot/SHENG
-app=/boot/EFI/sheng/sheng-boot-ui.efi
-if test -e "$app"; then
-    cmp "$1" "$app"
-else
-    tmp=$(mktemp /boot/EFI/sheng/.preview.XXXXXX)
-    trap 'rm -f "$tmp"' EXIT
-    cp "$1" "$tmp"
-    cmp "$1" "$tmp"
-    mv -T "$tmp" "$app"
-    trap - EXIT
-fi
-sha256sum "$app" /boot/EFI/BOOT/BOOTAA64.EFI
-
+test -s /boot/EFI/sheng/sheng-boot-ui.efi
+install -d /boot/SHENG
 request=/boot/SHENG/NEXT.ENV
 test ! -s "$request"
 tmp=$(mktemp /boot/SHENG/.next.XXXXXX)
@@ -75,12 +94,8 @@ SH
 | EFI 文件缺失、为空、加载失败或无动作返回 | 当前请求已消费，继续静默启动配置的 EFI 系统。可用唯一的临时备份名移开 EFI 文件来测试缺失，再恢复原路径和哈希。 |
 | 格式无效或超过 256 字节 | 不执行请求。若成功截断，回到 NixOS 后文件大小为 `0`。 |
 | 截断或确认失败 | U-Boot 输出 `Failed to clear /SHENG/NEXT.ENV` 并进入原路径。修复 ESP 写入问题前手动核查并取消该请求，文件仍可能保留原内容。 |
-| EFI 返回 `linux-fallback` | 直接尝试 `BOOTAA64.EFI`。该引导器若返回同一目标，结束此次交接，继续原文本菜单流程。 |
+| EFI 返回 `linux-fallback` | 直接尝试 `BOOTAA64.EFI`。该引导器若返回同一目标，结束本次交接，避免递归。 |
 | 旧 EFI 返回 `menu` | 继续正常的静默回退。实体音量减键保留维护入口。 |
 | EFI 返回 `android-a` | 写入 `sheng_next=android-a` 并重启一次。下一轮先消费请求，然后用既有 Android A 接口启动。后续正常开机应恢复默认路径。 |
 
-设备验收还需检查冷启动、关机充电恢复、屏幕与触控点按、实际 EFI 交接、Android A 完整启动和实体键恢复。预览无法退出时，先经 ABL 恢复已知可启动且已校验 SHA-256 的 `boot_b`。回到 NixOS 后，核实挂载点和请求内容再移除实验 EFI 文件及尚未消费的预览请求。需要诊断 ESP 错误时，卸载后先运行只读 `fsck.vfat -n`。
-
-## 提升为一级默认的前置条件
-
-本镜像只支持单次请求。若另设默认入口选项，先明确启动优先级并做设备验收。ABL 恢复和充电绕过保有最高优先级，实体键救援能避开图形入口，明确的一次性请求和固件 `BootNext` 能继续选择原有目标。持久选项应显式开启，只允许使用选定的 `linux-boot` 和固定路径。验证图形入口在缺失、返回、卡死或触控不可用时能够回到原 `BootOrder` 与系统引导器，并验证关闭选项、按键救援和冷恢复。登记 BLS 条目或改写 `BOOTAA64.EFI` 会扩大启动范围，需要各自的验收。
+设备验收还需检查冷启动、关机充电恢复、屏幕与触控点按、实际 EFI 交接、Android A 完整启动和实体键恢复。预览无法退出时，先经 ABL 恢复已知可启动且已校验 SHA-256 的 `boot_b`。回到 NixOS 后，核实挂载点和请求内容再使用上述命令回退或移除应用，另行处理尚未消费的预览请求。需要诊断 ESP 错误时，卸载后先运行只读 `fsck.vfat -n`。

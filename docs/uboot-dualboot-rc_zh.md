@@ -43,8 +43,8 @@ Tools 提供重启。图形菜单最多保留 48 个 NixOS 条目，包括可解
 三个输出文件名依次对应主屏、Android 按键焦点和世代页。可继续指定宽、高、
 `--long-catalog`（或 `--sample`），Android 按下态的输出文件名和从 1 开始的世代页码。
 `--multiboot` 和 `--debian-android` 各输出一张对应组合的首页。
-实机验收应从已有菜单显式打开该 EFI 应用，检查触点映射、实体键和系统交接；
-回退时从原入口打开 systemd-boot，或恢复 ESP 上此前的 `EFI/sheng/sheng-boot-ui.efi`。
+[一级图形入口](uboot-ui-entry-preview_zh.md)说明 Preview 镜像的默认启动路径、可选应用管理与回退。
+普通 DirectV4 保留文本入口，安装应用不会切换固件。实机需检查触点映射、实体键和系统交接。
 
 ## 内核与用户态兼容性
 
