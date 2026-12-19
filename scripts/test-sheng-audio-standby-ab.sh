@@ -5,6 +5,11 @@ cd "$(dirname "$0")"
 bash -n sheng-audio-standby-ab.sh
 exec python3 -I -B - <<'PY'
 import json
+import os
+from contextlib import redirect_stdout
+from io import StringIO
+from types import SimpleNamespace
+from unittest.mock import patch
 from pathlib import Path
 from subprocess import run
 from tempfile import TemporaryDirectory
@@ -16,7 +21,10 @@ pcm = root / "proc/asound/card0"
 speaker = pcm / "pcm0p/sub0/status"
 headphones = pcm / "pcm1p/sub0/status"
 boot = root / "proc/sys/kernel/random/boot_id"
-driver = root / "drivers/cs35l43"
+manifest = root / "standby.json"
+syscard = root / "sys/class/sound/card0"
+sound = root / "sys/firmware/devicetree/base/sound"
+driver = root / "sys/bus/i2c/drivers/cs35l43"
 driver.mkdir(parents=True)
 
 
@@ -56,6 +64,12 @@ put(root / "sys/firmware/devicetree/base/compatible", "xiaomi,sheng\0qcom,sm8550
 for key, value in dict(type="Battery", status="Discharging", current_now=-100000,
                        voltage_now=3800000, temp=270).items():
     put(bat / key, value)
+put(pcm / "id", "XiaomiPad6SPro")
+put(syscard / "id", "XiaomiPad6SPro")
+put(sound / "model", "Xiaomi-Pad6SPro\0")
+put(sound / "compatible", "qcom,sm8550-sndcard\0qcom,sm8450-sndcard\0")
+(syscard / "device").mkdir()
+(syscard / "device/of_node").symlink_to(os.path.relpath(sound, syscard / "device"))
 put(headphones, "closed")
 flags = []
 bus = root / "sys/bus/i2c/devices"
@@ -70,11 +84,12 @@ for key, address in addresses.items():
     flags.append(node / "cirrus,low-pwr-mode-standby")
     put(dev / "power/runtime_status", "suspended")
     put(dev / "power/runtime_suspended_time", 1500)
-    (dev / "driver").symlink_to(driver)
+    (dev / "driver").symlink_to(os.path.relpath(driver, dev))
 
 paths = []
 for name in ("A1", "B1", "B2", "A2"):
     version = name[0]
+    put(manifest, json.dumps(dict.fromkeys(addresses, version == "B")))
     for flag in flags:
         if version == "B":
             put(flag, "\0\0\0\0")  # 属性存在即选 B，即使值为 0
@@ -117,6 +132,99 @@ assert coarse["pcm_recovery"] == "unobserved"
 put(bat / "power_now", 380000)
 (bat / "charge_counter").unlink()
 assert sample()["power_now"] == 380000
+# 缺失或悬空的属性不能被当作经过确认的 A。
+manifest.unlink()
+sample(fail=True)
+put(manifest, json.dumps(dict.fromkeys(addresses, True)))
+sample(fail=True)
+put(manifest, json.dumps(dict.fromkeys(addresses, False)))
+flags[0].symlink_to("gone")
+sample(fail=True)
+flags[0].unlink()
+flags[0].mkdir()
+sample(fail=True)
+flags[0].rmdir()
+
+# 每个逃逸链接的目标都实际存在，合法路径仍可从快照内访问。
+with TemporaryDirectory() as other:
+    for path in (root / "sys", root / "proc", dev / "driver", node / "compatible",
+                 root / "clocks", manifest, speaker, bat / "power_now", syscard / "device/of_node"):
+        saved = path.with_name(path.name + ".real")
+        outside = Path(other) / "pointer"
+        path.rename(saved)
+        outside.symlink_to(saved.resolve())
+        path.symlink_to(os.path.relpath(outside, path.parent))
+        sample(fail=True)
+        path.unlink()
+        path.symlink_to(outside)
+        sample(fail=True)
+        path.unlink()
+        saved.rename(path)
+        outside.unlink()
+sample()
+
+# 在实际函数的两次检查之间替换节点，避免依赖时序和后台任务。
+ns = {}
+code = Path("sheng-audio-standby-ab.sh").read_text().split("<<'PY'\n", 1)[1].split("cli = argparse")[0]
+exec(compile(code, "audio", "exec"), ns)
+source = ns["Source"]
+args = SimpleNamespace(root=root, variant="A", phase="start")
+with patch.object(ns["os"], "listdir", side_effect=PermissionError):
+    try:
+        ns["pcm_status"](source(root))
+    except PermissionError:
+        pass
+    else:
+        raise AssertionError("声卡不可枚举应拒绝")
+for target in (dev, node, dev / "driver", node / "sound-name-prefix"):
+    saved = target.with_name(target.name + ".gone")
+    def disappear(fs, observed):
+        if observed == node.relative_to(root) and not saved.exists():
+            target.rename(saved)
+        return original(fs, observed)
+
+    original = source.standby
+    with patch.object(source, "standby", disappear), redirect_stdout(StringIO()) as output:
+        try:
+            ns["sample"](args)
+        except (OSError, ValueError):
+            assert not output.getvalue()
+        else:
+            raise AssertionError("采样中途掉线应拒绝")
+    saved.rename(target)
+sample()
+
+# 另一张卡独占 PCM 0、同名非板载声卡、子流缺失和跨启动卡号变化。
+put(pcm / "id", "USB")
+sample(fail=True)
+put(pcm / "id", "XiaomiPad6SPro")
+put(syscard / "id", "USB")
+sample(fail=True)
+put(syscard / "id", "XiaomiPad6SPro")
+put(sound / "compatible", "usb,audio\0")
+sample(fail=True)
+put(sound / "compatible", "qcom,sm8550-sndcard\0qcom,sm8450-sndcard\0")
+speaker.rename(root / "hidden")
+sample(fail=True)
+(root / "hidden").rename(speaker)
+other = pcm.parent / "card9"
+put(other / "id", "USB")
+(pcm / "pcm0p").rename(other / "pcm0p")
+sample(fail=True)
+(other / "pcm0p").rename(pcm / "pcm0p")
+for change in (dict(board={}), dict(board=dict(b["board"], id="USB")),
+               dict(pcm={"card9/pcm0p/sub0": "closed"}),
+               dict(pcm={"card0/pcm0p/sub0": "closed", "bogus/pcm0p/sub1": "closed"})):
+    call("window", save("bad", [a, dict(b, **change)]), fail=True)
+missing = [dict(r, pcm={"card9/pcm0p/sub0": r["pcm"]["card0/pcm0p/sub0"]}) for r in rows]
+for r in missing:
+    r.pop("board")
+call("window", save("missing", missing), fail=True)
+changed = [dict(r, board=dict(r["board"], card="card9"),
+                pcm={k.replace("card0/", "card9/"): v for k, v in r["pcm"].items()}) for r in rows]
+call("window", save("renumbered", changed))
+call("compare", save("renumbered", changed), paths[1], fail=True)
+
 # 地址低字节仍正确时，跨总线互换、适配器改号和额外同型功放均应失败。
 left = bus / "1-0040/of_node/sound-name-prefix"
 right = bus / "5-0040/of_node/sound-name-prefix"
