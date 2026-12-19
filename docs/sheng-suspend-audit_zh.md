@@ -18,6 +18,14 @@
 - `nixos/hardware/xiaomi-sheng/kernel/default.nix:18–24,81–117` 指定 7.3.0、配置输入与空补丁列表。`config.aarch64` 头部仍为 7.1.8，以下选项是构建输入，需再核对生效的 `build/.config` 和实机 `/proc/config.gz`。
 - Android 对照为 `android_kernel_xiaomi_sheng@9e39dbffd0a7500b3b99436349899893ef3332d8`。`sources/k618/ws/common/Makefile:2–4` 和 `validation/installed-r2.config:3` 对应 6.18.39。下文 Android 内核路径相对 `sources/k618/`，`V/` 代表 `vendor/qcom/opensource/`。设备目录为 Android 仓库的 `android/device/xiaomi/sheng/`。按 `configs/modules/source-kernel/vendor.load:31–44,62,87–100,193–207,237–240` 核对厂商路径，同名通用驱动的存在不能证明加载。未核验运行中的 Android DTBO、固件或设备状态。
 
+### 启动时的 autovt 告警
+
+2026-12-20 的 `04-suspend-hw.txt:316` 在启动约 6.7 秒记录 `autovt@tty1.service` 的 `File exists`。当时系统仍在启动，单看这条记录无法确定运行的 profile，也没有挂起入口。锁定的 Nixpkgs 中 `services/ttys/getty.nix:153–170` 与 `kmscon.nix:190–201` 提供模板别名。minimal 抑制 getty 模板，由 kmsconvt 提供 autovt，getty.target 同时 Wants 别名和具体实例。GNOME 关闭 kmscon，由 getty 提供别名，display-manager 与 autovt@tty1 冲突。
+
+`nixos/modules/sheng-boot-animation.nix` 原来只屏蔽 tty1、tty2 上的具体服务，别名仍可经模板解析到同名实例。现在同时屏蔽这两个 autovt 实例，保留 tty3 控制台及其他 VT。运行 `scripts/test-sheng-console-vt.sh` 求值三个配置并在隔离的单元目录执行 `systemd-analyze verify`。指定 `SYSTEMD_ANALYZE` 为 260.1 可执行文件时还会要求 minimal 旧布局复现原错。弱依赖失败可能返回成功，测试检查事务日志和 tty3 作业。
+
+后续只需更新配套 rootfs 或系统世代。冷启动检查 `journalctl -b -g 'autovt|kmsconvt|getty'`、`systemctl show -p LoadState autovt@tty{1,2,3}.service`，期望前两者 masked，第三个 loaded，无上述加载冲突。实测登录界面及切换 tty3，异常时退回上一完整系统世代。
+
 ## 分阶段取证
 
 ### 先补齐诊断能力
