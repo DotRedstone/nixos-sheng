@@ -13,12 +13,13 @@ nix build ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
 sha256sum out/sheng-uboot-ui-preview.img out/rc-uboot-mainline
 ```
 
-在 x86_64 主机安装 U-Boot 宿主构建依赖（含 OpenSSL、libuuid 开发文件）、Python 3.11+、支持 `--sector-size` 的 `sfdisk` 和 mtools。使用锁定源码和同一套 ESP 检查构建 sandbox64。输出目录必须尚不存在，源码、校验代码或补丁变化后用新目录重建，保留配套的 `u-boot.dtb` 和 `lib/efi_loader/helloworld.efi`。
+在 x86_64 主机安装 U-Boot 宿主构建依赖（含 OpenSSL、libuuid 开发文件）、Python 3.11+、支持 `--sector-size` 的 `sfdisk` 和 mtools。使用锁定源码和同一套 ESP 检查构建 sandbox64。输出目录必须尚不存在，源码、校验代码或补丁变化后用新目录重建，保留配套的 `.config`、`u-boot.dtb` 和 `lib/efi_loader/helloworld.efi`。构建与运行前均检查 `CONFIG_MAC_PARTITION` 和 `CONFIG_AMIGA_PARTITION` 已关闭，以对齐两种板端固件的分区探测配置。若可执行文件为软链接，预检与运行均从目标文件所在目录读取配套文件。
 
 ```sh
 src=$(nix eval --offline --no-write-lock-file --impure --raw --expr '
   (builtins.getFlake ("git+file://" + toString ./. + "?dir=nixos")).inputs.shengUbootSrc.outPath')
 scripts/build-sheng-uboot-sandbox.sh "$src" out/sandbox64
+python3 -B scripts/test-sheng-uboot-ui-entry.py --check-sandbox out/sandbox64/u-boot
 python3 -B scripts/test-sheng-uboot-ui-entry.py --direct out/rc-uboot-mainline out/sandbox64/u-boot
 python3 -B scripts/test-sheng-uboot-ui-entry.py out/sheng-uboot-ui-preview.img out/sandbox64/u-boot
 bash scripts/sheng-local-ci.sh --quick

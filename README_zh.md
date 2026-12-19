@@ -220,7 +220,7 @@ Linux 7.3 的 boot 和两种 rootfs 从同一提交构建。工作流参数、�
 ## 本地回归
 
 `bash scripts/sheng-local-ci.sh --quick` 串行运行宿主测试，
-`bash scripts/sheng-local-ci.sh` 额外运行本机离线 flake 检查。
+`bash scripts/sheng-local-ci.sh` 额外运行 [DirectV4 与 Preview 的 sandbox64 测试](docs/ci-merge-readiness_zh.md)和本机离线 flake 检查。
 两种模式均排除真机测试。依赖、退出码与发布检查见 [CI 审计](docs/ci-audit-2026-12-19_zh.md)。
 
 ## 本地构建

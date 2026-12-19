@@ -50,14 +50,25 @@ CI 修复提交和模拟合并树的 8 个 workflow 均通过 actionlint 和 YAM
 合成的两份 32 MiB ext4 镜像通过缩容、7-Zip 解包比对和发布清单复核。
 未合入主线、触发远端 Actions、发布或操作真机。
 
+## DirectV4 构建范围
+
+| 入口 | 触发条件与验证范围 |
+| --- | --- |
+| 拉取请求 | `sheng-uboot-efi-bootimg.yml` 的 `pull_request.paths` 命中即构建。单改 `nixos/packages/sheng-uboot-esp.c` 或单改同目录的 `sheng-uboot-esp.h` 均可触发。 |
+| 主线推送 | `push` 同时匹配分支和路径。`sheng` 已列入分支表，两份 ESP 源码均可独立触发。实验分支仅限 workflow 列出的分支模式。 |
+| 手动构建 | `workflow_dispatch` 使用选定引用，无路径限制。以上三个入口均测试 Android ROM 配置，构建基础与 DirectV4 镜像，上传临时附件，不发布版本。 |
+| 本地专项 | 两种本地模式均用 `ruby scripts/test-sheng-boot-workflow.rb` 校验 YAML 中的四个事件与文件组合、主线分支、手动入口和 DirectV4 目标。仅完整模式另跑 DirectV4 与 Preview 的 sandbox64 场景及本机 flake 检查。 |
+
+工作流静态测试不触发远端运行。上表的镜像 workflow 不包含 Preview 和 sandbox64，合入前单独核对本地完整日志中的两条通过记录。
+
 ## 统一候选门禁
 
 两种镜像均从最终 v4 文件提取环境。DirectV4 54 项，Preview 80 项，覆盖切槽后滞后的备表项 CRC、相邻字节漂移、未配对槽、ESP 歧义和启动回退。GPT 区域始终逐字节核对，未绑定磁盘和旁盘逐盘核对 SHA-256。已绑定 ESP 的变量服务可能创建 `ubootefi.var`，另核对请求内容。主机验证不代替真实 ABL 切槽和设备签收。
 
 
-- [ ] **宿主快速回归**。执行 `bash scripts/sheng-local-ci.sh --quick`。预计发现 19 个文件。挂起诊断以合成 PM 节点验证。新增 `test-sheng-release.py` 验证 tag、签收记录、重跑与配置混配，保留[原有 14 项宿主检查](ci-audit-2026-12-19_zh.md)，覆盖 boot 清单、EFI、ROM、设备预检替身、rootfs、KMSCON、重启标记、stage-1、充电、动画和世代菜单。扩展的 EFI 测试还须核对可信清单、中断恢复、独立应用回退和默认世代。仅 `test-camss-runtime-pm.sh`、`test-sensor-startup.sh` 属于真机排除项，剩余 1 个脚本为下述双模式专项。
-- [ ] **本机完整回归**。执行 `bash scripts/sheng-local-ci.sh`，预计快速模式 16 项、完整模式 19 项通过（另计双模式和 flake），要求退出 0、无失败或依赖跳过。x86_64 Linux 下 `nix flake check --offline` 预期覆盖 12 个 checks。原 7 项之外新增 `shengEfiProbe`、`shengAndroidAEfi`、`shengBootUi`、`shengEfiUpdate`、`shengUbootUiPreviewBootimg`。其中 `shengBootUi` 含 C 输入与 BLS 目录测试，`shengEfiUpdate` 通过 `SHENG_TEST_EFI_DIR` 使用实际 EFI 包。
-- [ ] **sandbox64 双模式**。按[图形入口指南](uboot-ui-entry-preview_zh.md#构建与离线检查)准备带 ESP 校验补丁的 sandbox64、同目录 `u-boot.dtb`、`lib/efi_loader/helloworld.efi`、Python 3、`sfdisk` 和 mtools。完整模式默认使用 `out/sandbox64/u-boot`，也可指定 `SHENG_UBOOT_SANDBOX`。入口离线构建两份镜像，复用同提交产物时分别设置 `SHENG_UBOOT_DIRECT_IMG` 和 `SHENG_UBOOT_PREVIEW_IMG`。两轮均须通过，核对文本与图形默认入口、维护键优先级、充电绕过、同盘请求消费和失败回退。
+- [ ] **宿主快速回归**。执行 `bash scripts/sheng-local-ci.sh --quick`。预计发现 21 个文件。EFI 和挂起诊断均依赖 `flock`，挂起诊断使用合成 PM 节点。控制台事务检查需要 Nix、jq 与 systemd-analyze，可用 `SYSTEMD_ANALYZE` 指定 260.1 复现旧告警。新增 `test-sheng-release.py` 验证 tag、签收记录、重跑与配置混配，保留[原有 14 项宿主检查](ci-audit-2026-12-19_zh.md)，覆盖 boot 清单、EFI、ROM、设备预检替身、rootfs、KMSCON、重启标记、stage-1、充电、动画和世代菜单。扩展的 EFI 测试还须核对可信清单、中断恢复、独立应用回退和默认世代。仅 `test-camss-runtime-pm.sh`、`test-sensor-startup.sh` 属于真机排除项，剩余 1 个脚本为下述双模式专项。
+- [ ] **本机完整回归**。执行 `bash scripts/sheng-local-ci.sh`，预计快速模式 18 项、完整模式 21 项通过（含双模式和 flake），要求退出 0、无失败或依赖跳过。x86_64 Linux 下 `nix flake check --offline` 预期覆盖 12 个 checks。原 7 项之外新增 `shengEfiProbe`、`shengAndroidAEfi`、`shengBootUi`、`shengEfiUpdate`、`shengUbootUiPreviewBootimg`。其中 `shengBootUi` 含 C 输入与 BLS 目录测试，`shengEfiUpdate` 通过 `SHENG_TEST_EFI_DIR` 使用实际 EFI 包。
+- [ ] **sandbox64 双模式**。按[图形入口指南](uboot-ui-entry-preview_zh.md#构建与离线检查)准备带 ESP 校验补丁的 sandbox64、同目录 `.config`、`u-boot.dtb`、`lib/efi_loader/helloworld.efi`、Python 3.11+、支持 `--sector-size` 的 `sfdisk` 和 mtools。完整模式默认使用 `out/sandbox64/u-boot`，也可指定 `SHENG_UBOOT_SANDBOX`。入口离线构建两份镜像，复用同提交产物时分别设置 `SHENG_UBOOT_DIRECT_IMG` 和 `SHENG_UBOOT_PREVIEW_IMG`。两轮均须通过，核对文本与图形默认入口、维护键优先级、充电绕过、同盘请求消费和失败回退。
 - [ ] **全系统求值**。单独执行 `nix flake check --offline ./nixos --no-build --all-systems --no-write-lock-file`，确认退出 0、锁文件无差异。此命令只做求值。
 - [ ] **流水线与发版边界**。单独运行 `actionlint .github/workflows/*.yml` 和 `shellcheck -x scripts/*.sh build-nixos-rootfs.sh`。现有 bootimg workflow 构建基础镜像和 DirectV4，未覆盖 Preview 双模式专项。标准发布须核对[三组签收记录](mobile-nixos-7.3-rc_zh.md#签收三组附件)、既有 tag 及内核路径，检查 rootfs 属主、4096 字节几何和分卷解包一致性。候选的 `v0.4.0-draft_zh.md` 保持草案，实验 EFI 附件和设备验收独立处理。
 

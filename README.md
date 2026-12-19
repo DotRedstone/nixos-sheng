@@ -259,7 +259,8 @@ tool to extract the directly flashable `.img`.
 ## Local regression
 
 Run `bash scripts/sheng-local-ci.sh --quick` for host tests or
-`bash scripts/sheng-local-ci.sh` to include the native offline flake check.
+`bash scripts/sheng-local-ci.sh` to include the [DirectV4 and Preview sandbox64 tests](docs/ci-merge-readiness_zh.md)
+and the native offline flake check.
 Hardware tests are excluded. See the [CI audit](docs/ci-audit-2026-12-19_zh.md)
 for dependencies, exit codes and release checks.
 
