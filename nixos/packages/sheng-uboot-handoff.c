@@ -188,7 +188,7 @@ static bool unallocated(const void *tree, int node, const char *name, struct lay
 		"trust_ui_vm_dump@0xf78ee000", "trust_ui_vm_qrtr@0xf78ef000",
 		"trust_ui_vm_vblk0_ring@0xf78f8000", "trust_ui_vm_vblk1_ring@0xf78fc000",
 		"trust_ui_vm_swiotlb@0xf7900000", "oem_vm_vblk0_ring@f7afc000",
-		"oem_vm_swiotlb@f7b00000", "oem_vm_region@f7c00000",
+		"oem_vm_swiotlb@f7b00000",
 	};
 	static const char *const dynamic[] = {
 		"va_md_mem_region", "sp_region", "cdsp_eva_region", "adsp_heap_region",
@@ -218,10 +218,12 @@ static bool unallocated(const void *tree, int node, const char *name, struct lay
 		if (!bytes)
 			return false;
 	} else if (align) {
+		int flag_len;
+
 		if (ranges || strcmp(name, "oem_vm_region@f7c00000") ||
 		    alignment != 0x400000 ||
 		    !exact_string(tree, node, "compatible", "shared-dma-pool") ||
-		    !fdt_getprop(tree, node, "reusable", NULL) ||
+		    !fdt_getprop(tree, node, "reusable", &flag_len) || flag_len ||
 		    fdt_getprop(tree, node, "no-map", NULL))
 			return false;
 	} else if (!((!ranges && listed(name, empty, ARRAY_SIZE(empty))) ||

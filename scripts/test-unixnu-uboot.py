@@ -451,12 +451,25 @@ def main():
         case("diagnose refuses oversized fallback", DIAG, [], entry=True, dts=ABL,
              report=evidence, fault="large loader")
         case("diagnostic has no EFI route", b"", [], target="unixnu-fdt")
+        case("diagnostic refuses NUL", DIAG + b"\0", ["LEGACY"], entry=True)
+        case("diagnostic refuses extra target", DIAG + UNIXNU, ["LEGACY"], entry=True)
         if direct:
             case("Direct consumes diagnostic without logging", DIAG, ["LEGACY"], text=True, entry=True)
         case("ABL dynamic and exact pstore", UNIXNU, ["RELEASE", "BOOTI", "RETURN"], dts=ABL)
+        case("ABL handoff on UFS ESP 31", UNIXNU, ["RELEASE", "BOOTI", "RETURN"],
+             dts=ABL, entry=True, sector=4096, ufs="stale")
         case("LMB cannot be waived by pstore", UNIXNU, [], dts=ABL, fault="busy")
         case("pstore memreserve still rejected", UNIXNU, [],
              dts=ABL.replace("/dts-v1/;", "/dts-v1/; /memreserve/ 0xa7000000 0x400000;"))
+        for desc, value in (
+            ("alignment", "reusable; alignment = <0 0x200000>;"),
+            ("empty", ""),
+            ("no-map", "no-map; reusable; alignment = <0 0x400000>;"),
+            ("flag", "reusable = <1>; alignment = <0 0x400000>;"),
+            ("fixed", "reg = <0 0xa7100000 0 0x1000>;"),
+        ):
+            case("reject OEM VM " + desc, UNIXNU, [],
+                 dts=ABL.replace("reusable; alignment = <0 0x400000>;", value))
         for name, bad in (
             ("unknown empty", "unknown {};"),
             ("unknown dynamic", "unknown { size = <0 0x1000>; };"),
