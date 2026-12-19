@@ -1,0 +1,32 @@
+Subject: [RFC] backend: stop writing the unused fingerdown_wait attribute
+
+Base: xiaomi-sheng-fingerprint 76e7301163b0e708f609c9864b3e5833e9f57402
+Apply after the two Nix package patches, only with the matching new ABI.
+Keep TEE qualification, cancellation and IRQ consumption unchanged.
+
+diff --git a/backend/src/fpc_qtee_client.c b/backend/src/fpc_qtee_client.c
+--- a/backend/src/fpc_qtee_client.c
++++ b/backend/src/fpc_qtee_client.c
+@@ -555,9 +555,6 @@
+ 
+ 	if (!client || !sysfs_node)
+ 		return -EINVAL;
+-	ret = sysfs_write(sysfs_node, "fingerdown_wait", "enable");
+-	if (ret)
+-		return ret;
+ 	ret = fpc_qtee_sensor_command(client, FPC_SENSOR_FINGER_DOWN_SETUP,
+ 				      NULL);
+ 	if (!ret)
+@@ -580,12 +577,6 @@
+ 			if (qualification == 0)
+ 				usleep(20000);
+ 		} while (qualification == 0);
+-	}
+-	{
+-		int disable_ret = sysfs_write(sysfs_node, "fingerdown_wait",
+-					      "disable");
+-		if (!ret)
+-			ret = disable_ret;
+ 	}
+ 	return ret;
+ }

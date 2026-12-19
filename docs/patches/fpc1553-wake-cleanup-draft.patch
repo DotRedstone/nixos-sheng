@@ -4,7 +4,8 @@ Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
 Derived from linux-sheng PR #5 (fpc1552.c blob a0719be389da).
 Both the board description and driver are absent from the base.
 
-Keep the FPC1552 userspace names. Let the PM core own wakeup policy,
+Pair with the client patch removing fingerdown_wait writes.
+Let the PM core own wakeup policy,
 drain the threaded interrupt across resets and keep short pulses
 pending until the legacy reader consumes them. No biometric matching
 or unlock policy is implemented here. For review and testing only.
@@ -98,10 +99,10 @@ index 1339619f0769..f2085040c8c6 100644
  obj-$(CONFIG_INPUT_GPIO_VIBRA)		+= gpio-vibra.o
 diff --git a/drivers/input/misc/fpc1552.c b/drivers/input/misc/fpc1552.c
 new file mode 100644
-index 0000000..6a14006
+index 000000000000..bb31c33a8412
 --- /dev/null
 +++ b/drivers/input/misc/fpc1552.c
-@@ -0,0 +1,374 @@
+@@ -0,0 +1,353 @@
 +// SPDX-License-Identifier: GPL-2.0-only
 +/*
 + * Fingerprint Cards FPC1552 platform resource driver
@@ -346,33 +347,12 @@ index 0000000..6a14006
 +}
 +static DEVICE_ATTR_WO(device_prepare);
 +
-+static ssize_t fingerdown_wait_store(struct device *dev,
-+				     struct device_attribute *attr,
-+				     const char *buf, size_t count)
-+{
-+	struct fpc1552_data *fpc = dev_get_drvdata(dev);
-+	bool enable;
-+	int ret;
-+
-+	ret = fpc1552_parse_enable(buf, &enable);
-+	if (ret)
-+		return ret;
-+	/* Compatibility only: both finger-down and finger-up use this IRQ. */
-+	guard(mutex)(&fpc->lock);
-+	if (!fpc->prepared)
-+		return -EHOSTDOWN;
-+
-+	return count;
-+}
-+static DEVICE_ATTR_WO(fingerdown_wait);
-+
 +static struct attribute *fpc1552_attrs[] = {
 +	&dev_attr_hw_reset.attr,
 +	&dev_attr_irq.attr,
 +	&dev_attr_irq_count.attr,
 +	&dev_attr_wakeup_enable.attr,
 +	&dev_attr_device_prepare.attr,
-+	&dev_attr_fingerdown_wait.attr,
 +	NULL,
 +};
 +ATTRIBUTE_GROUPS(fpc1552);
