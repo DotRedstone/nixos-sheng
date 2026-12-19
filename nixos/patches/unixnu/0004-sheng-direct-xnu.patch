@@ -1,0 +1,122 @@
+--- a/package/UniXNUPkg/Library/UniXNULib/Main.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Main.c
+@@ -44,6 +44,49 @@
+     Size = AsciiStrLen (Line);
+     mSerial->Write (mSerial, &Size, Line);
+   }
++}
++
++// Only UniXNURamDiskDxe's unpartitioned FDT volume, never an ESP or an
++// install/reset choice. The firmware pins the entire volume before entry.
++STATIC
++BOOLEAN
++ShengDirectBoot (
++  IN UNIXNU_CONFIG  *Config
++  )
++{
++  STATIC CONST EFI_GUID  RamDiskGuid = {
++    0xA9C6827C, 0x1BD8, 0x410C, { 0x88, 0x5A, 0xC4, 0x65, 0x00, 0xF7, 0xD8, 0x36 }
++  };
++  EFI_DEVICE_PATH_PROTOCOL  *Path;
++  UNIXNU_ENTRY              *Entry;
++
++  if ((Config->Error[0] != 0) || (Config->Volume == NULL) || Config->KextConfigError ||
++      (Config->DriverCount != 0) || (Config->KitsLoaded != 0) ||
++      (Config->DefaultIndex >= Config->EntryCount)) {
++    return FALSE;
++  }
++
++  if ((gST->ConIn != NULL) && (gST->ConIn->WaitForKey != NULL) &&
++      (gBS->CheckEvent (gST->ConIn->WaitForKey) == EFI_SUCCESS)) {
++    return FALSE;
++  }
++
++  Path = DevicePathFromHandle (Config->Volume);
++  if ((Path == NULL) || (DevicePathType (Path) != HARDWARE_DEVICE_PATH) ||
++      (DevicePathSubType (Path) != HW_VENDOR_DP) ||
++      (DevicePathNodeLength (Path) != sizeof (VENDOR_DEVICE_PATH)) ||
++      !CompareGuid (&((VENDOR_DEVICE_PATH *)Path)->Guid, &RamDiskGuid) ||
++      !IsDevicePathEnd (NextDevicePathNode (Path))) {
++    return FALSE;
++  }
++
++  Entry = &Config->Entries[Config->DefaultIndex];
++  return (Entry->Volume == Config->Volume) && (Entry->Type == UniXNUEntryXnu) &&
++         (Entry->Confirm == NULL) && !Entry->KextConfigError &&
++         (Entry->Id != NULL) && (AsciiStrCmp (Entry->Id, "xnu") == 0) &&
++         ((Entry->Args == NULL) || (StrStr (Entry->Args, L"sheng-data-reset") == NULL)) &&
++         (Entry->Path != NULL) &&
++         (StrCmp (Entry->Path, L"\\EFI\\UniXNU\\Payloads\\kernel.macho") == 0);
+ }
+
+ EFI_STATUS
+@@ -106,6 +149,15 @@
+   UniXNUInjectDrivers (ImageHandle, &Config, &Stats);
+   UniXNUInjectAcpi (&Config, &Stats);
+
++  Countdown = (Host != UniXNUHostFirmware);
++  if ((Host == UniXNUHostFirmware) && ShengDirectBoot (&Config)) {
++    // Attempt exactly once before initializing or painting the menu.
++    BootCopy = Config.Entries[Config.DefaultIndex];
++    Status = UniXNUBootEntry (ImageHandle, &Config, &BootCopy);
++    UniXNULog ("sheng: direct xnu returned %r", Status);
++    gBS->SetWatchdogTimer (0, 0, 0, NULL);
++  }
++
+   UniXNUUiInit (&Config, &Ui);
+
+   UnicodeSPrint (
+@@ -118,9 +170,15 @@
+     (UINT32)Stats.AcpiInstalled
+     );
+
+-  Countdown = TRUE;
++  if (!Countdown) {
++    UnicodeSPrint (Ui.Notice, sizeof (Ui.Notice), L"Direct boot skipped or returned. Select an entry.");
++  }
++
+   for ( ; ;) {
+     Index  = UniXNUMenuRun (&Ui, &Config, Countdown);
++    if (Index >= Config.EntryCount) {
++      return EFI_ABORTED;
++    }
+     Entry  = &Config.Entries[Index];
+     BootCopy = *Entry;
+     if (Entry->Confirm != NULL) {
+--- a/package/UniXNUPkg/Library/UniXNULib/Menu.c
++++ b/package/UniXNUPkg/Library/UniXNULib/Menu.c
+@@ -112,7 +112,7 @@
+   HasInput = (CountInputDevices () > 0);
+
+   if (!Countdown) {
+-    RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
++    RemainingMs = -1;
+   } else if (Config->Timeout < 0) {
+     RemainingMs = HasInput ? -1 : (INTN)Config->FallbackTimeout * 1000;
+   } else {
+@@ -156,10 +156,14 @@
+
+   Status = gBS->CreateEvent (EVT_TIMER, TPL_CALLBACK, NULL, NULL, &Timer);
+   if (EFI_ERROR (Status)) {
+-    return Config->DefaultIndex;
+-  }
+-
+-  gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
++    return Count;
++  }
++
++  Status = gBS->SetTimer (Timer, TimerPeriodic, EFI_TIMER_PERIOD_MILLISECONDS (TICK_MS));
++  if (EFI_ERROR (Status)) {
++    gBS->CloseEvent (Timer);
++    return Count;
++  }
+
+   EventCount = 0;
+   Events[EventCount++] = Timer;
+@@ -180,5 +184,6 @@
+
+     Status = gBS->WaitForEvent (EventCount, Events, &Signaled);
+     if (EFI_ERROR (Status)) {
++      Selected = Count;
+       break;
+     }
