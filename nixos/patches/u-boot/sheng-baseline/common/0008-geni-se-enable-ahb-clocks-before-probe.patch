@@ -1,0 +1,99 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] misc: qcom_geni: enable wrapper and SE clocks before probing FW revision
+
+On SM8550 devices such as Xiaomi Pad 6S Pro (sheng), ABL leaves the
+QUPv3 wrapper1 AHB clocks (m-ahb / s-ahb) and SE4 clock gated off.
+Reading GENI_FW_REVISION_RO in geni_se_of_to_plat() before enabling
+clocks can trigger a synchronous bus hang during EVT_LAST_STAGE_INIT.
+
+Move the child FW-revision scan from of_to_plat() into probe(), enable
+the wrapper's DT clocks via clk_enable_bulk() first (skipping the SE
+scan with a warning rather than failing probe if AHB clocks cannot be
+enabled), and require each enabled child's "se" clock to be acquired
+and enabled before reading its GENI_FW_REVISION_RO.
+
+--- a/drivers/misc/qcom_geni.c
++++ b/drivers/misc/qcom_geni.c
+@@ -8,6 +8,7 @@
+ 
+ #include <blk.h>
+ #include <part.h>
++#include <clk.h>
+ #include <dm/device.h>
+ #include <dm/read.h>
+ #include <dm/device-internal.h>
+@@ -34,6 +35,7 @@ struct qup_se_rsc {
+ 
+ struct geni_se_plat {
+ 	bool need_firmware_load;
++	struct clk_bulk clks;
+ };
+ 
+ /**
+@@ -395,19 +397,58 @@ int qcom_geni_load_firmware(phys_addr_t qup_base,
+ static int geni_se_of_to_plat(struct udevice *dev)
+ {
++	struct geni_se_plat *plat = dev_get_plat(dev);
++
++	plat->need_firmware_load = false;
++
++	return 0;
++}
++
++static int geni_se_probe(struct udevice *dev)
++{
+ 	ofnode child;
+ 	struct resource res;
+ 	u32 proto;
++	int ret;
+ 	struct geni_se_plat *plat = dev_get_plat(dev);
+ 
+ 	plat->need_firmware_load = false;
+ 
++	ret = clk_get_bulk(dev, &plat->clks);
++	if (!ret && plat->clks.count) {
++		ret = clk_enable_bulk(&plat->clks);
++		if (ret) {
++			dev_warn(dev, "failed to enable QUP AHB clocks: %d\n", ret);
++			return 0;
++		}
++		udelay(10);
++	} else if (ret && ret != -ENOENT && ret != -ENOTSUPP) {
++		dev_warn(dev, "failed to get QUP AHB clocks: %d\n", ret);
++		return 0;
++	}
++
+ 	dev_for_each_subnode(child, dev) {
++		struct clk se_clk;
++
+ 		if (!ofnode_is_enabled(child))
+ 			continue;
+ 
+ 		if (ofnode_read_resource(child, 0, &res))
+ 			continue;
+ 
++		ret = clk_get_by_name_nodev(child, "se", &se_clk);
++		if (ret) {
++			dev_warn(dev, "Skip %s: se clk unavailable: %d\n",
++				 ofnode_get_name(child), ret);
++			continue;
++		}
++		ret = clk_enable(&se_clk);
++		if (ret) {
++			dev_warn(dev, "Skip %s: se clk enable failed: %d\n",
++				 ofnode_get_name(child), ret);
++			continue;
++		}
++		udelay(10);
++
+ 		proto = readl(res.start + GENI_FW_REVISION_RO);
+ 		proto &= FW_REV_PROTOCOL_MSK;
+ 		proto >>= FW_REV_PROTOCOL_SHFT;
+@@ -575,6 +617,7 @@ U_BOOT_DRIVER(geni_se_qup) = {
+ 	.id = UCLASS_MISC,
+ 	.of_match = geni_ids,
+ 	.of_to_plat = geni_se_of_to_plat,
++	.probe = geni_se_probe,
+ 	.plat_auto = sizeof(struct geni_se_plat),
+ 	.flags = DM_FLAG_DEFAULT_PD_CTRL_OFF,
+ };

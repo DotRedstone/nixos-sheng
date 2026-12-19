@@ -29,6 +29,7 @@ U-Boot directly booted the installed Android A image; ADB reported
 have only passed short EFI PID 1 probes. This branch integrates the dual-boot release candidate, not a published release.
 See the [RC build and device acceptance guide](docs/uboot-dualboot-rc_zh.md) for paired artifacts, hardware regressions and rollback. See the [EFI experiment record](docs/uboot-efi-experiment_zh.md)
 and [multiboot roadmap](docs/uboot-multiboot-roadmap_zh.md).
+The [one-shot first-stage UI preview](docs/uboot-ui-entry-preview_zh.md) uses a separate experimental image and an explicit request on `linux-boot`.
 
 If this project helps you, or if you simply want to see NixOS become more real
 on mobile devices, please consider giving the repository a star. It helps other

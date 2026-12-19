@@ -9,6 +9,7 @@
 {
   autoFastboot ? false,
   androidDirectProbe ? false,
+  bootUiPreview ? false,
   # Keep the raw form as a separate ABL-entry experiment.  The normal
   # candidate stays gzip, matching the known-good Mobile NixOS boot image.
   rawPayload ? false,
@@ -22,9 +23,10 @@
   runCommand,
   shengUbootSrc,
 }:
+assert !bootUiPreview || androidDirectProbe;
 let
   firmware = (buildUBoot {
-    pname = if androidDirectProbe then
+    pname = if bootUiPreview then "sheng-uboot-ui-preview-firmware" else if androidDirectProbe then
       "sheng-uboot-android-direct-probe-firmware" else if autoFastboot then
       if upstreamAndroidLayout then "sheng-uboot-upstream-fastboot-probe-firmware" else
       if rawPayload then "sheng-uboot-raw-fastboot-probe-firmware" else "sheng-uboot-fastboot-probe-firmware"
@@ -41,11 +43,14 @@ let
       ../patches/u-boot/sheng-baseline/common/0005-pmic-gpio-input-state.patch
       ../patches/u-boot/sheng-baseline/common/0006-simplefb-optional-properties.patch
       ../patches/u-boot/sheng-baseline/common/0007-button-kbd-navigation-repeat.patch
+      ../patches/u-boot/sheng-baseline/common/0008-geni-se-enable-ahb-clocks-before-probe.patch
+      ../patches/u-boot/sheng-baseline/common/0009-spi-qcom-geni-fifo-driver.patch
       ../patches/u-boot/sheng-baseline/sm8550/0001-pm8550b-repeater.patch
       ../patches/u-boot/sheng-baseline/sm8550/0002-snps-repeater-lifecycle.patch
       ../patches/u-boot/sheng-baseline/sm8550/0003-sm8550-unipro-clock.patch
       ../patches/u-boot/sheng-baseline/sm8550/0004-usb-cfg-noc-clock.patch
       ../patches/u-boot/sheng-baseline/sm8550/0005-unipro-divider.patch
+      ../patches/u-boot/sheng-baseline/sm8550/0006-sm8550-qup1-se4-clock-pinctrl.patch
       ../patches/u-boot/sheng-baseline/sheng/0001-sheng-boot-dts.patch
       ../patches/u-boot/sheng-baseline/sheng/0002-usb2-pipe-clock.patch
       ../patches/u-boot/sheng-baseline/sheng/0003-sheng-abl-framebuffer.patch
@@ -53,6 +58,8 @@ let
       ../patches/u-boot/sheng-baseline/sheng/0005-charger-hide-efi-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0009-efi-esp-linux-boot-only.patch
       ../patches/u-boot/sheng-baseline/sheng/0010-efi-oneshot-target.patch
+      ../patches/u-boot/sheng-baseline/sheng/0011-sheng-spi4-touch-probe.patch
+      ../patches/u-boot/sheng-baseline/sheng/0012-sheng-nt36532e-efi-touch.patch
     ] ++ lib.optionals androidDirectProbe [
       ../patches/u-boot/sheng-baseline/sheng/0006-charger-bypass-direct-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0007-abl-boot-reason-embedded-dt.patch
@@ -75,7 +82,18 @@ let
       scripts/kconfig/merge_config.sh -m .config board/qualcomm/qcom-phone.config
       cp ${./sheng-uboot.env} board/qualcomm/sheng.env
       ${lib.optionalString androidDirectProbe ''
-        cp ${./sheng-uboot-android-direct.env} board/qualcomm/sheng-android-direct.env
+        ${if bootUiPreview then ''
+          # 每个变量仅保留一个定义；其余命令沿用直启候选的环境。
+          awk '
+            FNR == NR {
+              if (/^[[:alnum:]_]+=/) override[substr($0, 1, index($0, "=") - 1)] = 1
+              next
+            }
+            /^[^ \t]/ { skip = substr($0, 1, index($0, "=") - 1) in override }
+            !skip
+          ' ${./sheng-uboot-ui-preview.env} ${./sheng-uboot-android-direct.env} > board/qualcomm/sheng-android-direct.env
+          cat ${./sheng-uboot-ui-preview.env} >> board/qualcomm/sheng-android-direct.env
+        '' else "cp ${./sheng-uboot-android-direct.env} board/qualcomm/sheng-android-direct.env"}
       ''}
       ${lib.optionalString autoFastboot ''
         cat > board/qualcomm/sheng-ram-fastboot.env <<'ENV'
@@ -147,6 +165,14 @@ let
       CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH=y
       CONFIG_CMD_PMIC=y
       CONFIG_NO_FB_CLEAR=y
+      # [Touch Stage 1 & 2: GENI SPI4, NT36532E FW Loader & EFI AbsolutePointer]
+      CONFIG_SPI=y
+      CONFIG_DM_SPI=y
+      CONFIG_SPI_QCOM_GENI=y
+      CONFIG_CMD_SPI=y
+      CONFIG_CMD_SHENG_TOUCH_PROBE=y
+      CONFIG_SHENG_NT36532E_TOUCH=y
+      CONFIG_EFI_SHENG_ABSOLUTE_POINTER=y
       # 继承的 ABL 帧缓冲会在关机充电启动时短暂显示 U-Boot 标志。
       # CONFIG_VIDEO_LOGO is not set
       # This firmware only reads its EFI payload; Android slot writes stay with ABL.
@@ -190,6 +216,10 @@ let
       grep -Fq 'void efi_platform_consume_oneshot_target(void);' include/efi_loader.h
       grep -Fq 'efi_platform_consume_oneshot_target' lib/efi_loader/efi_helper.c
       grep -Fq 'ShengOneShotTarget' arch/arm/mach-snapdragon/board.c
+      grep -Fq 'GCC_QUPV3_WRAP1_S4_CLK' drivers/clk/qcom/clock-sm8550.c
+      grep -Fq '"qup1_se4"' drivers/pinctrl/qcom/pinctrl-sm8550.c
+      test -s drivers/spi/spi-geni-qcom.c
+      test -s cmd/sheng_touch_probe.c
     '';
   });
   firmwareImage = if androidDirectProbe then "${firmware}/u-boot.bin" else "${firmware}/u-boot-nodtb.bin";
@@ -205,7 +235,7 @@ let
     printf 'unused' | gzip -n > "$out/ramdisk.gz"
   '';
 in
-runCommand (if androidDirectProbe then
+runCommand (if bootUiPreview then "sheng-u-boot-ui-preview-preflight.img" else if androidDirectProbe then
   "sheng-u-boot-android-direct-probe.img" else if autoFastboot then
   if upstreamAndroidLayout then "sheng-u-boot-upstream-fastboot-probe.img" else
   if rawPayload then "sheng-u-boot-raw-fastboot-probe.img" else "sheng-u-boot-fastboot-probe.img"
@@ -254,12 +284,19 @@ else
     strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${android_esp_dev}"; then'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0x100'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0'
+    strings ${firmwareImage} | grep -Fq 'sheng_next}" = touch-probe'
+    strings ${firmwareImage} | grep -Fq 'sheng_touch_probe --auto-log'
+    strings ${firmwareImage} | grep -Fq '/SHENG/TOUCH.TXT'
+    strings ${firmwareImage} | grep -Fq 'sheng_next}" = touch-fw'
+    strings ${firmwareImage} | grep -Fq 'sheng_touch_probe --fw-test --save'
+    strings ${firmwareImage} | grep -Fq '/SHENG/TOUCHFW.TXT'
+    strings ${firmwareImage} | grep -Fq '/SHENG/NVTFW.BIN'
     ! strings ${firmwareImage} | grep -Fq 'sheng_oneshot_target}" = shell'
     ! strings ${firmwareImage} | grep -Fq 'androidboot.boot_devices=soc/1d84000.ufshc'
   ''}
   ${lib.optionalString (!autoFastboot) ''
-    strings ${firmwareImage} | grep -Fq 'boot_linux=setenv sheng_oneshot_target;'
-    strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=for bootdev in 0 1 2 3 4 5 6 7; do'
+    strings ${firmwareImage} | grep -Fq 'boot_linux=${if bootUiPreview then "run android_console_quiet; run sheng_loader_quiet;" else "setenv sheng_oneshot_target;"}'
+    strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=${if bootUiPreview then "if run sheng_load_legacy; then" else "for bootdev in 0 1 2 3 4 5 6 7; do"}'
     strings ${firmwareImage} | grep -Fq 'efi_handle_oneshot=if test "''${sheng_charger_boot}" = 1; then setenv sheng_oneshot_target; exit; fi;'
     strings ${firmwareImage} | grep -Fq 'if bootefi bootmgr; then run efi_handle_oneshot;'
   ''}
@@ -312,6 +349,19 @@ else
   grep -Fx 'CONFIG_FS_FAT=y' ${firmware}/.config
   grep -Fx 'CONFIG_FAT_WRITE=y' ${firmware}/.config
   grep -Fx 'CONFIG_FAT_RENAME=y' ${firmware}/.config
+  grep -Fx 'CONFIG_SPI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_DM_SPI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_SPI_QCOM_GENI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_SPI=y' ${firmware}/.config
+  grep -Fx 'CONFIG_CMD_SHENG_TOUCH_PROBE=y' ${firmware}/.config
+  grep -Fx 'CONFIG_SHENG_NT36532E_TOUCH=y' ${firmware}/.config
+  grep -Fx 'CONFIG_EFI_SHENG_ABSOLUTE_POINTER=y' ${firmware}/.config
+  strings ${firmwareImage} | grep -Fq 'sheng_touch_probe'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/dma-controller@a00000 status)" = 'okay'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000 status)" = 'okay'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000/spi@a90000 status)" = 'okay'
+  test "$(fdtget -t s ${firmwareDtb} /soc@0/geniqup@ac0000/spi@a90000/touchscreen@0 compatible)" = 'novatek,NVT-ts-spi'
+  test "$(fdtget -t s ${firmwareDtb} /aliases spi4)" = '/soc@0/geniqup@ac0000/spi@a90000'
   test "$(fdtget -t s ${firmwareDtb} / model)" = 'Xiaomi Pad 6S Pro 12.4'
   fdtget -t s ${firmwareDtb} / compatible | grep -Fqx 'xiaomi,sheng qcom,sm8550'
 
