@@ -473,7 +473,7 @@ static void pagination(UINT32 count)
 
 /* 空白手势唤醒 WaitForInput 多次，实际 wait_ex 必须等到同一只 timer 到期。 */
 extern SHENG_WAIT_RESULT __real_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *, UINT64, SHENG_INPUT_EVENT *);
-static unsigned timers, waits, ignored;
+static unsigned timers, waits, ignored, closed, stalls;
 
 static EFI_STATUS create_timer(UINT32 type, EFI_TPL tpl, void (*notify)(EFI_EVENT, void *),
                                void *arg, EFI_EVENT *event)
@@ -495,6 +495,21 @@ static EFI_STATUS arm_timer(EFI_EVENT event, EFI_TIMER_DELAY delay, UINT64 durat
 static EFI_STATUS close_timer(EFI_EVENT event)
 {
     assert(event == &timers);
+    closed++;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS bad_wait(UINTN count, EFI_EVENT *events, UINTN *index)
+{
+    (void)index;
+    assert(count == 1 && events[0] == &timers);
+    return EFI_DEVICE_ERROR;
+}
+
+static EFI_STATUS stall(UINTN us)
+{
+    assert(us == 10000);
+    stalls++;
     return EFI_SUCCESS;
 }
 
@@ -535,7 +550,13 @@ static void blank_deadline(void)
                                  .accept_event=reject_blank, .accept_context=&ui};
     SHENG_INPUT_EVENT event;
     assert(__real_sheng_input_wait_ex(&input, 1000, &event) == SHENG_WAIT_TIMEOUT);
-    assert(timers == 1 && waits == 4 && ignored == 3);
+    assert(timers == 1 && closed == 1 && waits == 4 && ignored == 3 && stalls == 0);
+
+    input.touch = NULL;
+    bs.WaitForEvent = bad_wait;
+    bs.Stall = stall;
+    assert(__real_sheng_input_wait_ex(&input, 1000, &event) == SHENG_WAIT_TIMEOUT);
+    assert(timers == 2 && closed == 2 && stalls == 100);
 }
 
 int main(void)

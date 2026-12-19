@@ -370,8 +370,9 @@ static VOID paint_systems(SHENG_SURFACE *s, const SHENG_UI_STATE *ui, SHENG_RECT
         r.y -= band.y;
         if (r.y >= band.h || r.y+r.h <= 0) continue;
         SHENG_FONT_ID font = fit(ui->display, label, r.w, r.h*4/5);
-        INT32 w = (INT32)sheng_font_measure(font, label, 0);
-        text(s, r.x+(r.w-w)/2, r.y, w+1, r.h, label, font, ink);
+        /* 最小字号仍放不下时，在本侧标题框内省略，焦点线遵守相同边界。 */
+        INT32 w = (INT32)smaller(sheng_font_measure(font, label, 0), (UINT32)r.w);
+        text(s, r.x+(r.w-w)/2, r.y, w, r.h, label, font, ink);
         if (ui->keyboard_focus && ui->selected == i) {
             INT32 thick = 2+r.h/50;
             sheng_surf_fill_rect(s, r.x+(r.w-w)/2, r.y+r.h-thick*2, w, thick, ink);
