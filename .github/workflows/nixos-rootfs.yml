@@ -12,6 +12,10 @@ env:
 on:
   workflow_dispatch:
     inputs:
+      upload_artifact:
+        description: "Upload build artifacts"
+        type: boolean
+        default: true
       image_size:
         description: "RootFS image size, or auto for computed full ext4 size"
         required: true
@@ -24,38 +28,28 @@ on:
           - mobileRootfsImage
           - mobileRootfsImageGnome
         default: "mobileRootfsImage"
-      skip_release:
-        description: "Skip GitHub release"
-        type: boolean
-        default: true
       username:
         description: "Default non-root username"
         required: false
         default: "luser"
-      user_password_hash:
-        description: "Strong crypt hash for the non-root user (mkpasswd -m yescrypt)"
-        required: true
-        type: string
-      root_password_hash:
-        description: "Strong crypt hash for root (mkpasswd -m yescrypt)"
-        required: true
-        type: string
 
 jobs:
   build:
     name: Build selected NixOS rootfs
     runs-on: ubuntu-24.04-arm
     permissions:
-      contents: write
+      contents: read
 
     steps:
       - name: Checkout
         uses: actions/checkout@v6
+        with:
+          persist-credentials: false
 
       - name: Install host tools
         run: |
           sudo apt update
-          sudo apt install -y e2fsprogs gh xz-utils zstd
+          sudo apt install -y e2fsprogs openssl whois xz-utils zstd
 
       - name: Install Nix
         uses: cachix/install-nix-action@v27
@@ -64,34 +58,34 @@ jobs:
             experimental-features = nix-command flakes
 
       - name: Test rootfs packaging
-        run: nix build ./nixos#checks.aarch64-linux.rootfsImagePackaging --no-link --no-write-lock-file
+        run: nix build ./nixos#checks.aarch64-linux.rootfsImagePackaging --no-link --no-update-lock-file
 
-      - name: Inject dynamic credentials
+      - name: Prepare disposable test accounts
         env:
           INPUT_USERNAME: ${{ inputs.username }}
-          INPUT_USER_PASSWORD_HASH: ${{ inputs.user_password_hash }}
-          INPUT_ROOT_PASSWORD_HASH: ${{ inputs.root_password_hash }}
         run: |
           set -euo pipefail
-          case "$INPUT_USER_PASSWORD_HASH" in
-            '$'*) ;;
-            *) echo "User password must be supplied as a crypt hash" >&2; exit 1 ;;
-          esac
-          case "$INPUT_ROOT_PASSWORD_HASH" in
-            '$'*) ;;
-            *) echo "Root password must be supplied as a crypt hash" >&2; exit 1 ;;
-          esac
-
-          username_json="$(jq -Rn --arg value "$INPUT_USERNAME" '$value')"
-          user_hash_json="$(jq -Rn --arg value "$INPUT_USER_PASSWORD_HASH" '$value')"
-          root_hash_json="$(jq -Rn --arg value "$INPUT_ROOT_PASSWORD_HASH" '$value')"
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          mkdir -m 700 out
+          [[ $INPUT_USERNAME =~ ^[a-z_][a-z0-9_-]{0,31}$ && $INPUT_USERNAME != root ]] || {
+            echo "Invalid non-root test username" >&2
+            exit 1
+          }
+          # dispatch 输入和公开镜像都不能用于传递私人凭据。
+          random_hash() {
+            openssl rand -base64 32 | mkpasswd --method=yescrypt --stdin
+          }
+          user_hash="$(random_hash)"
+          root_hash="$(random_hash)"
+          [[ $user_hash == \$y\$* && $root_hash == \$y\$* && $user_hash != "$root_hash" ]]
+          printf '::add-mask::%s\n' "$user_hash" "$root_hash"
           cat <<EOF > nixos/vars.nix
           {
-            username = $username_json;
+            username = "$INPUT_USERNAME";
             userPassword = null;
             rootPassword = null;
-            userPasswordHash = $user_hash_json;
-            rootPasswordHash = $root_hash_json;
+            userPasswordHash = "$user_hash";
+            rootPasswordHash = "$root_hash";
             publicTestImage = true;
           }
           EOF
@@ -117,12 +111,12 @@ jobs:
 
           config="./nixos#nixosConfigurations.${configuration}.config"
           system_path=$(nix build "$config.system.build.toplevel" \
-            --no-link --print-out-paths --no-write-lock-file --fallback)
-          kernel_path=$(nix eval --no-write-lock-file --raw \
+            --no-link --print-out-paths --no-update-lock-file --fallback)
+          kernel_path=$(nix eval --no-update-lock-file --raw \
             "$config.mobile.boot.stage-1.kernel.package.outPath")
-          test "$kernel_path" = "$(nix eval --no-write-lock-file --raw \
+          test "$kernel_path" = "$(nix eval --no-update-lock-file --raw \
             "$config.boot.kernelPackages.kernel.outPath")"
-          kernel_version=$(nix eval --no-write-lock-file --raw \
+          kernel_version=$(nix eval --no-update-lock-file --raw \
             "$config.mobile.boot.stage-1.kernel.package.modDirVersion")
           printf 'system=%s\nkernel=%s\nkernel_version=%s\n' \
             "$system_path" "$kernel_path" "$kernel_version" >> "$GITHUB_OUTPUT"
@@ -131,15 +125,16 @@ jobs:
         env:
           IMAGE_SIZE: ${{ inputs.image_size }}
           ROOTFS_FLAKE_ATTR: ${{ inputs.rootfs_flake_attr }}
-          NIX_BUILD_FLAGS: --fallback --no-write-lock-file
+          NIX_BUILD_FLAGS: --fallback --no-update-lock-file
         run: ./build-nixos-rootfs.sh
 
       - name: Verify rootfs integrity features
         run: |
           set -euo pipefail
 
-          image="$(find out -maxdepth 1 -type f -name 'nixos-sheng-*.img' -print -quit)"
-          test -n "$image"
+          images=(out/nixos-sheng-*.img)
+          [[ ${#images[@]} == 1 && -f ${images[0]} && -s ${images[0]} && ! -L ${images[0]} ]]
+          image=${images[0]}
           bash scripts/sheng-rootfs-image.sh geometry "$image"
           sudo e2fsck -fn "$image"
 
@@ -160,8 +155,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          image="$(find out -maxdepth 1 -type f -name 'nixos-sheng-*.img' -print -quit)"
-          test -n "$image"
+          images=(out/nixos-sheng-*.img)
+          [[ ${#images[@]} == 1 && -f ${images[0]} && -s ${images[0]} && ! -L ${images[0]} ]]
+          image=${images[0]}
           mount_dir="$(mktemp -d)"
           cleanup() {
             mountpoint -q "$mount_dir" && sudo umount "$mount_dir"
@@ -220,9 +216,10 @@ jobs:
           (cd out && sha256sum nixos-sheng-*.img > rootfs.sha256)
 
       - name: Upload artifact
+        if: inputs.upload_artifact
         uses: actions/upload-artifact@v7
         with:
-          name: nixos-sheng-rootfs-${{ github.event.inputs.rootfs_flake_attr }}
+          name: nixos-sheng-rootfs-${{ inputs.rootfs_flake_attr }}
           path: |
             out/nixos-sheng-*.img
             out/rootfs.source-revision
@@ -230,15 +227,3 @@ jobs:
             out/rootfs.sha256
           if-no-files-found: error
           retention-days: 14
-
-      - name: Create release
-        if: ${{ !inputs.skip_release }}
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: nixos-rootfs-${{ github.run_number }}
-          name: "NixOS Sheng RootFS ${{ github.run_number }}"
-          files: out/nixos-sheng-*.img
-          draft: false
-          prerelease: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

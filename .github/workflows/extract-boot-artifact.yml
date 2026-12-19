@@ -23,30 +23,25 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       actions: read
+      contents: read
 
     steps:
-      - name: Select kernel run
-        id: source
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Verify kernel run
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           REQUESTED_RUN: ${{ inputs.kernel_run_id }}
         run: |
           set -euo pipefail
-          run_id="$REQUESTED_RUN"
-          if [ -z "$run_id" ]; then
-            run_id="$(
-              gh run list \
-                --repo "$GITHUB_REPOSITORY" \
-                --workflow kernel.yml \
-                --branch "$GITHUB_REF_NAME" \
-                --status success \
-                --limit 1 \
-                --json databaseId \
-                --jq '.[0].databaseId'
-            )"
-          fi
-          test -n "$run_id"
-          echo "run_id=$run_id" >> "$GITHUB_OUTPUT"
+          [[ $REQUESTED_RUN =~ ^[1-9][0-9]*$ ]]
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          gh api "repos/$GITHUB_REPOSITORY/actions/runs/$REQUESTED_RUN" |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .head_sha == $sha and .conclusion == "success" and .event == "workflow_dispatch"
+              and (.path | split("@")[0]) == ".github/workflows/kernel.yml"' >/dev/null
 
       - name: Download kernel artifact
         uses: actions/download-artifact@v7
@@ -54,28 +49,21 @@ jobs:
           name: sheng-mobile-nixos-boot
           path: kernel-artifact
           repository: ${{ github.repository }}
-          run-id: ${{ steps.source.outputs.run_id }}
+          run-id: ${{ inputs.kernel_run_id }}
           github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Verify and select boot image
         run: |
           set -euo pipefail
-          cd kernel-artifact
-          for file in boot_sheng_nixos.img sheng-linux-*-modules.tar.gz; do
-            test -f "$file"
-            expected="$(awk -v name="/$file" '$2 ~ name "$" { print $1 }' sha256sums.txt)"
-            test -n "$expected"
-            actual="$(sha256sum "$file" | awk '{ print $1 }')"
-            test "$actual" = "$expected"
-          done
-          test -f boot_sheng_nixos.img
-          mkdir -p ../boot-only
-          cp boot_sheng_nixos.img ../boot-only/
-          sha256sum boot_sheng_nixos.img > ../boot-only/sha256sums.txt
+          bash scripts/sheng-verify-boot-artifact.sh kernel-artifact "$GITHUB_SHA"
+          mkdir boot-only
+          cp kernel-artifact/{boot_sheng_nixos.img,source-revision,kernel.store-path} boot-only/
+          (cd boot-only && sha256sum boot_sheng_nixos.img source-revision kernel.store-path > sha256sums.txt)
 
       - name: Upload boot-only artifact
         uses: actions/upload-artifact@v7
         with:
           name: sheng-mobile-nixos-boot-only
           path: boot-only/
+          if-no-files-found: error
           retention-days: 14
