@@ -14,7 +14,7 @@
 | #51 | `e379b59` → `codex/exp-uboot-efi-readiness@4d123b7` | [可关闭] | EFI 管理器回退、配对校验和探针已有后继实现 |
 | #55 | `e0a74cd` → `codex/fix-uboot-remove-phase-probe@8134447` | [可关闭] | 主线已去掉临时三色探针，保留显示时钟修复 |
 | #58 | `735c224` → `codex/feat-sheng-installer@788817c` | [可关闭] | 安装器与 Live 已分拆到 #62、#63，需保留两个后继 |
-| #62 | `2bcde2e` → `feat/sheng-installer-clean@455fbb9` | [需挑拣] | RAM 安装器和 FIT 有用，原版会放过危险的分区布局 |
+| #62 | `2bcde2e` → `feat/sheng-installer-clean@455fbb9` | [需挑拣] | **写入保护补齐且恢复验收通过后方可挑拣**，原版会放过危险的分区布局 |
 | #63 | `2bcde2e` → `feat/sheng-graphical-live-clean@b111cf9` | [保留待验] | 独立 GNOME Live，需验证启动目标、权限隔离和回程 |
 
 前三项的目标是 `exp/upstream-7.3-validation`，内核为 `9ce9cb0e`。#51、#55、#58 分别面向 `exp/uboot-efi`、`codex/exp-dispcc-pll0-mdp-handoff`、`codex/release-uboot-dualboot-preview`。这六个 head 与主线的共同祖先均为 `18489cb`。#62、#63 从 `sheng@2bcde2e` 分出。先用 `git diff <原目标>...<head>` 确认 PR 自身改动，再用 `git diff <head> 15c3d7b -- <路径>`、`git cherry -v 15c3d7b <head> <原目标>` 检查移植和替代关系。下文“可关闭”包括放弃无充分依据的改动，不表示所有提交都已合入。
@@ -91,7 +91,11 @@
 | linux-boot 标记只读 | 接受 | 拒绝只读 |
 | linux-boot 与 linux 的 PARTUUID 相同 | 接受 | 拒绝标识冲突 |
 
-这证明选择阶段漏检，未实测写盘。先挑拣核心、测试、CI，再纳入 `26ac02d` 的目标边界、ext4/FAT 几何检查。沿 `1d835b3`、`96672c2`、`a77c4d8` 复核中断后续装、原备份保护和 FAT 签名丢失处理。它们不在 #62 快照中。验收还要覆盖错误介质、异常断开、第三方 EFI 文件保留及冷启动回退。未经验证不开放真实写入。
+**MUST FIX 未满足，禁止直接合入、分步开放 #62 写入或用该快照写盘。** 当前分支没有安装器。以下是后续候选必须作为整体满足的条件，不能先启用旧核心再补保护。
+
+1. 在隔离候选内同时纳入 `26ac02d` 的分区边界与 ext4/FAT 几何校验。预览、备份前、每次写入前、读回结束均重查恢复环境、磁盘及分区身份、扇区大小、START、SIZE、只读、挂载、holders 和 swap。以 `START × 512` 算字节偏移，要求正值、按逻辑扇区对齐、不越界、与同盘其他分区无交集。拒绝重复路径、设备号、大小写等价的 PARTUUID。任何不一致立即停止。旧版能检测预览后 UUID 变化，却会接受一开始就重复的 UUID。
+2. 一并复核 `1d835b3`、`96672c2`、`a77c4d8` 的续装与备份流程。预先具备可读回的独立 linux 备份和回退介质。中断后保留原 ESP、候选摘要和锁，重新进入 RAM 环境复核介质、布局、包和备份身份。FAT 签名丢失不能触发格式化。分别验证只重写未通过读回的目标、保留 Android 和第三方 EFI 文件、拒绝错盘及损坏副本。
+3. 宿主机执行 `python3 -B scripts/test-sheng-installer-audit.py`，需三个固定 Git 对象、本地 e2fsprogs、dosfstools 和 mtools。内存模型复核表内条件、越界、错位及预览后平移 8 个 START 单位。`455fbb9` 漏检该平移，后两版在 `guard` 拒绝。另从 `a77c4d8` 提取临时普通文件测试，分别覆写 linux 或 ESP 测试文件的前 4096 字节模拟中断，包含 FAT 签名丢失和续装。两种模拟均通过。**仍缺实际断电与冷启动恢复证据**，须在单独授权的可牺牲介质上验证写入、读回、续装各阶段异常断开、原系统回退及第三方条目可启动，之后再评估挑拣与 CI。
 
 ### #63　独立分区的图形 Live
 
