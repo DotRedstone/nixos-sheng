@@ -8,7 +8,10 @@
 mkdir -p out
 nix build ./nixos#packages.x86_64-linux.shengUbootUiPreviewBootimg \
   --no-write-lock-file --max-jobs 1 --cores 4 -o out/sheng-uboot-ui-preview.img
-sha256sum out/sheng-uboot-ui-preview.img
+nix build ./nixos#packages.x86_64-linux.shengUbootAndroidDirectV4ProbeBootimg \
+  --no-write-lock-file -o out/rc-uboot-mainline
+sha256sum out/sheng-uboot-ui-preview.img out/rc-uboot-mainline
+python3 -B scripts/test-sheng-uboot-ui-entry.py --direct out/rc-uboot-mainline /path/to/sandbox64/u-boot
 python3 -B scripts/test-sheng-uboot-ui-entry.py out/sheng-uboot-ui-preview.img /path/to/sandbox64/u-boot
 ```
 
@@ -17,7 +20,7 @@ python3 -B scripts/test-sheng-uboot-ui-entry.py out/sheng-uboot-ui-preview.img /
 ```sh
 make sandbox64_defconfig
 scripts/config --disable LTO --disable SANDBOX_SDL --disable TOOLS_MKEFICAPSULE \
-  --enable HUSH_PARSER --enable CMD_PART --enable CMD_FAT --enable FAT_WRITE \
+  --enable HUSH_PARSER --enable PARTITION_TYPE_GUID --enable CMD_MEMORY --enable CMD_PART --enable CMD_FAT --enable FAT_WRITE \
   --enable CMD_IMPORTENV --enable CMD_EXPORTENV --enable CMD_ITEST --enable BOOTEFI_HELLO_COMPILE
 make olddefconfig
 make NO_PYTHON=1 CONFIG_PYLIBFDT= -j3 u-boot u-boot.dtb
@@ -40,7 +43,9 @@ sudo sheng-efi status
 同一命令也接受 `shengEfiProbe` 和 `shengAndroidAEfi` 的构建目录。可选包只允许
 `EFI/sheng/*.efi` 和引用包内应用的 `loader/entries/sheng-*.conf`。图形应用不需要
 BLS 条目。触控还需匹配的 `SHENG/NVTFW.BIN`，Android A 直启需按当前 ROM
-核对 `SHENG/ANDROID.ENV`。这些文件由设备维护者另行准备。
+核对 `SHENG/ANDROID.ENV`。菜单只识别[配置工具](uboot-android-rom-profile_zh.md)生成的
+v1 八行格式，缺失、短读、字段顺序或值异常时隐藏 Android。显示入口仅说明配置符合格式，
+仍要单独核对 ROM 和分区。以上文件由设备维护者另行准备。
 
 可选操作与系统载荷共用 ESP 锁，单独保存最近一次实际变更前的文件。
 应用更新不会改写 `BOOTAA64.EFI`、`loader.conf`、系统载荷回退快照或 `SHENG/`。
@@ -52,8 +57,11 @@ BLS 条目。触控还需匹配的 `SHENG/NVTFW.BIN`，Android A 直启需按当
 | 移除 Android 垫片条目，保留仍被其他条目引用的应用 | `sudo sheng-efi remove-optional sheng-android-a.conf` |
 | 撤销最近一次应用变更，或恢复中断的可选事务 | `sudo sheng-efi rollback-optional` |
 
-中断后先执行 `rollback-optional`，复核 `status` 后再安装或同步。系统载荷的
-`rollback` 不处理应用。若已安装的应用在更新后被外部修改，应先核对备份与来源。
+可选事务中断后先执行 `rollback-optional`，复核 `status` 后再安装或同步。系统载荷的
+`rollback` 不处理应用。新版 `optional-pending` 保存事务开始时的可信清单，ESP 清单丢失时
+仍能核对无关文件。旧快照没有该副本时，先从对应备份恢复可信清单。若无关文件已漂移，
+先核对来源并还原对应文件，保留事务记录再重试。不能按异常现场重新计算校验基线。
+世代同步和系统安装另见[中断恢复](uboot-efi-experiment_zh.md#中断恢复与实机验收)。
 主机可执行 `nix build ./nixos#checks.x86_64-linux.shengEfiUpdate --no-link`
 在合成 ESP 上以真实包验证上述流程。
 
@@ -86,16 +94,22 @@ SH
 
 ## 设备验收与回退
 
+DirectV4 与 Preview 都在 preboot 选择首个名为 `linux-boot` 的 GPT 分区并核对 ESP 类型。
+部署前确认同名分区唯一。直接读入 UI 或标准管理器时限制为 1 字节至 4 MiB，
+核对实读长度。直接回退不再重扫其他同名分区。标准 Boot Manager 的 BootOrder 策略另行生效。
+请求限单行 ASCII 和 LF，目标只接受 `boot-ui`、`android-a`、`touch-probe`、`touch-fw`。
+仅 Android 兼容旧版 LF 后的一个 NUL。DirectV4 没有图形入口，收到 boot-ui 仍走文本菜单。
+
 | 场景 | 预期 |
 | --- | --- |
 | 无请求 | 从选定 ESP 加载图形菜单。自动回退沿用 `bootefi bootmgr`，并隐藏系统加载器菜单。图形菜单启动本身不消费 `BootNext`。 |
-| 有请求且按住 Volume Down | 进入原救援菜单。按键处理可以覆盖 `bootcmd`，已消费的预览请求不会进入图形界面。ABL 的 fastboot 入口仍由 ABL 管理。 |
+| 有请求且按住 Volume Down | 普通启动时从上电前按住。preboot 采样后即使提前松开也进入维护菜单，尝试清零请求，禁止 Android 交接、触控诊断和日志写入。清零失败需手动核查。ABL 的 fastboot 入口仍由 ABL 管理。 |
 | 有请求的关机插线充电 | 原充电绕过直接走 `BOOTAA64.EFI`，跳过图形预览与触控初始化。请求保留到下一次正常启动。 |
 | EFI 文件缺失、为空、加载失败或无动作返回 | 当前请求已消费，继续静默启动配置的 EFI 系统。可用唯一的临时备份名移开 EFI 文件来测试缺失，再恢复原路径和哈希。 |
 | 格式无效或超过 256 字节 | 不执行请求。若成功截断，回到 NixOS 后文件大小为 `0`。 |
 | 截断或确认失败 | U-Boot 输出 `Failed to clear /SHENG/NEXT.ENV` 并进入原路径。修复 ESP 写入问题前手动核查并取消该请求，文件仍可能保留原内容。 |
 | EFI 返回 `linux-fallback` | 直接尝试 `BOOTAA64.EFI`。该引导器若返回同一目标，结束本次交接，避免递归。 |
 | 旧 EFI 返回 `menu` | 继续正常的静默回退。实体音量减键保留维护入口。 |
-| EFI 返回 `android-a` | 写入 `sheng_next=android-a` 并重启一次。下一轮先消费请求，然后用既有 Android A 接口启动。后续正常开机应恢复默认路径。 |
+| EFI 返回 `android-a` | 写入 21 字节 `sheng_next=android-a\n`，同盘回读一致后才重启一次。下一轮先消费请求，然后用既有 Android A 接口启动。后续正常开机应恢复默认路径。 |
 
 设备验收还需检查冷启动、关机充电恢复、屏幕与触控点按、实际 EFI 交接、Android A 完整启动和实体键恢复。预览无法退出时，先经 ABL 恢复已知可启动且已校验 SHA-256 的 `boot_b`。回到 NixOS 后，核实挂载点和请求内容再使用上述命令回退或移除应用，另行处理尚未消费的预览请求。需要诊断 ESP 错误时，卸载后先运行只读 `fsck.vfat -n`。
