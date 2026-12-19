@@ -24,17 +24,38 @@
 
 `config.aarch64:589–601,631–632,8930–8931` 开启 SUSPEND、PM_SLEEP、PM_AUTOSLEEP、PSCI cpuidle、debugfs，关闭 HIBERNATION 和 PM_DEBUG。`kernel/power/Kconfig:230–263`、`kernel/power/main.c:323–385,1095–1098` 表明原配置预计没有 `pm_test`，挂载 debugfs 也不能补出该节点。Android `validation/installed-r2.config:624–648` 则启用 PM_DEBUG、PM_SLEEP_DEBUG 和 PM_USERSPACE_AUTOSLEEP。
 
-仅供后续独立诊断镜像使用的差异，当前分支未应用：
+使用[独立诊断模块](../nixos/hardware/xiaomi-sheng/kernel/suspend-debug.nix)。正常构建没有导入它。Kconfig 由 PM_DEBUG 和 PM_SLEEP 推导隐藏项 PM_SLEEP_DEBUG，模块同时声明两项以便 Mobile NixOS 校验。保留 systemd 的睡眠禁令，不开启磁盘休眠、启动自测或 DPM watchdog。
 
-```diff
---- a/nixos/hardware/xiaomi-sheng/kernel/config.aarch64
-+++ b/nixos/hardware/xiaomi-sheng/kernel/config.aarch64
-@@ -601 +601 @@
--# CONFIG_PM_DEBUG is not set
-+CONFIG_PM_DEBUG=y
+在仓库根目录使用 Bash，从已有 minimal 配置派生一对诊断镜像。下列命令只求值，`--impure` 用于读取本地模块路径。检查 `stable` 与 `debug` 不同，两个镜像的构建依赖都含 `debug`。
+
+```bash
+pair=$(nix eval --offline --no-write-lock-file --impure --json \
+  ./nixos#nixosConfigurations.sheng-minimal --apply '
+  base: let
+    diag = (base.eval.extendModules {
+      modules = [ ./nixos/hardware/xiaomi-sheng/kernel/suspend-debug.nix ];
+    }).config;
+    kernel = c: c.mobile.boot.stage-1.kernel.package;
+  in {
+    stable = (kernel base.config).drvPath;
+    debug = (kernel diag).drvPath;
+    boot = diag.mobile.outputs.android.android-bootimg.drvPath;
+    rootfs = diag.mobile.outputs.generatedFilesystems.rootfs.drvPath;
+  }')
+jq . <<<"$pair"
+nix-store -qR "$(jq -er .boot <<<"$pair")" | grep -Fx -- "$(jq -er .debug <<<"$pair")"
+nix-store -qR "$(jq -er .rootfs <<<"$pair")" | grep -Fx -- "$(jq -er .debug <<<"$pair")"
 ```
 
-PM_SLEEP_DEBUG 随 PM_DEBUG 和 PM_SLEEP 自动选中。验证最终配置两项均为 `y`，保持启动自测 `PM_TEST_SUSPEND` 和会触发 panic 的 `DPM_WATCHDOG` 关闭。不要为诊断开启磁盘休眠。后续在有构建条件的环境执行 `nix build ./nixos#mobileAndroidBootimg -o out/mobile-bootimg` 和 `nix build ./nixos#mobileRootfsImage -o out/mobile-rootfs`，核对相同 revision、配置和镜像内模块。传统路径按配对的 `boot_b` 与 `linux` 管理，先备份并验证已知良好镜像、槽位和回退方式，EFI 路径遵循[对应指南](uboot-dualboot-rc_zh.md)。禁止刷 `userdata`。本次脚本和文档不进入镜像，无需刷写。
+仅在有构建条件且已核对以上输出后，在同一 shell 使用这两个推导。默认的 `mobileAndroidBootimg` 和 `mobileRootfsImage` 仍是常规镜像。
+
+```bash
+mkdir -p out
+nix build --offline --no-write-lock-file -o out/pm-boot "$(jq -er .boot <<<"$pair")^*"
+nix build --offline --no-write-lock-file -o out/pm-rootfs "$(jq -er .rootfs <<<"$pair")^*"
+```
+
+验证最终配置两项均为 `y`，`PM_TEST_SUSPEND` 和会触发 panic 的 `DPM_WATCHDOG` 均未启用。核对相同 revision、内核 store 路径和镜像内模块，仅凭 `uname -r` 无法区分两个 7.3.0。传统路径按配对的 `boot_b` 与 `linux` 管理，先备份并验证已知良好镜像和槽位，回退时同时恢复原配对。EFI 路径遵循[对应指南](uboot-dualboot-rc_zh.md)，避免混用诊断与常规载荷。禁止刷 `userdata`。未选择诊断模块时无需刷写。离线验证结果见[硬件 PR 审计](sheng-open-prs-audit_zh.md#挂起诊断配置)。
 
 ### 逐档运行
 
