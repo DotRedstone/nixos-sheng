@@ -21,7 +21,9 @@ static UINTN fault_pos = (UINTN)-1;
 static EFI_STATUS fault;
 static BOOLEAN malformed_record;
 static const char *probe;
-static BOOLEAN probe_dir;
+static const char *sidecar;
+static UINTN probe_size, sidecar_size;
+static BOOLEAN probe_dir, sidecar_dir;
 static unsigned allocations, open_count;
 static const char *loader_conf, *text;
 static EFI_FILE_PROTOCOL root, loader, entries, file;
@@ -70,7 +72,9 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **out,
 {
     assert(mode == EFI_FILE_MODE_READ && attrs == 0);
     if (self == &root && name_matches(name, "\\SHENG\\UNIXNU-UEFI.bin"))
-        return opened_text(out, probe);
+        return opened(out, probe, probe_size);
+    if (self == &root && name_matches(name, "\\SHENG\\UNIXNU-UEFI.sha256"))
+        return opened(out, sidecar, sidecar_size);
     if (self == &root && name_matches(name, "loader")) {
         *out = &loader;
         open_count++;
@@ -143,7 +147,8 @@ static EFI_STATUS get_info(EFI_FILE_PROTOCOL *self, const EFI_GUID *guid, UINTN 
     EFI_FILE_INFO *info = data;
     info->Size = *size;
     info->FileSize = file_size;
-    info->Attribute = (probe_dir && text == probe) || (dtb_directory && text == (const char *)dtb) ? EFI_FILE_DIRECTORY : 0;
+    info->Attribute = (probe_dir && text == probe) || (sidecar_dir && text == sidecar) ||
+                      (dtb_directory && text == (const char *)dtb) ? EFI_FILE_DIRECTORY : 0;
     return EFI_SUCCESS;
 }
 
@@ -772,12 +777,25 @@ static void linux_handoff_checks(void)
 int main(void)
 {
     SHENG_BLS_DISCOVERY discovery = {0};
-    probe = "presence only";
-    assert(load("", &discovery) == EFI_SUCCESS && catalog.unixnu_present);
+    probe = "image";
+    probe_size = 0x3000c0;
+    assert(load("", &discovery) == EFI_SUCCESS && catalog.unixnu_present && !catalog.unixnu_ready);
+    sidecar = "digest";
+    for (sidecar_size = 31; sidecar_size <= 33; sidecar_size++) {
+        assert(load("", &discovery) == EFI_SUCCESS && catalog.unixnu_ready == (sidecar_size == 32));
+    }
+    sidecar_size = 32;
+    sidecar_dir = TRUE;
+    assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_ready);
+    sidecar_dir = FALSE;
+    for (probe_size = 0x3000bf; probe_size <= 0x3000c1; probe_size++) {
+        assert(load("", &discovery) == EFI_SUCCESS && catalog.unixnu_ready == (probe_size == 0x3000c0));
+    }
+    probe_size = 0x3000c0;
     probe_dir = TRUE;
     assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_present);
     probe_dir = FALSE;
-    probe = "";
+    probe_size = 0;
     assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_present);
     probe = NULL;
     assert(load("", &discovery) == EFI_SUCCESS && !catalog.unixnu_present);

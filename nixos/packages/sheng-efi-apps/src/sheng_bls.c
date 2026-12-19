@@ -251,6 +251,7 @@ VOID sheng_bls_catalog_init(SHENG_BLS_CATALOG *cat)
     cat->esp_ok = FALSE;
     cat->android_a_configured = FALSE;
     cat->unixnu_present = FALSE;
+    cat->unixnu_ready = FALSE;
     cat->default_conflict = FALSE;
     cat->nixos_total = 0;
     cat->other_total = 0;
@@ -807,12 +808,18 @@ EFI_STATUS sheng_bls_load_catalog_from_esp(
                 !EFI_ERROR(android->Read(android, &length, &byte)) && length == 1;
             android->Close(android);
         }
-        /* 只查本次启动 ESP 上的普通文件。镜像及摘要由复位后的 preboot 校验。 */
+        /* 仅检查同盘普通文件与精确长度。可信 FD 摘要由 preboot 独立验证。 */
         EFI_FILE_PROTOCOL *probe = NULL;
         UINT64 size;
         if (!EFI_ERROR(open_regular_file(root, (CHAR16 *)L"\\SHENG\\UNIXNU-UEFI.bin", FALSE, &probe, &size))) {
             cat->unixnu_present = TRUE;
             probe->Close(probe);
+            if (size == 0x3000c0 &&
+                !EFI_ERROR(open_regular_file(root, (CHAR16 *)L"\\SHENG\\UNIXNU-UEFI.sha256",
+                                             FALSE, &probe, &size))) {
+                cat->unixnu_ready = size == 32;
+                probe->Close(probe);
+            }
         }
     }
 

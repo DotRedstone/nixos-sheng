@@ -34,6 +34,7 @@ typedef struct {
     BOOLEAN         esp_ok;
     BOOLEAN         android_a_configured;
     BOOLEAN         unixnu_present;
+    BOOLEAN         unixnu_ready;
     BOOLEAN         default_conflict; /* 默认模式还匹配到不可交接或损坏的条目。 */
     UINT32          nixos_total;       /* 大于 nixos_count 表示只保留了目录样本。 */
     UINT32          other_total;

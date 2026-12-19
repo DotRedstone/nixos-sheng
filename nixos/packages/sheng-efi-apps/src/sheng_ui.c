@@ -80,7 +80,8 @@ VOID sheng_ui_set_systems(SHENG_UI_STATE *ui, const SHENG_BLS_CATALOG *cat,
         if (cat->android_a_configured)
             ui->boot_systems[ui->system_count++] = android;
         ui->boot_systems[ui->system_count++] =
-            (SHENG_UI_SYSTEM){"UniXNU", SHENG_CARD_BOOT_UNIXNU, NULL, 0, -1};
+            (SHENG_UI_SYSTEM){cat->unixnu_ready ? "UniXNU" : "UniXNU (unavailable)",
+                              SHENG_CARD_BOOT_UNIXNU, NULL, 0, -1};
     }
     if (discovery) {
         for (UINT32 i = 0; i < discovery->count;) {

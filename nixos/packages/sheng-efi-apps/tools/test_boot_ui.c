@@ -10,7 +10,7 @@ extern void __real_sheng_ui_build_cards(SHENG_UI_STATE *, const SHENG_BLS_CATALO
 
 static SHENG_UI_STATE *menu;
 static UINT32 fixture_count = 9;
-static BOOLEAN partial_catalog, probe_present, reject_probe;
+static BOOLEAN partial_catalog, probe_present, reject_probe, incomplete_probe;
 static EFI_STATUS entry_write_status, entry_clear_status;
 static BOOLEAN menu_suppressed;
 static unsigned loader_clears;
@@ -49,6 +49,7 @@ EFI_STATUS __wrap_sheng_bls_load_catalog_from_esp(EFI_BOOT_SERVICES *bs, EFI_HAN
     (void)bs; (void)device; (void)discovery;
     sample_catalog(cat, fixture_count);
     cat->unixnu_present = probe_present;
+    cat->unixnu_ready = probe_present && !incomplete_probe;
     if (partial_catalog) {
         cat->nixos_total = 113;
         cat->nixos_entries[cat->default_nixos_idx].is_default = FALSE;
@@ -603,6 +604,9 @@ int main(void)
     exercise(default_boot, "android-a", 0);
     exercise(tap, "unixnu", 0);
     exercise(keys, "unixnu", 0);
+    incomplete_probe = TRUE;
+    exercise(failed, "android-a", 0);
+    incomplete_probe = FALSE;
     reject_probe = TRUE;
     exercise(failed, "android-a", 0);
     reject_probe = probe_present = FALSE;

@@ -220,6 +220,7 @@ int main(int argc, char **argv)
     ui.nested_mode = FALSE;
     cat.android_a_configured = TRUE;
     cat.unixnu_present = !strcmp(scenario, "--unixnu");
+    cat.unixnu_ready = cat.unixnu_present;
     UINT32 focus = cat.unixnu_present ? 2U : 1U;
     sheng_ui_set_systems(&ui, &cat, &show_debian);
     sheng_ui_build_cards(&ui, &cat);

@@ -840,12 +840,12 @@ static BOOLEAN execute_card(
     }
 
     case SHENG_CARD_BOOT_UNIXNU:
-        if (!ui->nested_mode && cat->unixnu_present &&
+        if (!ui->nested_mode && cat->unixnu_present && cat->unixnu_ready &&
             !EFI_ERROR(handoff_uboot_oneshot(st, image_handle, "unixnu", 6U, gfx->surface.pixels))) {
             *exit_status = EFI_SUCCESS;
             return TRUE;
         }
-        set_status_msg(ui, "UniXNU handoff failed", TRUE);
+        set_status_msg(ui, cat->unixnu_ready ? "UniXNU handoff failed" : "Check UniXNU image and digest", TRUE);
         sheng_ui_draw_footer(gfx, ui);
         return FALSE;
 
