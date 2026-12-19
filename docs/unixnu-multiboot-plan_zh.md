@@ -62,6 +62,7 @@ v0 的 `kernel_addr=0x8000` 是 Android 容器字段。原始 ARM64 Image 头另
 | `[0xb4000000,0xb4200000)` | 8 字节对齐的工作树。先留出 `CONFIG_SYS_FDT_PAD=0x3000`，`fdt_high=~0` 原地交给 booti |
 | `[0xb602f000,0xb610fe58)` | 12 月 20 日 EL1 的 x0 源树，长度 `0xe0e58`。每次重新取值，只读 |
 | `[0xb8000000,0xbab00000)` | 3048×2032、32 bpp 的 Display Reserved，拒绝地址或大小不符的 splash |
+| `[0xbab00000,0xc7cc0000)` | 仅空探针原 FD 的 DXE Heap，取代下面两行 |
 | `[0xbab00000,0xbfd00000)` | 载荷版 Mu 的 DXE Heap，82 MiB |
 | `[0xbfd00000,0xccd00000)` | 载荷版固定预留 208 MiB，实际末端为基址加核准长度 |
 | `[0xccd00000,0xccf80000)` | LMB 与 Mu 内存表的 RMTFS，2.5 MiB，禁止使用 |
@@ -71,8 +72,12 @@ v0 的 `kernel_addr=0x8000` 是 Android 容器字段。原始 ARM64 Image 头另
 `sheng_handoff prepare` 在 ARM64 上核对保存的 x0 来源。先按重定位时的
 `gd->dram[]` 检查最小树头，再按 `totalsize` 检查整段不回绕、在同一 bank 内且
 不超过 1 MiB，最后才按实长调用 libfdt。此检查依赖前级已建立的 RAM 映射，
-无法独立证明原始缓冲区的分配长度。FD 至 Image 末尾、工作树各自须完整落在
-单个已映射且 ABL memory 覆盖的 bank，并通过 LMB、源树、保留表和静态区间检查。
+无法独立证明原始缓冲区的分配长度。FD 至 Image 末尾、工作树、所选版本的具名
+DXE Heap、非空版的完整 208 MiB 窗口，分别须落在单个已映射的 DRAM bank，且各自
+有一条 ABL `/memory/reg` 完整覆盖。四个范围逐个排除源树、LMB 当前占用、
+FDT 保留表和静态保留区冲突。只允许下文精确匹配的 pstore 与 FD 交叠。
+不能从 splash 末址或 initrd 可用推断堆可用。已从 LMB 释放的暂用区不再计入，
+检查时仍在表内的区间不假设会在跳转时释放。检查失败时不写工作树、不加载 Image 或卷。
 根节点和 `/reserved-memory` 必须分别显式声明地址与长度各两个 cell。
 后者还须有长度恰为零的 `ranges`。空或残缺的 `reg`、回绕、混合静态和动态
 描述或未知占位均拒绝。只在副本上改属性，保留原保留区。固件其余内存描述符、
@@ -380,7 +385,7 @@ ls "$work/ui-preview"
 nix flake check --offline ./nixos --no-build --all-systems --no-write-lock-file
 ```
 
-沙盒还需要 Python 3、dtc（含 fdtget）、C++、pkg-config、OpenSSL 开发文件、
+沙盒还需要 Python 3.11 以上、dtc（含 fdtget）、C++、pkg-config、OpenSSL 开发文件、
 ShellCheck、U-Boot 主机构建工具、Clang、llvm-objcopy、支持 `--sector-size` 的 sfdisk 和 mtools。
 源码变量分别指向上述版本的 U-Boot、uefi-sheng 和 ShengUfs 解包目录。
 使用普通用户，不需要私有固件、块设备或已连接的平板。
@@ -403,19 +408,36 @@ python3 scripts/test-unixnu-uboot.py "$work/preview.img" "$work/sandbox/u-boot" 
 `NIX_CFLAGS_COMPILE="$(pkg-config --cflags openssl)"` 和
 `NIX_LDFLAGS="$(pkg-config --libs-only-L openssl)"`。沙盒使用 3584 MiB 虚拟 RAM。
 
-沙盒提取 Direct 与绑定版 Preview 的编译后环境命令，实际运行的 C 校验器
-绑定测试生成的固件卷。另对交叉产物核对绑定值、未绑定版本和转换后的完整卷。
-新增合成 4 KiB 双盘、32/96 项短表、切槽、损坏主备表、动态池、精确 pstore、
-相邻及额外重叠，以及诊断单次消费、旧日志保护和充电、维护、回退失败用例。
-在模拟复位时根据实际选中的分区回读零长度请求，覆盖第 31 项 ESP 与第 44 项
-槽位差异同时存在的交接。非空用例另建绑定版沙盒与 208 MiB FAT32 卷，使用同版 ARM64
-定位函数和实际 booti 命令，回读最终 FDT 的两个属性、保留项和源树完整性。
+完整验收使用下文载荷构建后的命令，同时提供空探针 V4、`--payload-firmware` 载荷 V4
+和 `--direct`。省略载荷参数会复用第一份 Preview 的环境，不能证明已抽取两版命令。
+V4 仅提供编译后的环境命令。实际运行的是用相同 C 源码、合成 FD 和测试卷单独编译的
+主机程序。另核验交叉产物的绑定值、未绑定版本和转换后的完整卷。
+交付时保留 `out/unixnu-wave3/sandbox64.log` 中的命令实参、各输入摘要、逐例退出码、
+诊断与 FDT 记录，外层命令退出码和交付包映射见同目录报告。
+
+三组都执行同版 ARM64 定位函数和 sandbox 的真实 `booti` 流程，最终进入内核的动作
+由 sandbox 返回。逐字节比对源树，读取最终 `/chosen` 的属性，核对空 bootargs、
+initrd 属性的存在性、宽度和值。逐个解析 16 字节大端保留项，直到完整的 `(0,0)`。
+正例先放五条原始记录，`board/sandbox/sandbox.c:ft_board_setup` 还会追加
+`(0xd02000,0x4000)`。对照下表核对其后的条目，拒绝缺项、重复和意外新增项。
+
+| 载荷 | 最终 initrd 起止地址 | 额外保留项（基址，长度） |
+| --- | --- | --- |
+| 0 B | 两属性均无 | 无 |
+| 176 MiB | `0xbfd00000..0xcad00000` | `(0xbfd00000,0xb000000)` |
+| 208 MiB | `0xbfd00000..0xccd00000` | `(0xbfd00000,0xd000000)` |
+
+堆边界负例同时跑诊断和配套完整卷的交接，核对阻断原因和源树原文，检查工作树、FD、
+Image 及非空载荷目标的首字哨兵。分开验证堆尾一个字节、卷首一个字节、跨界区间、176 MiB 卷
+未使用的最后 32 MiB。旧 FD 负对照绑定该合成 FD 自己的正确摘要并提供完整 208 MiB
+卷，要求命中 C 的 `reserved_initrd` 描述符拒绝分支。文件长度负例分别比核准大小
+少或多 512 B，验证读取前的尺寸比较。底层返回成功但 `done` 不足的情况未注入测试。
 
 | 验证层 | 已验证 | 未覆盖 |
 | --- | --- | --- |
 | Nix | x86_64 主机交叉构建文本 Direct V4、图形 Preview V4 和 AA64 PE32+ EFI，检查头、尺寸、DTB、配置、命令、导入表、内存原语及浮点指令。全平台 flake 离线求值通过 | 其他平台的实际构建、ABL 接受性和硬件运行 |
 | EFI 主机测试 | 以模拟协议运行实际 `efi_main`，验证目录、分页、触控、按键、默认项、GUID、属性、目标字节及拒写。对照 `5dc6ae5` 的 3048×2032 首页、Android 焦点与世代页，三个 PPM 逐字节相同 | 实机 GOP、NT36532E、物理键、EFI 设备路径与退出 |
-| sandbox64 | 202 项。提取 V4 命令，使用补丁 0009（总线替为 host）、0010、0013、临时 GPT/FAT、真实 C 检查、EFI 协议、LMB 与 SHA-256。覆盖缺卷、短读或超长、伪造 BPB、错误摘要、旧 FD、边界重叠、充电、维护和回退 | 常规回归使用合成 FD，空探针模拟 booti。非空在 sandbox 最终跳转处返回。另用留存 ABL DTB、新 FD 和验收卷回放诊断及交接，未复现硬件 LMB、DMA、真实掉电或 ARM64 执行 |
+| sandbox64 | 使用补丁 0009（总线替为 host）、0010、0013、临时 GPT/FAT、真实 C 检查、EFI 协议、LMB 与 SHA-256。覆盖第 31 项 ESP 与第 44 项槽位差异、缺卷、尺寸不符、伪造 BPB、错误摘要、旧 FD、边界重叠、充电、维护和回退 | 留存 ABL DTB 与两套交付 FD 的额外回放仍使用模拟硬件。未复现实际 LMB、DMA、真实掉电或 ARM64 执行 |
 | 工具与存储 | 9 组转换、12 组 Android 配置、两版 ShengUfs 共 8 项断言通过 | 真实 UFS 读写、GPT 调整、根文件系统启动 |
 
 ### 为单个空 ramdisk 探针绑定 FD
@@ -624,8 +646,16 @@ Preview 在 preboot 清零并复核请求，使用与真实跳转相同的 `insp
 `sudo cat /boot/SHENG/UXFDT.TXT`。需完整记录 `UXFDT v1` 至 `END UXFDT`，
 确认 x0 和源树地址相同、EL、RAM bank、LMB、splash、各静态段和动态池符合预期，
 仅一处精确的 `PERSISTENT_LOG_OVERWRITE`、`RAM/LMB OK`、`layout=PASS` 且无
-`BLOCK`。208 MiB 版还必须见到 `INITRD bfd00000..ccd00000 reserve-end=ccd00000`，
-十六进制 `free` 不小于 `d000000`，复核 RMTFS 起点。记录对应镜像和日志摘要。
+`BLOCK` 或 `UNVERIFIED`。两版还须核对以下行，`free` 均以十六进制字节计。
+
+| 版本 | HEAP 和 INITRD 区间 | 分窗结论 |
+| --- | --- | --- |
+| 空探针 | `HEAP bab00000..c7cc0000`，堆 free 至少 `d1c0000`，`INITRD none` | `HEAP=PASS INITRD=NONE` |
+| 载荷 | `HEAP bab00000..bfd00000`，堆 free 至少 `5200000`。满卷 `INITRD bfd00000..ccd00000 reserve-end=ccd00000`，176 MiB 的实际末端为 `cad00000`。两者卷区 free 均至少 `d000000` | `HEAP=PASS INITRD=PASS` |
+
+分窗的 `RAM/LMB=OK` 只说明该阶段覆盖和空间足够。布局失败时，明确冲突标为
+`BLOCK`，其余参与检查的窗口保守标为 `UNVERIFIED`。旧日志缺少堆结论，不能复用。
+复核 RMTFS 起点并记录镜像和日志摘要。
 缺日志、截断、残留请求或异常均停止后续流程并排查，
 禁止用真实跳转替代诊断。PASS 只说明本轮布局通过。
 
@@ -661,6 +691,12 @@ Preview 在 preboot 清零并复核请求，使用与真实跳转相同的 `insp
    并复核 `status`。该操作不还原探针或 B 槽。
    撤下 bin 可隐藏第三项，一并移走配套摘要和载荷。撤下图形 EFI 则回文本菜单。
    不混用新旧 FD 或 B 槽，不进入持久化阶段。
+
+后续硬件验收应分开记录 SEC/HOB 堆高水位、DXE 分配与读卷后摘要，以及
+DarwinBoot 的连续内存分配。设备 `board.toml` 的 `payload.adt.owned_memory_size`
+为 `0x130000000`（4864 MiB）。仅按高 bank 标称容量计算，余量只有 256 MiB。
+须核对最终 ADT、申请前最大连续 ConventionalMemory、对齐后选址及 AllocatePages
+结果。跳转前 LMB、读卷菜单和离线回放都不能代替这两项实测。
 
 ## 6. 在集成候选上叠加 UniXNU
 
