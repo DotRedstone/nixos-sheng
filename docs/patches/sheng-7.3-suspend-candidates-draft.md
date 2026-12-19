@@ -1,6 +1,6 @@
 # sheng Linux 7.3 挂起与恢复候选补丁
 
-基线为 `linux-sheng@125eb0c0bfb52e1ce3e15c1b8c976031fba09501`。所有行号均指该提交应用补丁前的源码。以 Nix 实际选择的只读源码复核，不能用其他分支的工作目录替代。**先看同次挂起的首个异常，一次只测一个补丁。** W、G、D 是错误处理候选，L1、U1 只增加动态调试信息。功放的三个独立候选见[六路定位与功耗手册](../sheng-audio-fingerprint-next_zh.md)。这些文件均未接入默认构建。
+基线为 `linux-sheng@125eb0c0bfb52e1ce3e15c1b8c976031fba09501`。所有行号均指该提交应用补丁前的源码。以 Nix 实际选择的只读源码复核，不能用其他分支的工作目录替代。**先看同次挂起的首个异常，一次只测一个补丁。** W、G、D 是错误处理候选，L1、U1 只增加动态调试信息。功放的四个独立候选见[六路定位与功耗手册](../sheng-audio-fingerprint-next_zh.md)。这些文件均未接入默认构建。
 
 ## 2026-12-20 B 槽证据
 
@@ -122,7 +122,7 @@
 
 ## 离线复核
 
-在本仓根目录运行以下检查。需要已缓存的 flake 输入、Bash、Python 3.9+、Git、GNU make、GCC、Clang/LLD/LLVM、内核宿主构建工具、readelf 和 fdtget。使用相同版本的 LLVM 工具组，检查脚本默认使用 6 个编译任务。若只核对一项，前两条命令已足够。
+在本仓根目录运行以下检查。需要已缓存的 flake 输入、Bash、Python 3.9+、Git、GNU make、带 ASan/UBSan 的 GCC、Clang/LLD/LLVM、内核宿主构建工具、readelf 和 fdtget。需 GNU timeout 和 jq。若 PATH 缺少 LLVM 工具，可从本地缓存的锁定 Nixpkgs 选择宿主 LLVM 21。使用相同版本的 LLVM 工具组，检查脚本默认使用 6 个编译任务。若只核对一项，前两条命令已足够。
 
 ```bash
 src=$(nix eval --offline --no-write-lock-file --raw ./nixos#nixosConfigurations.sheng-minimal.config.mobile.boot.stage-1.kernel.package.src)
@@ -135,12 +135,27 @@ bash scripts/test-sheng-7.3-candidates.sh
 | 检查项 | 通过范围 |
 | --- | --- |
 | 原版、A1、A2 | Kbuild DTC 三份 DTB，fdtget 核对六路 compatible、reg、前缀、IRQ 线号与极性、VPBR 数据长度及 standby 存在性 |
-| A3、D1、D2 | cs35l43、cs35l43-i2c、cs35l43-tables、panel-novatek-nt36532e、nt36xxx 的 AArch64 对象 |
+| A3、A4、D1、D2 | cs35l43、cs35l43-i2c、cs35l43-tables、panel-novatek-nt36532e、nt36xxx 的 AArch64 对象 |
 | L1、U1、G1、G2 | drivers/base/core、ucsi/psy、ucsi/ucsi_glink、ucsi/ucsi、pmic_glink、qcom_glink_native 的 AArch64 对象 |
 | W1、W2 | 各编 ath12k/core 与 wifi7/pci。W2 另编 MHI host/pm、ath12k/mhi 和 pci。两者改动共享结构，交付时须重建全部相关模块 |
 | [宿主机原函数测试](../../scripts/test-sheng-7.3-pm.c) | A3 双模式注册失败与 remove 引用计数，W1 上电失败、跳过 early、缺失或收到完成事件，W2 故障与并行 RDDM、复位及下一次启动，G1 快速重连、注册失败及无 PDR |
 | [GLINK 内存 FIFO](../../scripts/test-sheng-7.3-glink.c) | 直接抽取 G2 的 TX、收发控制、建链、intent 和移除函数。pthread 与信号量控制交错，单槽 IDR 和计数器替代内核对象 |
 | [显示与输入](../../scripts/test-sheng-7.3-panel.c) | D1 首错与使能门槛，D2 选页、读取、信息、REK 及两轮 completion 与恢复回调 |
+
+### 有序组合矩阵
+
+12 份 `sheng-7.3-*.patch` 分别验证后，脚本按下表逐栈执行整体及逐步 `git apply --check --whitespace=error-all`，逐份实际应用，重建 DTB、读回六路属性，强制删除再编译对应对象，以 `readelf` 核对 AArch64。每组逆序试退、还原、cmp 后才开始下一组。临时副本不使用三方合并或忽略空白。组合按表中从左到右的顺序，特别是 **A3 先于 A4**。二者可分别从原版试贴，反序堆叠会有上下文冲突。
+
+| 顺序 | AArch64 对象编译次数 | 追加检查 |
+| --- | ---: | --- |
+| A1+A2+A3+A4 | 3 | 六个 VPBR 和 standby 均为空属性，检查 A3 计数与 A4 拆除 |
+| W1+W2 | 5 | 合并后的 core、MHI host、ath12k PCI/MHI、wifi7 PCI |
+| G1+G2 | 4 | PMIC、UCSI 核心和传输、native GLINK |
+| D1+D2 | 2 | 面板与触控 |
+| A1+A3+A4+W1+L1+U1 | 7 | 保守组合，保留原待机策略，避免修改 MHI 复位、GLINK 状态机和显示顺序 |
+| A1+A2+A3+A4+W1+W2+G1+G2+D1+D2+L1+U1+FPC | 17 | 全量兼容性检查。末项为 [FPC 内核草案](fpc1553-wake-cleanup-draft.patch)，重新生成配置并核验指纹节点。客户端另按[配对流程](../sheng-audio-fingerprint-next_zh.md#离线复核)验证 |
+
+本次矩阵合计 9 份 DTB、59 次对象编译，含单项与重复编译。独立指纹脚本另编 1 份 DTB 和 1 个内核对象。保守组合仍是候选，完整栈只用于验证集成。无需将组合直接部署。先逐项按下节取得证据，再以已验组合为 A，仅增加一个候选作为 B。涉及内核结构、模块和设备树时要重新链接、构建并核对整套启动与 rootfs 载荷。
 
 已有配置提示 NETFILTER_NETLINK=m 无效，临时生成值为 y。`cs35l43.c:2192,2206` 两个组件读写函数已有缺少原型警告。宿主机桩覆盖指定控制流和线程交错，不模拟真实 DMA、内核调度、硬件 SSR、物理时序或功耗。没有整核链接、打包、故障注入上机，也没有修改发行内核。
 

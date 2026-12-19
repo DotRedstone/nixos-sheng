@@ -38,7 +38,7 @@
 
 **取证边界。** `e9eab5e` 固定 `fdd45d290d1c89d4af812c4073158a2db65769fa`，并在 `nixos/hardware/xiaomi-sheng/kernel/default.nix:78` 强制检查 `CONFIG_INPUT_FPC1552=y`。本地内核对象库缺少该完整提交。使用对应内核 PR #5 的离线 diff，在 `125eb0c` 的临时副本上通过 `git apply --check`，应用后用 `git hash-object` 对齐补丁四个目标 blob 前缀。DTS 为 `1658285555da`，`drivers/input/misc/` 下 Kconfig、Makefile、fpc1552.c 分别为 `3c1193ac799b`、`f2085040c8c6`、`a0719be389da`。以下行号指该补丁结果。原 PR 完整提交、原始目标 DTB 与 NAR 均未独立验证，不能将归档还原结果等同于原 PR 的整核构建。
 
-**可独立复核的范围。** [参考补丁](patches/fpc1553-wake-cleanup-draft.patch)携带候选 DTS、Kconfig、Makefile 和修改过的驱动。运行 `bash scripts/test-sheng-fpc1553-patch.sh "$KERNEL_REPO"`（本地 linux-sheng 路径），在 `125eb0c` 的临时归档上重算前三个完整 blob 哈希，检查补丁反向适用性并用 C 桩测试驱动。旧 `a0719be389da` 的行号及缺陷只适用于归档原版，新草案不复用旧驱动哈希。板级接线是 DTS 声明，未做电气确认。构建范围及 ABI 见[指纹方案](sheng-audio-fingerprint-next_zh.md)。
+**可独立复核的范围。** [参考补丁](patches/fpc1553-wake-cleanup-draft.patch)携带候选 DTS、Kconfig、Makefile 和修改过的驱动。运行 `bash scripts/test-sheng-fpc1553-patch.sh "$KERNEL_REPO"`（本地 linux-sheng 路径），在发行配置锁定的 `125eb0c` 临时副本重算前三个完整 blob 哈希，核对 DTB 和 AArch64 对象，并用 ASan/UBSan 测试实际驱动函数。客户端仓库路径可作为第二个参数。旧 `a0719be389da` 的行号及缺陷只适用于归档原版，新草案不复用旧驱动哈希。板级接线是 DTS 声明，未做电气确认。构建范围及 ABI 见[指纹方案](sheng-audio-fingerprint-next_zh.md)。
 
 | 项目 | 7.3 基线及 #49 | Android 6.18.39 与历史板级描述 |
 | --- | --- | --- |
@@ -48,7 +48,9 @@
 
 **阻止直接合入的原因。** 主线 `config.aarch64:3138` 虽写 `y`，缺少符号定义时 `olddefconfig` 实际删除了它。`nixos/configuration.nix:111–113` 默认关闭指纹与唤醒解锁，`nixos/modules/sheng-fingerprint.nix:83–105` 依赖用户态匹配结果。当前内核不会因这份未合入的驱动唤醒。候选即使用户态服务关闭也会在 probe 时注册 wake IRQ，供电状态与唤醒许可需分别检查。
 
-先收敛私有 ABI 和绑定。候选 `irq` 读取会消费 pending。现有客户端先写 `ack` 再重开读取，`ack` 须保留未读边沿。`fingerdown_wait` 没有消费者（139–161、231–248）。私有 wake 标志与通用 `power/wakeup` 也可能失配。`dev_pm_set_wake_irq` 失败时应对称撤销已成功的 wakeup 初始化。保留独立测试分支，先比较未准备、上电、待机各态下 `irq_count`、中断增量、`wakeup_sources` 与实测唤醒原因，验证禁用唤醒和解绑清理，再独立验收登记、正确和错误指纹匹配、解锁。历史 probe、TEE 枚举与 [fprintd 记录](sheng-7.3-upstream-audit.md)只覆盖探测阶段。出现误唤醒时退回不含该节点和驱动的基线。
+**本地草案的收敛结果。** 历史实现 `139–161,231–248` 的 `fingerdown_wait` 仅保存状态。删除属性后必须配套[实验客户端补丁](patches/fpc1553-client-drop-wait-draft.patch)，锁定客户端之前依赖写入成功。保留 `irq=ack` 的非消费语义，短脉冲由成功读取 `irq` 消费。私有唤醒入口复用 `power/wakeup` 的策略。`devm_pm_set_wake_irq` 绑定失败时，驱动核心逆序撤销已登记的动作，仅撤销本驱动创建的能力。测试覆盖动作登记失败、已有平台策略和资源释放顺序。以上仅适用于配套草案，未改变 PR 本身。
+
+**保留待验。** 专用绑定、私有 ABI 文档、完整用户态与镜像配对仍是合入条件。先比较未准备、上电、待机各态下 `irq_count`、中断增量、`wakeup_sources` 与实测唤醒原因，验证禁用唤醒和清理，再独立验收登记、正确和错误指纹匹配、解锁。历史 probe、TEE 枚举与 [fprintd 记录](sheng-7.3-upstream-audit.md)只覆盖探测阶段。出现误唤醒时回退内核、DTB 与客户端。
 
 ### #46　SSC 就绪窗口
 
@@ -104,6 +106,17 @@
 `326becf` 为 `linux-live` 提供单独的 ext4 UUID、内核参数、根设备、健康检查和 `/boot/sheng-live` 载荷，普通配置继续使用 `linux`。见 `nixos/flake.nix:231–241,285–288,396–422`、`nixos/hardware/mobile.nix:77–97,142–163` 与 `nixos/modules/sheng-rootfs-health.nix:7–11`。`4de7af0` 的 `.github/workflows/sheng-graphical-live.yml:98–146` 检查 ext4、属主、内核参数和载荷。后继 `217510f` 继续加入 USB 和安装计划预览，扩大了验证范围，不能把这些能力记到 #63 上。
 
 `nixos/profiles/sheng-live.nix:10–36` 允许自动登录、空密码及 wheel 免密 sudo，关闭 SSH、ADB、EFI 同步和启动成功标记，persist 只读。Live 分区会保留用户数据，不能作为普通发行配置或无人值守环境。保留待验，重点检查冷启动挂载源、调优服务实际目标、触屏键盘、联网、重启持久性，以及返回原系统后 linux、ESP、persist 未被意外修改。既有构建记录无法代替这组验收。
+
+#### 7.3 复核与合入门槛
+
+运行 `bash scripts/test-sheng-live-pr63.sh`。需要本地提交 `2bcde2e` 和 `b111cf9`、缓存的 flake 输入、jq、fakeroot 与 e2fsprogs。脚本只在当前 HEAD 的临时归档中应用 PR 的 12 个文件，检查两份锁文件和四个配置的求值结果。`d83cef6` 的试贴、Live 配置检查项、系统和镜像 drvPath 求值、合成 ext4 标签与属主回归已通过。Live 和三个普通配置均选择 `125eb0c` 和相同的 7.3.0 内核派生。调优脚本从派生内读取，Live 只出现 `/dev/disk/by-partlabel/linux-live`，其余三个只出现 `linux`。临时求值没有构建或启动完整镜像。
+
+**仍保留待验。** `sheng-u-boot@15e0692` 的 `flake.nix:54` 与 `packages/sheng-uboot-live.env:5–35` 提供 `liveBootImage`，按 GPT 名称查找分区，加载 `/boot/sheng-live/{linux.efi,initrd,sheng.dtb}` 并取 DTB 中的 bootargs。对应大小上限为 128、128、2 MiB。`38f85ee` 的 flake 和环境脚本没有此入口。仅有 Live rootfs 不足以从普通预览版启动。上机前需另行授权，先核对配对入口及救援回程。
+
+1. 在 ARM64 构建环境实际构建 `shengLiveConfig`、`shengLiveSystem` 和 `shengLiveImage`，按 workflow 核验 ext4 几何、UUID、所有权、AArch64 EFI 头、载荷上限、DTB 唯一根参数、7.3 模块与无线固件。不可使用普通 `linux` 分区替代 `linux-live`。
+2. 已有独立测试分区且名称唯一时，记录普通系统、ESP 和 persist 的基线。冷启动核对 `cat /proc/cmdline`、`findmnt /`、`findmnt /mnt/vendor/persist`、`systemctl cat sheng-rootfs-tune` 和本次服务日志。错误根设备、扩容或调优目标、persist 可写均立即停止。
+3. 核对 GNOME 自动登录、触屏键盘、网络与重启后数据留存。确认 SSH、ADB、EFI 同步、启动成功标记均未启动，普通系统仍保持原有登录策略。空密码和免密 sudo 只限物理受控测试，禁止保存真实凭据。
+4. 返回原启动项，核对根设备、普通系统、ESP 和 persist 的变更。出现跨分区写入、回程失败或权限泄漏时停止合入，按已验证的备份恢复对应载荷。此项不验收 USB 可移动启动或安装器。
 
 ### 两个后继分支的集成检查
 
