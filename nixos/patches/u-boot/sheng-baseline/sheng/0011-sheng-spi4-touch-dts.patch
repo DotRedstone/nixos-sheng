@@ -1,0 +1,43 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] sheng: wire GENI SPI4 + gpi_dma1 DTS for NT36532E touch
+
+Enable QUPv3 wrapper1 (geniqup@ac0000), gpi_dma1 (dma-controller@a00000),
+and spi4 (spi@a90000) with the hardware-verified qup1_se4 pinmux
+(gpio44..47) and touchscreen@0 child node in
+sm8550-xiaomi-sheng-u-boot.dtsi. Reserve SM8550 secure GPIO range <36 4>
+on tlmm, and keep TDDI panel reset gpio133 untouched.
+
+--- a/arch/arm/dts/sm8550-xiaomi-sheng-u-boot.dtsi
++++ b/arch/arm/dts/sm8550-xiaomi-sheng-u-boot.dtsi
+@@ -4,0 +5,4 @@
++	aliases {
++		spi4 = &spi4;
++	};
++
+@@ -19,0 +24,26 @@
++
++&tlmm {
++	gpio-reserved-ranges = <36 4>;
++};
++
++&gpi_dma1 {
++	status = "okay";
++};
++
++&qupv3_id_0 {
++	status = "okay";
++};
++
++&spi4 {
++	pinctrl-names = "default";
++	pinctrl-0 = <&qup_spi4_data_clk>, <&qup_spi4_cs>;
++	status = "okay";
++
++	/* TDDI panel reset gpio133 is intentionally omitted to keep ABL display handoff intact. */
++	touchscreen@0 {
++		compatible = "novatek,NVT-ts-spi";
++		reg = <0>;
++		spi-max-frequency = <19200000>;
++		irq-gpios = <&tlmm 25 GPIO_ACTIVE_HIGH>;
++	};
++};

@@ -54,6 +54,11 @@ let
       ../patches/u-boot/sheng-baseline/sheng/0009-efi-esp-linux-boot-only.patch
       ../patches/u-boot/sheng-baseline/sheng/0010-efi-oneshot-target.patch
     ] ++ lib.optionals androidDirectProbe [
+      ../patches/u-boot/sheng-baseline/common/0008-geni-se-enable-ahb-clocks-before-probe.patch
+      ../patches/u-boot/sheng-baseline/common/0009-spi-qcom-geni-fifo-driver.patch
+      ../patches/u-boot/sheng-baseline/sm8550/0006-sm8550-qup1-se4-clock-pinctrl.patch
+      ../patches/u-boot/sheng-baseline/sheng/0011-sheng-spi4-touch-dts.patch
+      ../patches/u-boot/sheng-baseline/sheng/0012-sheng-nt36532e-efi-touch.patch
       ../patches/u-boot/sheng-baseline/sheng/0006-charger-bypass-direct-menu.patch
       ../patches/u-boot/sheng-baseline/sheng/0007-abl-boot-reason-embedded-dt.patch
       ../patches/u-boot/sheng-baseline/sheng/0008-charger-exclude-hard-reset.patch
@@ -131,6 +136,13 @@ let
       CONFIG_PARTITION_TYPE_GUID=y
       CONFIG_CMD_PART=y
       ${lib.optionalString androidDirectProbe ''
+      CONFIG_CMD_BUTTON=y
+      CONFIG_BUTTON_CMD=y
+      CONFIG_SPI=y
+      CONFIG_DM_SPI=y
+      CONFIG_SPI_QCOM_GENI=y
+      CONFIG_SHENG_NT36532E_TOUCH=y
+      CONFIG_EFI_SHENG_ABSOLUTE_POINTER=y
       CONFIG_CMD_ABOOTIMG=y
       CONFIG_CMD_ADTIMG=y
       CONFIG_CMD_EXPORTENV=y
@@ -241,6 +253,16 @@ else
   grep -Fx 'CONFIG_FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH=y' ${firmware}/.config
   grep -Fx 'CONFIG_NO_FB_CLEAR=y' ${firmware}/.config
   ${lib.optionalString androidDirectProbe ''
+    grep -Fx 'CONFIG_CMD_BUTTON=y' ${firmware}/.config
+    grep -Fx 'CONFIG_BUTTON_CMD=y' ${firmware}/.config
+    grep -Fx 'CONFIG_SPI=y' ${firmware}/.config
+    grep -Fx 'CONFIG_DM_SPI=y' ${firmware}/.config
+    grep -Fx 'CONFIG_SPI_QCOM_GENI=y' ${firmware}/.config
+    grep -Fx 'CONFIG_SHENG_NT36532E_TOUCH=y' ${firmware}/.config
+    grep -Fx 'CONFIG_EFI_SHENG_ABSOLUTE_POINTER=y' ${firmware}/.config
+    strings ${firmwareImage} | grep -Fq '/SHENG/NVTFW.BIN'
+    strings ${firmwareImage} | grep -Fq 'boot_unixnu_uefi=run android_console_quiet;'
+    strings ${firmwareImage} | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
     grep -Fx 'CONFIG_CMD_ABOOTIMG=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_ADTIMG=y' ${firmware}/.config
     grep -Fx 'CONFIG_CMD_EXPORTENV=y' ${firmware}/.config
@@ -268,7 +290,7 @@ else
   ''}
   ${lib.optionalString (!autoFastboot) ''
     strings ${firmwareImage} | grep -Fq 'boot_linux=setenv sheng_oneshot_target;'
-    strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=for bootdev in 0 1 2 3 4 5 6 7; do'
+    strings ${firmwareImage} | grep -Fq 'boot_linux_fallback=${if androidDirectProbe then "if sheng_handoff esp" else "for bootdev in 0 1 2 3 4 5 6 7; do"}'
     strings ${firmwareImage} | grep -Fq 'efi_handle_oneshot=if test "''${sheng_charger_boot}" = 1; then setenv sheng_oneshot_target; exit; fi;'
     strings ${firmwareImage} | grep -Fq 'if bootefi bootmgr; then run efi_handle_oneshot;'
   ''}

@@ -9,7 +9,10 @@ mkdir -m 700 "$out"
 cp -R "$src/." "$out/"
 cd "$out"
 chmod -R u+w .
-patch -p1 < "$root/nixos/patches/u-boot/sheng-baseline/sheng/0010-efi-oneshot-target.patch"
+patches=$root/nixos/patches/u-boot/sheng-baseline/sheng
+# 只替换总线类型，保留 ESP 类型、分区名与只读判定。
+sed 's/UCLASS_SCSI/UCLASS_HOST/' "$patches/0009-efi-esp-linux-boot-only.patch" | patch -p1
+patch -p1 < "$patches/0010-efi-oneshot-target.patch"
 # 只链接板级 EFI 回调，不带入 Qualcomm MMIO 初始化。
 cp "$root/nixos/packages/sheng-uboot-handoff.c" cmd/sheng_handoff.c
 {

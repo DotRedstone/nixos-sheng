@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0+
 /* 仅编入 sheng direct 探针。FAT I/O、控制台和 booti 由环境脚本负责。 */
+#include <blk.h>
 #include <command.h>
+#include <part.h>
 #include <dm/device.h>
 #include <efi_loader.h>
 #include <env.h>
@@ -24,6 +26,7 @@
 /* 不解释 ESP 上的命令或变量。兼容旧 Android env export -t 的结尾 NUL。 */
 static int next_request(bool encode)
 {
+	static const char ui[] = "sheng_next=boot-ui\n";
 	static const char android[] = "sheng_next=android-a\n";
 	static const char unixnu[] = "sheng_next=unixnu\n";
 	ulong addr = env_get_hex("scriptaddr", 0);
@@ -47,6 +50,8 @@ static int next_request(bool encode)
 		env_set("sheng_next", NULL);
 		if (len == sizeof(unixnu) - 1 && !memcmp(buf, unixnu, len))
 			ret = env_set("sheng_next", "unixnu");
+		else if (len == sizeof(ui) - 1 && !memcmp(buf, ui, len))
+			ret = env_set("sheng_next", "boot-ui");
 		else if ((len == sizeof(android) - 1 || len == sizeof(android)) &&
 			 !memcmp(buf, android, len))
 			ret = env_set("sheng_next", "android-a");
@@ -159,10 +164,29 @@ out:
 	return ret;
 }
 
+/* Hush 的 fatwrite 绕过 EFI BlockIO，必须单独核对 GPT 名称和 ESP 类型。 */
+static int check_esp(void)
+{
+	const char *dev = env_get("android_esp_dev");
+	ulong part = env_get_hex("android_esp_part", 0);
+	const char *iface = IS_ENABLED(CONFIG_SANDBOX) ? "host" : "scsi";
+	struct disk_partition info;
+	struct blk_desc *desc;
+
+	if (!dev || !part || blk_get_device_by_str(iface, dev, &desc) < 0 ||
+	    desc->part_type != PART_TYPE_EFI || part_get_info(desc, part, &info) ||
+	    !(info.bootable & PART_EFI_SYSTEM_PARTITION) ||
+	    strcmp((const char *)info.name, "linux-boot"))
+		return CMD_RET_FAILURE;
+	return CMD_RET_SUCCESS;
+}
+
 static int do_sheng_handoff(struct cmd_tbl *cmdtp, int flag, int argc, char *const argv[])
 {
 	if (argc != 2)
 		return CMD_RET_USAGE;
+	if (!strcmp(argv[1], "esp"))
+		return check_esp();
 	if (!strcmp(argv[1], "encode"))
 		return next_request(true);
 	if (!strcmp(argv[1], "decode"))
@@ -173,4 +197,4 @@ static int do_sheng_handoff(struct cmd_tbl *cmdtp, int flag, int argc, char *con
 }
 
 U_BOOT_CMD(sheng_handoff, 2, 0, do_sheng_handoff,
-	   "Sheng one-shot request and UniXNU ABL FDT", "encode|decode|prepare");
+	   "Sheng one-shot request and UniXNU ABL FDT", "esp|encode|decode|prepare");

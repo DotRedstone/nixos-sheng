@@ -13,7 +13,9 @@ from tempfile import TemporaryDirectory
 
 
 KEYS = ("preboot", "sheng_dispatch_next", "sheng_consume_next", "sheng_read_next",
-        "sheng_clear_next", "sheng_stage_next", "efi_handle_oneshot", "boot_unixnu", "unixnu_load")
+        "sheng_clear_next", "sheng_stage_next", "efi_handle_oneshot", "boot_unixnu_uefi", "unixnu_load",
+        "bootcmd", "sheng_boot_entry", "sheng_boot_ui", "boot_linux_fallback",
+        "button_cmd_0", "button_cmd_0_name")
 NEXT = "::/SHENG/NEXT.ENV"
 UNIXNU = b"sheng_next=unixnu\n"
 ANDROID = b"sheng_next=android-a\n"
@@ -57,14 +59,18 @@ def environment(path):
     return env
 
 
-def disk(path, request, image, digest):
+def disk(path, request, image, digest, ui=b"EFI", esp=True, label="linux-boot"):
     with path.open("wb") as stream:
         stream.truncate(66 * 1024**2)
-    run("sfdisk", "--quiet", path, input=b'label: gpt\n\nstart=2048,size=131072,type=uefi,name="linux-boot"\n')
+    kind = "uefi" if esp else "linux"
+    layout = f'label: gpt\n\nstart=2048,size=131072,type={kind},name="{label}"\n'
+    run("sfdisk", "--quiet", path, input=layout.encode())
     fat = f"{path}@@1048576"
     run("mformat", "-i", fat, "-F", "-T", "131072", "::")
     run("mmd", "-i", fat, "::/SHENG")
-    for name, content in ((NEXT, request), ("::/SHENG/UNIXNU-UEFI.bin", image),
+    run("mmd", "-i", fat, "::/EFI", "::/EFI/sheng", "::/EFI/BOOT")
+    for name, content in (("::/EFI/sheng/sheng-boot-ui.efi", ui),
+                          ("::/EFI/BOOT/BOOTAA64.EFI", b"manager"), (NEXT, request), ("::/SHENG/UNIXNU-UEFI.bin", image),
                           ("::/SHENG/UNIXNU-UEFI.sha256", digest)):
         if content is not None:
             run("mcopy", "-i", fat, "-", name, input=content)
@@ -78,6 +84,9 @@ def main():
     parser.add_argument("shim", type=Path, help="公开 BootShim.S 编译的原始 192 字节头")
     args = parser.parse_args()
     compiled = environment(args.firmware)
+    assert compiled["button_cmd_0_name"] == "Volume Down"
+    assert compiled["button_cmd_0"] == "run menucmd"
+    assert compiled["bootcmd"] == "run sheng_boot_entry"
     sandbox = args.sandbox.resolve()
     converter = runpy.run_path(str(Path(__file__).with_name("prepare-unixnu-uboot.py")))
     shim = bytearray(args.shim.read_bytes())
@@ -92,20 +101,30 @@ def main():
         root = Path(temp)
         medium, tree, script = root / "test.img", root / "abl.dtb", root / "env.txt"
         other = root / "other.img"
-        untouched = disk(other, UNIXNU, None, None)
+        untouched = disk(other, UNIXNU, None, None, label="other-esp")
+        original = hashlib.sha256(other.read_bytes()).digest()
 
         def case(name, request, expected, *, blob=image, sha=digest, dts=DTS, target=None,
-                 remaining=b"", charger=False, clear=None, release=True, reset=True, before="true", attrs="-bs"):
-            fat = disk(medium, request, blob, sha)
+                 remaining=b"", charger=False, clear=None, release=True, reset=True, before="true",
+                 attrs="-bs", entry=False, maintenance=False, ui=b"EFI", esp=True,
+                 reuse=False, readback=True):
+            # 复用镜像时仍启动全新的 sandbox 进程，保留 FAT 而丢弃所有易失变量。
+            fat = f"{medium}@@1048576" if reuse else disk(medium, request, blob, sha, ui, esp)
             env = dict(compiled)
             # 仅替换硬件接口和不可返回的调用。验证消费顺序及实际 FDT 副本。
             env.update(scriptaddr="4000000", serial_gadget="true", android_console_visible="true",
                        android_console_quiet="true", bootargs="stale", sheng_next="unixnu",
                        android_release_usb="echo ROUTE_RELEASE" if release else "false",
-                       boot_linux_fallback="echo ROUTE_CHARGER",
+                       kernel_addr_r="5000000", menucmd="echo ROUTE_MENU", boot_linux="echo ROUTE_LINUX",
                        boot_android_a="echo ROUTE_ANDROID", sheng_charger_boot=str(int(charger)))
+            env["preboot"] = env["preboot"].replace('button "Volume Down"', "true" if maintenance else "false")
+            env["boot_linux_fallback"] = env["boot_linux_fallback"].replace(
+                "bootefi ${kernel_addr_r}", "echo ROUTE_LEGACY")
+            env["sheng_boot_ui"] = env["sheng_boot_ui"].replace(
+                "bootefi ${kernel_addr_r}", "run mock_ui")
+            env["mock_ui"] = "echo ROUTE_UI; bootefi hello"
             if clear:
-                env["sheng_clear_next"] = clear + " && " + env["sheng_clear_next"].split(" && ", 1)[1]
+                env["sheng_clear_next"] = clear + " && " + env["sheng_clear_next"].split(" && ", 2)[2]
             tree.write_bytes(b"")
             if dts:
                 tree.write_bytes(run("dtc", "-q", "-I", "dts", "-O", "dtb", input=dts.encode()))
@@ -115,10 +134,12 @@ def main():
                 'fatsize host 0:1 /SHENG/NEXT.ENV && itest.q ${filesize} -eq 0 && '
                 f'host save hostfs - b4000000 {root}/copy.dtb 1fd000 && '
                 f'host save hostfs - 3000000 {root}/source.dtb {tree.stat().st_size:x} && echo ROUTE_BOOTI')
-            env["boot_unixnu"] = env["boot_unixnu"].replace("booti 0xa8000000 - 0xb4000000", "run mock_booti")
-            env["boot_unixnu"] = env["boot_unixnu"].replace("reset;", "echo ROUTE_RETURN;")
+            env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace("booti 0xa8000000 - 0xb4000000", "run mock_booti")
+            env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace("reset;", "echo ROUTE_RETURN;")
             env["sheng_stage_next"] = env["sheng_stage_next"].replace(
                 "reset;", "echo ROUTE_RESET; exit;" if reset else "echo ROUTE_RESET;")
+            if not readback:
+                env["sheng_stage_next"] = env["sheng_stage_next"].replace("run sheng_read_next", "false")
             script.write_text("".join(f"{k}={v}\n" for k, v in env.items()))
             commands = [f"host bind 0 {medium}", f"host bind 1 {other}",
                         f"host load hostfs - 4000000 {script}", "env import -t 4000000 ${filesize}"]
@@ -129,7 +150,10 @@ def main():
                 data = target.encode() if isinstance(target, str) else target
                 commands.extend([f"setenv -e {attrs} -guid f14997e2-2327-432f-9f1c-115399fbe7a7 "
                                  f"ShengOneShotTarget =H{data.hex()}",
-                                 "bootefi hello", "run efi_handle_oneshot", "bootefi hello"])
+                                 "run bootcmd" if entry else "bootefi hello; run efi_handle_oneshot",
+                                 "bootefi hello"])
+            elif entry:
+                commands.append("run bootcmd")
             commands.extend(['if test -n "${sheng_next}${sheng_oneshot_target}"; then echo ROUTE_STALE; fi',
                              "echo TEST_END"])
             process = subprocess.run([sandbox, "-D", "-c", "; ".join(commands)], cwd=sandbox.parent,
@@ -150,14 +174,34 @@ def main():
                 assert run("fdtget", "-tx", copy, "/memory@80000000", "reg") == b"0 80000000 0 40000000\n"
             print("PASS", name, flush=True)
 
+        case("top-level UI returns UniXNU", b"", ["UI", "RESET"], entry=True, target="unixnu", remaining=UNIXNU)
+        case("same ESP on next boot", None, ["RELEASE", "BOOTI", "RETURN"], reuse=True, entry=True)
+        case("third boot cannot replay", None, ["UI", "LINUX"], reuse=True, entry=True)
+        case("stage without payload", b"", ["UI", "RESET"], entry=True, blob=None,
+             target="unixnu", remaining=UNIXNU)
+        case("probe removed before preboot", None, ["LEGACY"], reuse=True, entry=True)
+        case("missing probe cannot loop", None, ["UI", "LINUX"], reuse=True, entry=True)
+        case("stage readback failed", b"", ["UI", "LEGACY"], entry=True, target="unixnu", readback=False)
+        case("unconsumed Android marker preserved", ANDROID, ["LEGACY"], target="unixnu",
+             clear="false", remaining=ANDROID)
+        case("top-level UI returns Android", b"", ["UI", "RESET"], entry=True, target="android-a", remaining=ANDROID)
+        case("Android on next boot", None, ["ANDROID"], reuse=True)
+        case("explicit UI", b"sheng_next=boot-ui\n", ["UI", "LINUX"], entry=True)
+        case("missing UI retains text menu", b"", ["MENU", "LINUX"], entry=True, ui=None)
+        case("oversized UI", b"", ["MENU", "LINUX"], entry=True, ui=bytes(0x400001))
+        case("maintenance overrides pending target", UNIXNU, ["MENU"], entry=True, maintenance=True)
+        case("maintenance without request", b"", ["MENU"], entry=True, maintenance=True)
+        case("wrong GPT type disables writes", UNIXNU, ["MENU", "LINUX"], entry=True, esp=False, remaining=UNIXNU)
+        case("charger skips UI and keeps request", UNIXNU, ["LEGACY"], entry=True, charger=True, remaining=UNIXNU)
+        case("failed clear skips UI", UNIXNU, ["LEGACY"], entry=True, clear="false", remaining=UNIXNU)
         case("EFI stages exact UniXNU request", None, ["RESET"], target="unixnu", remaining=UNIXNU)
         case("UTF-16 EFI request", b"", ["RESET"], target="unixnu".encode("utf-16le"), remaining=UNIXNU)
         case("reject runtime request", b"", [], target="unixnu", attrs="-bs -rt")
         case("reject invalid EFI suffix", b"", [], target=b"unixnu\0extra")
         case("preboot releases ACM before booti", UNIXNU, ["RELEASE", "BOOTI", "RETURN"])
         case("empty marker, stale environment", b"", [])
-        case("charger bypass", UNIXNU, ["CHARGER"], charger=True, remaining=UNIXNU, target="unixnu")
-        case("reset unexpectedly returns", None, ["RESET"], target="unixnu", reset=False)
+        case("charger bypass", UNIXNU, ["LEGACY"], charger=True, remaining=UNIXNU, target="unixnu")
+        case("reset unexpectedly returns", None, ["RESET", "LEGACY"], target="unixnu", reset=False)
         case("EFI stages Android", None, ["RESET"], target="android-a", remaining=ANDROID)
         case("Android shim", ANDROID, ["ANDROID"])
         case("legacy Android export", ANDROID + b"\0", ["ANDROID"])
@@ -172,18 +216,20 @@ def main():
         for start in ("0xa7100000", "0xa8000000", "0xb4000000"):
             case("reservation " + start, UNIXNU, [], dts=DTS.replace("0x90000000", start))
         case("after EFI init", UNIXNU, [], before="efidebug boot dump")
-        case("missing payload", UNIXNU, [], blob=None)
-        case("truncated payload", UNIXNU, [], blob=image[:-1])
-        case("oversized payload", UNIXNU, [], blob=image + b"x")
-        case("extra digest byte", UNIXNU, [], sha=digest + b"x")
-        case("missing checksum", UNIXNU, [], sha=None)
-        case("wrong checksum", UNIXNU, [], sha=bytes(32))
+        case("missing payload", UNIXNU, ["LEGACY"], entry=True, blob=None)
+        case("truncated payload", UNIXNU, ["LEGACY"], entry=True, blob=image[:-1])
+        case("oversized payload", UNIXNU, ["LEGACY"], entry=True, blob=image + b"x")
+        case("extra digest byte", UNIXNU, ["LEGACY"], entry=True, sha=digest + b"x")
+        case("missing checksum", UNIXNU, ["LEGACY"], entry=True, sha=None)
+        case("wrong checksum", UNIXNU, ["LEGACY"], entry=True, sha=bytes(32))
         bad = bytes(shim) + bytes(0x300000)
-        case("wrong FV header", UNIXNU, [], blob=bad, sha=hashlib.sha256(bad).digest())
+        case("wrong FV header", UNIXNU, ["LEGACY"], entry=True, blob=bad, sha=hashlib.sha256(bad).digest())
         bad = bytes(len(image))
-        case("wrong shim despite matching checksum", UNIXNU, [], blob=bad, sha=hashlib.sha256(bad).digest())
-        case("ACM release fails", UNIXNU, [], release=False)
+        case("wrong shim despite matching checksum", UNIXNU, ["LEGACY"], entry=True,
+             blob=bad, sha=hashlib.sha256(bad).digest())
+        case("ACM release fails", UNIXNU, ["LEGACY"], entry=True, release=False)
         assert run("mtype", "-i", untouched, NEXT) == UNIXNU
+        assert hashlib.sha256(other.read_bytes()).digest() == original
 
 
 if __name__ == "__main__":

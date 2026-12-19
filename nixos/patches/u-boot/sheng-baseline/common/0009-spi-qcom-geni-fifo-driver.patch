@@ -1,0 +1,1682 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] spi: qcom: add Qualcomm GENI SPI driver (FIFO and GPI DMA)
+
+Port a minimal, self-contained Qualcomm GENI SPI controller driver
+(qcom,geni-spi) modeled on Linux drivers/spi/spi-geni-qcom.c and
+drivers/dma/qcom/gpi.c:
+- Enables the SE clock before touching any GENI MMIO register to avoid
+  bus hangs on platforms where ABL keeps the QUP wrapper gated off.
+- Reads SE_GENI_FW_REVISION_RO during probe to verify GENI_SE_SPI
+  protocol readiness (invoking qcom_geni_load_firmware() if needed).
+- Supports FIFO mode when GENI_IF_DISABLE_RO.FIFO_IF_DISABLE == 0.
+- Supports polling GPI (GSI) DMA mode via qcom,sm8550-gpi-dma /
+  qcom,sm6350-gpi-dma / qcom,sdm845-gpi-dma when TrustZone sets
+  GENI_IF_DISABLE_RO.FIFO_IF_DISABLE == 1 (as on SM8550 Sheng SPI4).
+  Registers a lightweight UCLASS_MISC qcom_gpi_dma driver so U-Boot DM
+  connects gpi_dma1 to apps_smmu (qcom-hyp-smmu) before DMA starts.
+- Supports SPI modes 0..3, MSB/LSB-first, hardware CS0..3, FRAGMENTATION
+  for multi-transfer CS holding, and frequencies up to 19.2 MHz.
+- Owns GPI rings from SPI claim to release, with DM_FLAG_OS_PREPARE as
+  a backstop. An unconfirmed GPI control command stops boot before any
+  DMA memory is reclaimed or handed to the next OS.
+
+--- a/drivers/spi/Kconfig
++++ b/drivers/spi/Kconfig
+@@ -464,0 +465,9 @@
++
++config SPI_QCOM_GENI
++	bool "Qualcomm GENI SPI controller driver"
++	depends on DM_SPI && ARCH_SNAPDRAGON
++	help
++	  Enable FIFO and GPI DMA support for the Qualcomm Generic Interface
++	  (GENI) QUPv3 SPI controller (compatible = "qcom,geni-spi"). Supports
++	  standard SPI transfers using hardware chip select lines and polling
++	  GSI/GPI DMA when TrustZone disables the SE FIFO interface.
+--- a/drivers/spi/Makefile
++++ b/drivers/spi/Makefile
+@@ -70,0 +71 @@
++obj-$(CONFIG_SPI_QCOM_GENI) += spi-geni-qcom.o
+--- /dev/null
++++ b/drivers/spi/spi-geni-qcom.c
+@@ -0,0 +1,1641 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Qualcomm GENI QUPv3 SPI controller driver (FIFO + polling GPI DMA)
++ *
++ * Based on Linux drivers/spi/spi-geni-qcom.c, drivers/dma/qcom/gpi.c,
++ * and U-Boot drivers/i2c/geni_i2c.c.
++ */
++
++#include <asm/io.h>
++#include <clk.h>
++#include <cpu_func.h>
++#include <dm.h>
++#include <dm/device_compat.h>
++#include <errno.h>
++#include <hang.h>
++#include <linux/bitfield.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/kernel.h>
++#include <log.h>
++#include <malloc.h>
++#include <mapmem.h>
++#include <memalign.h>
++#include <soc/qcom/geni-se.h>
++#include <soc/qcom/qup-fw-load.h>
++#include <spi.h>
++#include <time.h>
++
++/* [SPI SE Registers] */
++#define SE_SPI_CPHA			0x224
++#define CPHA				BIT(0)
++
++#define SE_SPI_LOOPBACK			0x22c
++#define LOOPBACK_ENABLE			0x1
++
++#define SE_SPI_CPOL			0x230
++#define CPOL				BIT(2)
++
++#define SE_SPI_DEMUX_OUTPUT_INV		0x24c
++#define SE_SPI_DEMUX_SEL		0x250
++
++#define SE_SPI_TRANS_CFG		0x25c
++#define CS_TOGGLE			BIT(1)
++
++#define SE_SPI_WORD_LEN			0x268
++#define WORD_LEN_MSK			GENMASK(9, 0)
++#define MIN_WORD_LEN			4
++
++#define SE_SPI_TX_TRANS_LEN		0x26c
++#define SE_SPI_RX_TRANS_LEN		0x270
++#define TRANS_LEN_MSK			GENMASK(23, 0)
++
++/* [SE_GSI_EVENT_EN Fields] */
++#define DMA_RX_EVENT_EN			BIT(0)
++#define DMA_TX_EVENT_EN			BIT(1)
++#define GENI_M_EVENT_EN			BIT(2)
++#define GENI_S_EVENT_EN			BIT(3)
++
++/* [SPI M_CMD Opcodes & Params] */
++#define SPI_TX_ONLY			1
++#define SPI_RX_ONLY			2
++#define SPI_CS_DEASSERT			9
++#define FRAGMENTATION			BIT(2)
++
++/* [FIFO Packing] */
++#define NUM_PACKING_VECTORS		4
++#define PACKING_START_SHIFT		5
++#define PACKING_DIR_SHIFT		4
++#define PACKING_LEN_SHIFT		1
++#define PACKING_STOP_BIT		BIT(0)
++#define PACKING_VECTOR_SHIFT		10
++
++/* [GPI / GSI DMA Definitions (Linux drivers/dma/qcom/gpi.c)] */
++#define QCOM_GPI_SPI			1
++
++#define GPI_SPI_CMD_TX			1
++#define GPI_SPI_CMD_RX			2
++#define GPI_SPI_CMD_DUPLEX		3
++
++#define TRE_TYPE_DMA			0x10
++#define TRE_TYPE_IMMEDIATE_DMA		0x11
++#define TRE_TYPE_GO			0x20
++#define TRE_TYPE_CONFIG0		0x22
++
++#define TRE_FLAGS_CHAIN			BIT(0)
++#define TRE_FLAGS_IEOB			BIT(8)
++#define TRE_FLAGS_IEOT			BIT(9)
++#define TRE_FLAGS_LINK			BIT(11)
++#define TRE_FLAGS_TYPE			GENMASK(23, 16)
++
++#define TRE_SPI_C0_WORD_SZ		GENMASK(4, 0)
++#define TRE_SPI_C0_LOOPBACK		BIT(8)
++#define TRE_SPI_C0_CPHA			BIT(12)
++#define TRE_SPI_C0_CPOL			BIT(13)
++#define TRE_SPI_C0_TX_PACK		BIT(24)
++#define TRE_SPI_C0_RX_PACK		BIT(25)
++
++#define TRE_C0_CLK_DIV			GENMASK(11, 0)
++#define TRE_C0_CLK_SRC			GENMASK(19, 16)
++
++#define TRE_SPI_GO_CMD			GENMASK(4, 0)
++#define TRE_SPI_GO_CS			GENMASK(10, 8)
++#define TRE_SPI_GO_FRAG			BIT(26)
++
++#define TRE_RX_LEN			GENMASK(23, 0)
++#define TRE_DMA_LEN			GENMASK(23, 0)
++#define TRE_DMA_IMMEDIATE_LEN		GENMASK(3, 0)
++
++#define GPII_n_CH_k_CNTXT_0_OFFS(n, k)		(0x20000 + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_n_CH_k_CNTXT_0_EL_SIZE		GENMASK(31, 24)
++#define GPII_n_CH_k_CNTXT_0_CHSTATE		GENMASK(23, 20)
++#define GPII_n_CH_k_CNTXT_0_ERIDX		GENMASK(18, 14)
++#define GPII_n_CH_k_CNTXT_0_DIR			BIT(3)
++#define GPII_n_CH_k_CNTXT_0_PROTO		GENMASK(2, 0)
++
++#define GPII_n_CH_k_CNTXT_0(el_size, erindex, dir, proto) \
++	(FIELD_PREP(GPII_n_CH_k_CNTXT_0_EL_SIZE, el_size) | \
++	 FIELD_PREP(GPII_n_CH_k_CNTXT_0_ERIDX, erindex) | \
++	 FIELD_PREP(GPII_n_CH_k_CNTXT_0_DIR, dir) | \
++	 FIELD_PREP(GPII_n_CH_k_CNTXT_0_PROTO, proto))
++
++#define GPI_CHTYPE_DIR_IN			0
++#define GPI_CHTYPE_DIR_OUT			1
++#define GPI_CHTYPE_PROTO_GPI			0x2
++
++#define GPII_n_CH_k_QOS_OFFS(n, k)		(0x2005c + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_n_CH_k_SCRATCH_0_OFFS(n, k)	(0x20060 + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_n_CH_k_SCRATCH_1_OFFS(n, k)	(0x20064 + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_n_CH_k_SCRATCH_2_OFFS(n, k)	(0x20068 + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_n_CH_k_SCRATCH_3_OFFS(n, k)	(0x2006c + (0x4000 * (n)) + (0x80 * (k)))
++
++#define GPII_n_CH_k_SCRATCH_0_SEID		GENMASK(2, 0)
++#define GPII_n_CH_k_SCRATCH_0_PROTO		GENMASK(7, 4)
++#define GPII_n_CH_k_SCRATCH_0_PAIR		GENMASK(20, 16)
++#define GPII_n_CH_k_SCRATCH_0(pair, proto, seid) \
++	(FIELD_PREP(GPII_n_CH_k_SCRATCH_0_PAIR, pair) | \
++	 FIELD_PREP(GPII_n_CH_k_SCRATCH_0_PROTO, proto) | \
++	 FIELD_PREP(GPII_n_CH_k_SCRATCH_0_SEID, seid))
++
++#define GPII_n_EV_CH_k_CNTXT_0_OFFS(n, k)	(0x21000 + (0x4000 * (n)) + (0x80 * (k)))
++#define GPII_n_EV_k_CNTXT_0_EL_SIZE		GENMASK(31, 24)
++#define GPII_n_EV_k_CNTXT_0_CHSTATE		GENMASK(23, 20)
++#define GPII_n_EV_k_CNTXT_0_INTYPE		BIT(16)
++#define GPII_n_EV_k_CNTXT_0_CHTYPE		GENMASK(3, 0)
++
++#define GPII_n_EV_k_CNTXT_0(el_size, inttype, chtype) \
++	(FIELD_PREP(GPII_n_EV_k_CNTXT_0_EL_SIZE, el_size) | \
++	 FIELD_PREP(GPII_n_EV_k_CNTXT_0_INTYPE, inttype) | \
++	 FIELD_PREP(GPII_n_EV_k_CNTXT_0_CHTYPE, chtype))
++
++#define GPI_INTTYPE_IRQ				1
++#define GPI_CHTYPE_GPI_EV			0x2
++
++#define CNTXT_0_CONFIG				0x00
++#define CNTXT_1_R_LENGTH			0x04
++#define CNTXT_2_RING_BASE_LSB			0x08
++#define CNTXT_3_RING_BASE_MSB			0x0c
++#define CNTXT_4_RING_RP_LSB			0x10
++#define CNTXT_5_RING_RP_MSB			0x14
++#define CNTXT_8_RING_INT_MOD			0x20
++#define CNTXT_10_RING_MSI_LSB			0x28
++#define CNTXT_11_RING_MSI_MSB			0x2c
++#define CNTXT_12_RING_RP_UPDATE_LSB		0x30
++#define CNTXT_13_RING_RP_UPDATE_MSB		0x34
++
++#define GPII_n_CH_k_DOORBELL_0_OFFS(n, k)	(0x22000 + (0x4000 * (n)) + (0x8 * (k)))
++#define GPII_n_EV_CH_k_DOORBELL_0_OFFS(n, k)	(0x22100 + (0x4000 * (n)) + (0x8 * (k)))
++#define GPII_n_CH_CMD_OFFS(n)			(0x23008 + (0x4000 * (n)))
++#define GPII_n_EV_CH_CMD_OFFS(n)		(0x23010 + (0x4000 * (n)))
++
++#define GPII_n_CH_CMD_OPCODE			GENMASK(31, 24)
++#define GPII_n_CH_CMD_CHID			GENMASK(7, 0)
++#define GPII_n_CH_CMD(opcode, chid) \
++	(FIELD_PREP(GPII_n_CH_CMD_OPCODE, opcode) | \
++	 FIELD_PREP(GPII_n_CH_CMD_CHID, chid))
++
++#define GPII_n_EV_CMD_OPCODE			GENMASK(31, 24)
++#define GPII_n_EV_CMD_CHID			GENMASK(7, 0)
++#define GPII_n_EV_CMD(opcode, chid) \
++	(FIELD_PREP(GPII_n_EV_CMD_OPCODE, opcode) | \
++	 FIELD_PREP(GPII_n_EV_CMD_CHID, chid))
++
++#define GPII_n_CH_CMD_ALLOCATE			0x00
++#define GPII_n_CH_CMD_START			0x01
++#define GPII_n_CH_CMD_STOP			0x02
++#define GPII_n_CH_CMD_RESET			0x09
++#define GPII_n_CH_CMD_DE_ALLOC			0x0a
++
++#define GPII_n_EV_CH_CMD_ALLOCATE		0x00
++#define GPII_n_EV_CH_CMD_RESET			0x09
++#define GPII_n_EV_CH_CMD_DE_ALLOC		0x0a
++
++#define GPII_n_CNTXT_TYPE_IRQ_OFFS(n)		(0x23080 + (0x4000 * (n)))
++#define GPII_n_CNTXT_TYPE_IRQ_MSK_OFFS(n)	(0x23088 + (0x4000 * (n)))
++#define GPII_n_CNTXT_TYPE_IRQ_MSK_BMSK		GENMASK(6, 0)
++#define GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL	BIT(6)
++#define GPII_n_CNTXT_TYPE_IRQ_MSK_IEOB		BIT(3)
++#define GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB		BIT(2)
++#define GPII_n_CNTXT_TYPE_IRQ_MSK_EV_CTRL	BIT(1)
++#define GPII_n_CNTXT_TYPE_IRQ_MSK_CH_CTRL	BIT(0)
++
++#define GPII_n_CNTXT_SRC_GPII_CH_IRQ_OFFS(n)	(0x23090 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SRC_EV_CH_IRQ_OFFS(n)	(0x23094 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SRC_CH_IRQ_MSK_OFFS(n)	(0x23098 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SRC_CH_IRQ_MSK_BMSK	GENMASK(1, 0)
++#define GPII_n_CNTXT_SRC_EV_CH_IRQ_MSK_OFFS(n)	(0x2309c + (0x4000 * (n)))
++#define GPII_n_CNTXT_SRC_EV_CH_IRQ_MSK_BMSK	BIT(0)
++#define GPII_n_CNTXT_SRC_CH_IRQ_CLR_OFFS(n)	(0x230a0 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS(n)	(0x230a4 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SRC_IEOB_IRQ_MSK_OFFS(n)	(0x230b8 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SRC_IEOB_IRQ_MSK_BMSK	BIT(0)
++#define GPII_n_CNTXT_SRC_IEOB_IRQ_CLR_OFFS(n)	(0x230c0 + (0x4000 * (n)))
++#define GPII_n_CNTXT_GLOB_IRQ_STTS_OFFS(n)	(0x23100 + (0x4000 * (n)))
++#define GPII_n_CNTXT_GLOB_IRQ_EN_OFFS(n)	(0x23108 + (0x4000 * (n)))
++#define GPII_n_CNTXT_GLOB_IRQ_CLR_OFFS(n)	(0x23110 + (0x4000 * (n)))
++#define GPII_n_CNTXT_GPII_IRQ_STTS_OFFS(n)	(0x23118 + (0x4000 * (n)))
++#define GPII_n_CNTXT_GPII_IRQ_EN_OFFS(n)	(0x23120 + (0x4000 * (n)))
++#define GPII_n_CNTXT_GPII_IRQ_EN_BMSK		GENMASK(3, 0)
++#define GPII_n_CNTXT_GPII_IRQ_CLR_OFFS(n)	(0x23128 + (0x4000 * (n)))
++#define GPII_n_CNTXT_INTSET_OFFS(n)		(0x23180 + (0x4000 * (n)))
++#define GPII_n_CNTXT_MSI_BASE_LSB_OFFS(n)	(0x23188 + (0x4000 * (n)))
++#define GPII_n_CNTXT_MSI_BASE_MSB_OFFS(n)	(0x2318c + (0x4000 * (n)))
++#define GPII_n_ERROR_LOG_OFFS(n)		(0x23200 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SCRATCH_0_OFFS(n)		(0x23400 + (0x4000 * (n)))
++#define GPII_n_CNTXT_SCRATCH_1_OFFS(n)		(0x23404 + (0x4000 * (n)))
++
++#define EV_STATE_NOT_ALLOCATED			0x0
++#define EV_STATE_ALLOCATED			0x1
++
++#define CH_STATE_NOT_ALLOCATED			0x0
++#define CH_STATE_ALLOCATED			0x1
++#define CH_STATE_STARTED			0x2
++#define CH_STATE_STOPPED			0x3
++#define CH_STATE_STOP_IN_PROC			0x4
++
++#define GPI_TX_CHAN				0
++#define GPI_RX_CHAN				1
++#define GPI_CH_RING_ELS				16U
++#define GPI_EV_RING_ELS				64U
++#define GPI_CMD_TIMEOUT_MS			250UL
++
++#define XFER_COMPLETE_EV_TYPE			0x22
++#define IMMEDIATE_DATA_EV_TYPE			0x30
++#define QUP_NOTIF_EV_TYPE			0x31
++#define STALE_EV_TYPE				0xff
++
++#define MSM_GPI_TCE_SUCCESS			1
++#define MSM_GPI_TCE_EOT				2
++
++#define GENI_SPI_DEFAULT_SCLK_HZ		19200000UL
++#define GENI_SPI_MAX_SPEED_HZ			19200000U
++#define GENI_SPI_MAX_CS				4U
++#define GENI_SPI_TIMEOUT_MS			500UL
++#define GENI_SPI_ABORT_TIMEOUT_MS		100UL
++#define GENI_SPI_M_ERR_MASK			(M_CMD_OVERRUN_EN | M_ILLEGAL_CMD_EN | \
++						 M_CMD_FAILURE_EN | M_RX_FIFO_RD_ERR_EN | \
++						 M_RX_FIFO_WR_ERR_EN | M_TX_FIFO_RD_ERR_EN | \
++						 M_TX_FIFO_WR_ERR_EN)
++
++struct __packed gpi_tre {
++	u32 dword[4];
++};
++
++struct __packed gpi_xfer_compl_event {
++	u64 ptr;
++	u32 length:24;
++	u8 code;
++	u16 status;
++	u8 type;
++	u8 chid;
++};
++
++struct __packed gpi_imed_data_event {
++	u8 data_bytes[8];
++	u8 length:4;
++	u8 resvd:4;
++	u16 tre_index;
++	u8 code;
++	u16 status;
++	u8 type;
++	u8 chid;
++};
++
++union __packed gpi_event {
++	struct gpi_xfer_compl_event xfer_compl;
++	struct gpi_imed_data_event imed_data;
++	u32 dword[4];
++};
++
++struct gpi_ring {
++	void *base;
++	phys_addr_t phys_addr;
++	u32 len;
++	u32 el_size;
++	u32 wp_off;
++	u32 rp_off;
++};
++
++struct qcom_gpi_dma_priv {
++	phys_addr_t regs;
++	phys_addr_t ee_base;
++	u32 max_gpii;
++	u32 gpii_mask;
++	u32 used_mask;
++};
++
++struct geni_gpi_state {
++	struct udevice *dma_dev;
++	phys_addr_t ee_base;
++	u32 gpii_id;
++	u32 seid;
++	u32 protocol;
++	struct gpi_ring ev_ring;
++	struct gpi_ring ch_ring[2];
++};
++
++struct geni_spi_priv {
++	fdt_addr_t wrapper;
++	phys_addr_t base;
++	struct clk se_clk;
++	ulong sclk_hz;
++	uint speed_hz;
++	u32 clk_div;
++	uint mode;
++	u32 tx_fifo_depth;
++	u32 fifo_width_bits;
++	u32 tx_wm;
++	u32 fw_rev;
++	u32 oversampling;
++	u8 last_cs;
++	bool cs_asserted;
++	bool fifo_disabled;
++	bool gpi_mode;
++	bool clocks_enabled;
++	bool broken;
++	struct geni_gpi_state gpi;
++};
++
++/* [Cache & Ring Helpers] */
++static void geni_dma_flush(void *addr, size_t len)
++{
++	unsigned long start = (unsigned long)addr & ~(unsigned long)(ARCH_DMA_MINALIGN - 1);
++	unsigned long stop = ALIGN((unsigned long)addr + len, ARCH_DMA_MINALIGN);
++
++	flush_dcache_range(start, stop);
++}
++
++static void geni_dma_invalidate(void *addr, size_t len)
++{
++	unsigned long start = (unsigned long)addr & ~(unsigned long)(ARCH_DMA_MINALIGN - 1);
++	unsigned long stop = ALIGN((unsigned long)addr + len, ARCH_DMA_MINALIGN);
++
++	invalidate_dcache_range(start, stop);
++}
++
++static int gpi_ring_alloc(struct gpi_ring *ring, u32 elements, u32 el_size)
++{
++	u32 len = elements * el_size;
++	size_t align;
++
++	if (!len || (len & (len - 1)))
++		return -EINVAL;
++
++	align = max_t(size_t, len, ARCH_DMA_MINALIGN);
++	ring->base = memalign(align, len);
++	if (!ring->base)
++		return -ENOMEM;
++
++	ring->phys_addr = map_to_sysmem(ring->base);
++	if (ring->phys_addr & (len - 1)) {
++		free(ring->base);
++		memset(ring, 0, sizeof(*ring));
++		return -EINVAL;
++	}
++
++	memset(ring->base, 0, len);
++	geni_dma_flush(ring->base, len);
++	ring->len = len;
++	ring->el_size = el_size;
++	ring->wp_off = 0;
++	ring->rp_off = 0;
++	return 0;
++}
++
++static void gpi_ring_free(struct gpi_ring *ring)
++{
++	if (ring->base)
++		free(ring->base);
++	memset(ring, 0, sizeof(*ring));
++}
++
++/* [GPI Control Helpers] */
++static void gpi_clear_err_irqs(struct geni_gpi_state *gpi, u32 type)
++{
++	u32 n = gpi->gpii_id;
++
++	if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB) {
++		u32 stts = readl(gpi->ee_base + GPII_n_CNTXT_GLOB_IRQ_STTS_OFFS(n));
++		u32 elog = readl(gpi->ee_base + GPII_n_ERROR_LOG_OFFS(n));
++
++		log_err("geni-spi: GPII%u GLOB IRQ stts=%#010x err_log=%#010x\n",
++			n, stts, elog);
++		writel(stts, gpi->ee_base + GPII_n_CNTXT_GLOB_IRQ_CLR_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_ERROR_LOG_OFFS(n));
++	}
++
++	if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL) {
++		u32 stts = readl(gpi->ee_base + GPII_n_CNTXT_GPII_IRQ_STTS_OFFS(n));
++
++		log_err("geni-spi: GPII%u GENERAL IRQ stts=%#010x\n", n, stts);
++		writel(stts, gpi->ee_base + GPII_n_CNTXT_GPII_IRQ_CLR_OFFS(n));
++	}
++}
++
++static void gpi_config_interrupts(struct geni_gpi_state *gpi, bool enable)
++{
++	u32 n = gpi->gpii_id;
++	const u32 type_mask = GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL |
++			      GPII_n_CNTXT_TYPE_IRQ_MSK_IEOB |
++			      GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB |
++			      GPII_n_CNTXT_TYPE_IRQ_MSK_EV_CTRL |
++			      GPII_n_CNTXT_TYPE_IRQ_MSK_CH_CTRL;
++
++	/* Clear any stale pending interrupts before changing masks. */
++	writel(0xffffffff, gpi->ee_base + GPII_n_CNTXT_SRC_CH_IRQ_CLR_OFFS(n));
++	writel(0xffffffff, gpi->ee_base + GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS(n));
++	writel(0xffffffff, gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_CLR_OFFS(n));
++	writel(0xffffffff, gpi->ee_base + GPII_n_CNTXT_GLOB_IRQ_CLR_OFFS(n));
++	writel(0xffffffff, gpi->ee_base + GPII_n_CNTXT_GPII_IRQ_CLR_OFFS(n));
++	writel(0, gpi->ee_base + GPII_n_ERROR_LOG_OFFS(n));
++
++	if (enable) {
++		writel(type_mask, gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_MSK_OFFS(n));
++		writel(GPII_n_CNTXT_SRC_IEOB_IRQ_MSK_BMSK,
++		       gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_MSK_OFFS(n));
++		writel(GPII_n_CNTXT_SRC_CH_IRQ_MSK_BMSK,
++		       gpi->ee_base + GPII_n_CNTXT_SRC_CH_IRQ_MSK_OFFS(n));
++		writel(GPII_n_CNTXT_SRC_EV_CH_IRQ_MSK_BMSK,
++		       gpi->ee_base + GPII_n_CNTXT_SRC_EV_CH_IRQ_MSK_OFFS(n));
++		writel(GPII_n_CNTXT_GPII_IRQ_EN_BMSK,
++		       gpi->ee_base + GPII_n_CNTXT_GLOB_IRQ_EN_OFFS(n));
++		writel(GPII_n_CNTXT_GPII_IRQ_EN_BMSK,
++		       gpi->ee_base + GPII_n_CNTXT_GPII_IRQ_EN_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_MSI_BASE_LSB_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_MSI_BASE_MSB_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_SCRATCH_0_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_SCRATCH_1_OFFS(n));
++		writel(1, gpi->ee_base + GPII_n_CNTXT_INTSET_OFFS(n));
++	} else {
++		writel(0, gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_MSK_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_MSK_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_SRC_CH_IRQ_MSK_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_SRC_EV_CH_IRQ_MSK_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_GLOB_IRQ_EN_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_GPII_IRQ_EN_OFFS(n));
++		writel(0, gpi->ee_base + GPII_n_CNTXT_INTSET_OFFS(n));
++	}
++	mb();
++}
++
++static void gpi_send_ev_cmd(struct geni_gpi_state *gpi, u32 opcode,
++			    u32 expected_state)
++{
++	u32 n = gpi->gpii_id;
++	phys_addr_t ev_cntxt = gpi->ee_base + GPII_n_EV_CH_k_CNTXT_0_OFFS(n, 0);
++	ulong start;
++
++	writel(GPII_n_EV_CMD(opcode, 0), gpi->ee_base + GPII_n_EV_CH_CMD_OFFS(n));
++
++	start = get_timer(0);
++	while (get_timer(start) < GPI_CMD_TIMEOUT_MS) {
++		u32 type = readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n));
++
++		if (type & (GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB |
++			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL)) {
++			gpi_clear_err_irqs(gpi, type);
++			break;
++		}
++
++		if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_EV_CTRL) {
++			u32 ev_irq = readl(gpi->ee_base + GPII_n_CNTXT_SRC_EV_CH_IRQ_OFFS(n));
++			u32 state;
++
++			writel(ev_irq, gpi->ee_base + GPII_n_CNTXT_SRC_EV_CH_IRQ_CLR_OFFS(n));
++			if (!(ev_irq & BIT(0)))
++				continue;
++			state = FIELD_GET(GPII_n_EV_k_CNTXT_0_CHSTATE,
++					  readl(ev_cntxt + CNTXT_0_CONFIG));
++			/* Linux gpi.c uses the DE_ALLOC IRQ; CNTXT0 may keep its state. */
++			if (opcode == GPII_n_EV_CH_CMD_DE_ALLOC || state == expected_state)
++				return;
++			break;
++		}
++		udelay(5);
++	}
++
++	log_err("geni-spi: GPII%u EV cmd %#x unconfirmed (TYPE_IRQ=%#010x EV_CNTXT0=%#010x)\n",
++		n, opcode,
++		readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n)),
++		readl(ev_cntxt + CNTXT_0_CONFIG));
++	/* A late command can still leave hardware referencing our DMA memory. */
++	hang();
++}
++
++static void gpi_send_ch_cmd(struct geni_gpi_state *gpi, u32 chid, u32 opcode,
++			    u32 expected_state)
++{
++	u32 n = gpi->gpii_id;
++	phys_addr_t ch_cntxt = gpi->ee_base + GPII_n_CH_k_CNTXT_0_OFFS(n, chid);
++	ulong start;
++
++	writel(GPII_n_CH_CMD(opcode, chid), gpi->ee_base + GPII_n_CH_CMD_OFFS(n));
++
++	start = get_timer(0);
++	while (get_timer(start) < GPI_CMD_TIMEOUT_MS) {
++		u32 type = readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n));
++
++		if (type & (GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB |
++			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL)) {
++			gpi_clear_err_irqs(gpi, type);
++			break;
++		}
++
++		if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_CH_CTRL) {
++			u32 ch_irq = readl(gpi->ee_base + GPII_n_CNTXT_SRC_GPII_CH_IRQ_OFFS(n));
++			u32 state;
++
++			writel(ch_irq, gpi->ee_base + GPII_n_CNTXT_SRC_CH_IRQ_CLR_OFFS(n));
++			if (!(ch_irq & BIT(chid)))
++				continue;
++
++			state = FIELD_GET(GPII_n_CH_k_CNTXT_0_CHSTATE,
++					  readl(ch_cntxt + CNTXT_0_CONFIG));
++			if (opcode == GPII_n_CH_CMD_STOP &&
++			    state == CH_STATE_STOP_IN_PROC)
++				continue;
++			if (opcode == GPII_n_CH_CMD_DE_ALLOC || state == expected_state)
++				return;
++			break;
++		}
++		udelay(5);
++	}
++
++	log_err("geni-spi: GPII%u CH%u cmd %#x unconfirmed (TYPE_IRQ=%#010x CH_CNTXT0=%#010x)\n",
++		n, chid, opcode,
++		readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n)),
++		readl(ch_cntxt + CNTXT_0_CONFIG));
++	/* EFI can give the OS these heap pages, even if we retain them here. */
++	hang();
++}
++
++static void gpi_program_ev_context(struct geni_gpi_state *gpi)
++{
++	u32 n = gpi->gpii_id;
++	struct gpi_ring *ring = &gpi->ev_ring;
++	phys_addr_t base = gpi->ee_base + GPII_n_EV_CH_k_CNTXT_0_OFFS(n, 0);
++	phys_addr_t db = gpi->ee_base + GPII_n_EV_CH_k_DOORBELL_0_OFFS(n, 0);
++
++	writel(GPII_n_EV_k_CNTXT_0(ring->el_size, GPI_INTTYPE_IRQ, GPI_CHTYPE_GPI_EV),
++	       base + CNTXT_0_CONFIG);
++	writel(ring->len, base + CNTXT_1_R_LENGTH);
++	writel(lower_32_bits(ring->phys_addr), base + CNTXT_2_RING_BASE_LSB);
++	writel(upper_32_bits(ring->phys_addr), base + CNTXT_3_RING_BASE_MSB);
++	writel(upper_32_bits(ring->phys_addr), db + 4);
++	writel(0, base + CNTXT_8_RING_INT_MOD);
++	writel(0, base + CNTXT_10_RING_MSI_LSB);
++	writel(0, base + CNTXT_11_RING_MSI_MSB);
++	writel(0, base + CNTXT_12_RING_RP_UPDATE_LSB);
++	writel(0, base + CNTXT_13_RING_RP_UPDATE_MSB);
++
++	ring->rp_off = 0;
++	ring->wp_off = ring->len - ring->el_size;
++	mb();
++
++	writel(lower_32_bits(ring->phys_addr + ring->wp_off), db);
++}
++
++static void gpi_program_ch_context(struct geni_gpi_state *gpi, u32 chid)
++{
++	u32 n = gpi->gpii_id;
++	u32 dir = (chid == GPI_TX_CHAN) ? GPI_CHTYPE_DIR_OUT : GPI_CHTYPE_DIR_IN;
++	u32 pair_chid = !chid;
++	struct gpi_ring *ring = &gpi->ch_ring[chid];
++	phys_addr_t base = gpi->ee_base + GPII_n_CH_k_CNTXT_0_OFFS(n, chid);
++	phys_addr_t db = gpi->ee_base + GPII_n_CH_k_DOORBELL_0_OFFS(n, chid);
++
++	ring->rp_off = 0;
++	ring->wp_off = 0;
++
++	writel(GPII_n_CH_k_CNTXT_0(ring->el_size, 0, dir, GPI_CHTYPE_PROTO_GPI),
++	       base + CNTXT_0_CONFIG);
++	writel(ring->len, base + CNTXT_1_R_LENGTH);
++	writel(lower_32_bits(ring->phys_addr), base + CNTXT_2_RING_BASE_LSB);
++	writel(upper_32_bits(ring->phys_addr), base + CNTXT_3_RING_BASE_MSB);
++	writel(upper_32_bits(ring->phys_addr), db + 4);
++	writel(GPII_n_CH_k_SCRATCH_0(pair_chid, gpi->protocol, gpi->seid),
++	       gpi->ee_base + GPII_n_CH_k_SCRATCH_0_OFFS(n, chid));
++	writel(0, gpi->ee_base + GPII_n_CH_k_SCRATCH_1_OFFS(n, chid));
++	writel(0, gpi->ee_base + GPII_n_CH_k_SCRATCH_2_OFFS(n, chid));
++	writel(0, gpi->ee_base + GPII_n_CH_k_SCRATCH_3_OFFS(n, chid));
++	writel(1, gpi->ee_base + GPII_n_CH_k_QOS_OFFS(n, chid));
++	mb();
++}
++
++static void geni_gpi_teardown(struct geni_spi_priv *priv)
++{
++	struct geni_gpi_state *gpi = &priv->gpi;
++	struct qcom_gpi_dma_priv *dpriv;
++	int chid;
++
++	if (!gpi->ee_base)
++		return;
++
++	/* Hardware commands either complete or stop execution before we get here. */
++	if (priv->gpi_mode) {
++		/* SPI uses paired channels. Stop both before resetting either. */
++		for (chid = 0; chid < 2; chid++)
++			gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_STOP,
++					CH_STATE_STOPPED);
++		for (chid = 0; chid < 2; chid++)
++			gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_RESET,
++					CH_STATE_ALLOCATED);
++		for (chid = 0; chid < 2; chid++)
++			gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_DE_ALLOC,
++					CH_STATE_NOT_ALLOCATED);
++		gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_DE_ALLOC, EV_STATE_NOT_ALLOCATED);
++		gpi_config_interrupts(gpi, false);
++	}
++
++	/* All command acknowledgements precede memory and instance release. */
++	for (chid = 0; chid < 2; chid++)
++		gpi_ring_free(&gpi->ch_ring[chid]);
++	gpi_ring_free(&gpi->ev_ring);
++	dpriv = dev_get_priv(gpi->dma_dev);
++	dpriv->used_mask &= ~BIT(gpi->gpii_id);
++	memset(gpi, 0, sizeof(*gpi));
++	priv->gpi_mode = false;
++	priv->cs_asserted = false;
++}
++
++static int geni_gpi_init(struct udevice *dev, struct geni_spi_priv *priv)
++{
++	struct ofnode_phandle_args args;
++	struct qcom_gpi_dma_priv *dpriv;
++	struct geni_gpi_state *gpi = &priv->gpi;
++	u32 avail_mask, gpii_id;
++	int chid, ret;
++
++	ret = ofnode_parse_phandle_with_args(dev_ofnode(dev), "dmas",
++					     "#dma-cells", 0, 0, &args);
++	if (ret || args.args_count < 3) {
++		dev_err(dev, "Missing valid dmas property for GPI DMA (%d)\n", ret);
++		return ret ? ret : -EINVAL;
++	}
++
++	ret = uclass_get_device_by_ofnode(UCLASS_MISC, args.node, &gpi->dma_dev);
++	if (ret) {
++		dev_err(dev, "Failed to probe GPI DMA controller (%d)\n", ret);
++		return ret;
++	}
++
++	dpriv = dev_get_priv(gpi->dma_dev);
++	if (!dpriv || !dpriv->ee_base || !dpriv->gpii_mask)
++		return -ENXIO;
++
++	avail_mask = dpriv->gpii_mask & ~dpriv->used_mask;
++	if (!avail_mask) {
++		dev_err(dev, "No free GPII instance in mask %#x\n", dpriv->gpii_mask);
++		return -EBUSY;
++	}
++
++	gpii_id = ffs(avail_mask) - 1;
++	if (gpii_id >= dpriv->max_gpii)
++		return -EINVAL;
++
++	dpriv->used_mask |= BIT(gpii_id);
++	gpi->ee_base = dpriv->ee_base;
++	gpi->gpii_id = gpii_id;
++	gpi->seid = args.args[1];
++	gpi->protocol = args.args[2];
++
++	ret = gpi_ring_alloc(&gpi->ev_ring, GPI_EV_RING_ELS, sizeof(union gpi_event));
++	if (ret)
++		goto err_teardown;
++
++	for (chid = 0; chid < 2; chid++) {
++		ret = gpi_ring_alloc(&gpi->ch_ring[chid], GPI_CH_RING_ELS,
++				     sizeof(struct gpi_tre));
++		if (ret)
++			goto err_teardown;
++	}
++
++	gpi_config_interrupts(gpi, true);
++
++	/* Allocate and configure Event Ring (ER 0). */
++	gpi_send_ev_cmd(gpi, GPII_n_EV_CH_CMD_ALLOCATE, EV_STATE_ALLOCATED);
++	gpi_program_ev_context(gpi);
++
++	/* Allocate and configure TX (CH 0) and RX (CH 1) rings. */
++	for (chid = 0; chid < 2; chid++) {
++		gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_ALLOCATE, CH_STATE_ALLOCATED);
++		gpi_program_ch_context(gpi, chid);
++	}
++
++	/* Start TX (CH 0) and RX (CH 1) channels. */
++	for (chid = 0; chid < 2; chid++)
++		gpi_send_ch_cmd(gpi, chid, GPII_n_CH_CMD_START, CH_STATE_STARTED);
++
++	priv->gpi_mode = true;
++	return 0;
++
++err_teardown:
++	geni_gpi_teardown(priv);
++	return ret;
++}
++
++static void gpi_ring_push_tre(struct gpi_ring *ring, const struct gpi_tre *tre)
++{
++	struct gpi_tre *slot = (struct gpi_tre *)((u8 *)ring->base + ring->wp_off);
++
++	memcpy(slot, tre, sizeof(*tre));
++	ring->wp_off = (ring->wp_off + ring->el_size) & (ring->len - 1);
++}
++
++static int geni_spi_gpi_xfer(struct udevice *bus, struct geni_spi_priv *priv,
++			     unsigned int len, const void *dout, void *din,
++			     unsigned long flags)
++{
++	struct geni_gpi_state *gpi = &priv->gpi;
++	u32 n = gpi->gpii_id;
++	bool need_rx = (din != NULL);
++	u32 cmd = need_rx ? GPI_SPI_CMD_DUPLEX : GPI_SPI_CMD_TX;
++	bool frag = !(flags & SPI_XFER_END);
++	u8 *tx_bounce = NULL;
++	u8 *rx_bounce = NULL;
++	struct gpi_tre tre;
++	phys_addr_t ev_rp_reg = gpi->ee_base + GPII_n_EV_CH_k_CNTXT_0_OFFS(n, 0) +
++				CNTXT_4_RING_RP_LSB;
++	phys_addr_t ev_db_reg = gpi->ee_base + GPII_n_EV_CH_k_DOORBELL_0_OFFS(n, 0);
++	phys_addr_t tx_db_reg = gpi->ee_base + GPII_n_CH_k_DOORBELL_0_OFFS(n, GPI_TX_CHAN);
++	phys_addr_t rx_db_reg = gpi->ee_base + GPII_n_CH_k_DOORBELL_0_OFFS(n, GPI_RX_CHAN);
++	u32 pending = BIT(GPI_TX_CHAN) | (need_rx ? BIT(GPI_RX_CHAN) : 0);
++	int xfer_err = 0;
++	ulong start, timeout_ms;
++	uint eff_hz = priv->speed_hz ? priv->speed_hz : 1000000U;
++
++	timeout_ms = ((ulong)len * 8000UL) / eff_hz;
++	timeout_ms = max_t(ulong, GENI_SPI_TIMEOUT_MS, timeout_ms * 4UL + 200UL);
++
++	if (need_rx) {
++		size_t rx_alloc = ALIGN(len, ARCH_DMA_MINALIGN);
++
++		rx_bounce = memalign(ARCH_DMA_MINALIGN, rx_alloc);
++		if (!rx_bounce)
++			return -ENOMEM;
++		memset(rx_bounce, 0, rx_alloc);
++		geni_dma_flush(rx_bounce, rx_alloc);
++	}
++
++	if (len > 8) {
++		size_t tx_alloc = ALIGN(len, ARCH_DMA_MINALIGN);
++
++		tx_bounce = memalign(ARCH_DMA_MINALIGN, tx_alloc);
++		if (!tx_bounce) {
++			free(rx_bounce);
++			return -ENOMEM;
++		}
++		if (dout)
++			memcpy(tx_bounce, dout, len);
++		else
++			memset(tx_bounce, 0, len);
++		geni_dma_flush(tx_bounce, tx_alloc);
++	}
++
++	/* Submit RX DMA TRE first for full-duplex transfers (matching Linux). */
++	if (need_rx) {
++		phys_addr_t rx_phys = map_to_sysmem(rx_bounce);
++
++		memset(&tre, 0, sizeof(tre));
++		tre.dword[0] = lower_32_bits(rx_phys);
++		tre.dword[1] = upper_32_bits(rx_phys);
++		tre.dword[2] = FIELD_PREP(TRE_DMA_LEN, len);
++		tre.dword[3] = FIELD_PREP(TRE_FLAGS_TYPE, TRE_TYPE_DMA);
++		gpi_ring_push_tre(&gpi->ch_ring[GPI_RX_CHAN], &tre);
++		geni_dma_flush(gpi->ch_ring[GPI_RX_CHAN].base,
++			       gpi->ch_ring[GPI_RX_CHAN].len);
++		mb();
++		writel(lower_32_bits(gpi->ch_ring[GPI_RX_CHAN].phys_addr +
++				     gpi->ch_ring[GPI_RX_CHAN].wp_off),
++		       rx_db_reg);
++	}
++
++	/* TX TRE 0: CONFIG0 (clock divider, mode, 8-bit word length, packing). */
++	memset(&tre, 0, sizeof(tre));
++	tre.dword[0] = FIELD_PREP(TRE_SPI_C0_WORD_SZ, 8 - MIN_WORD_LEN) |
++		       FIELD_PREP(TRE_SPI_C0_LOOPBACK, !!(priv->mode & SPI_LOOP)) |
++		       FIELD_PREP(TRE_SPI_C0_CPOL, !!(priv->mode & SPI_CPOL)) |
++		       FIELD_PREP(TRE_SPI_C0_CPHA, !!(priv->mode & SPI_CPHA)) |
++		       FIELD_PREP(TRE_SPI_C0_TX_PACK, 1) |
++		       FIELD_PREP(TRE_SPI_C0_RX_PACK, 1);
++	tre.dword[1] = 0;
++	tre.dword[2] = FIELD_PREP(TRE_C0_CLK_DIV, priv->clk_div ? priv->clk_div : 1) |
++		       FIELD_PREP(TRE_C0_CLK_SRC, 0);
++	tre.dword[3] = FIELD_PREP(TRE_FLAGS_TYPE, TRE_TYPE_CONFIG0) |
++		       FIELD_PREP(TRE_FLAGS_CHAIN, 1);
++	gpi_ring_push_tre(&gpi->ch_ring[GPI_TX_CHAN], &tre);
++
++	/* TX TRE 1: GO (command, CS, fragmentation). */
++	memset(&tre, 0, sizeof(tre));
++	tre.dword[0] = FIELD_PREP(TRE_SPI_GO_FRAG, frag ? 1 : 0) |
++		       FIELD_PREP(TRE_SPI_GO_CS, priv->last_cs) |
++		       FIELD_PREP(TRE_SPI_GO_CMD, cmd);
++	tre.dword[1] = 0;
++	tre.dword[2] = FIELD_PREP(TRE_RX_LEN, 0);
++	tre.dword[3] = FIELD_PREP(TRE_FLAGS_TYPE, TRE_TYPE_GO) |
++		       FIELD_PREP(TRE_FLAGS_CHAIN, 1);
++	if (cmd == GPI_SPI_CMD_DUPLEX)
++		tre.dword[3] |= FIELD_PREP(TRE_FLAGS_LINK, 1);
++	gpi_ring_push_tre(&gpi->ch_ring[GPI_TX_CHAN], &tre);
++
++	/* TX TRE 2: IMMEDIATE_DMA (<= 8 bytes) or DMA (> 8 bytes). */
++	memset(&tre, 0, sizeof(tre));
++	if (len <= 8) {
++		if (dout)
++			memcpy(&tre.dword[0], dout, len);
++		tre.dword[2] = FIELD_PREP(TRE_DMA_IMMEDIATE_LEN, len);
++		tre.dword[3] = FIELD_PREP(TRE_FLAGS_TYPE, TRE_TYPE_IMMEDIATE_DMA) |
++			       FIELD_PREP(TRE_FLAGS_IEOT, 1);
++	} else {
++		phys_addr_t tx_phys = map_to_sysmem(tx_bounce);
++
++		tre.dword[0] = lower_32_bits(tx_phys);
++		tre.dword[1] = upper_32_bits(tx_phys);
++		tre.dword[2] = FIELD_PREP(TRE_DMA_LEN, len);
++		tre.dword[3] = FIELD_PREP(TRE_FLAGS_TYPE, TRE_TYPE_DMA) |
++			       FIELD_PREP(TRE_FLAGS_IEOT, 1);
++	}
++	gpi_ring_push_tre(&gpi->ch_ring[GPI_TX_CHAN], &tre);
++
++	geni_dma_flush(gpi->ch_ring[GPI_TX_CHAN].base,
++		       gpi->ch_ring[GPI_TX_CHAN].len);
++	mb();
++	writel(lower_32_bits(gpi->ch_ring[GPI_TX_CHAN].phys_addr +
++			     gpi->ch_ring[GPI_TX_CHAN].wp_off),
++	       tx_db_reg);
++
++	/* Poll GPII Event Ring for TX (and RX if duplex) completion. */
++	start = get_timer(0);
++	while (get_timer(start) < timeout_ms) {
++		u32 type = readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n));
++		u32 hw_rp_off;
++		bool recycled = false;
++
++		if (type & (GPII_n_CNTXT_TYPE_IRQ_MSK_GLOB |
++			    GPII_n_CNTXT_TYPE_IRQ_MSK_GENERAL)) {
++			gpi_clear_err_irqs(gpi, type);
++			xfer_err = -EIO;
++			break;
++		}
++
++		if (type & GPII_n_CNTXT_TYPE_IRQ_MSK_IEOB)
++			writel(BIT(0), gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_CLR_OFFS(n));
++
++		hw_rp_off = readl(ev_rp_reg) - lower_32_bits(gpi->ev_ring.phys_addr);
++		if (hw_rp_off >= gpi->ev_ring.len || hw_rp_off % gpi->ev_ring.el_size) {
++			xfer_err = -EIO;
++			break;
++		}
++		while (gpi->ev_ring.rp_off != hw_rp_off) {
++			union gpi_event *ev = (union gpi_event *)((u8 *)gpi->ev_ring.base +
++								  gpi->ev_ring.rp_off);
++			u8 ev_type, chid;
++
++			geni_dma_invalidate(ev, sizeof(*ev));
++			ev_type = ev->xfer_compl.type;
++			chid = ev->xfer_compl.chid;
++
++			if (ev_type == XFER_COMPLETE_EV_TYPE || ev_type == IMMEDIATE_DATA_EV_TYPE) {
++				struct gpi_ring *ch;
++				u32 last_tre;
++				u8 code;
++				bool matches;
++
++				if (chid >= 2 || !(pending & BIT(chid))) {
++					xfer_err = -EIO;
++					break;
++				}
++				ch = &gpi->ch_ring[chid];
++				last_tre = (ch->wp_off - ch->el_size) & (ch->len - 1);
++				if (ev_type == XFER_COMPLETE_EV_TYPE) {
++					matches = ev->xfer_compl.ptr == ch->phys_addr + last_tre;
++					code = ev->xfer_compl.code;
++				} else {
++					matches = chid == GPI_TX_CHAN && len <= 8 &&
++						  ev->imed_data.tre_index == last_tre / ch->el_size;
++					code = ev->imed_data.code;
++				}
++				if (!matches || (code != MSM_GPI_TCE_SUCCESS && code != MSM_GPI_TCE_EOT)) {
++					xfer_err = -EIO;
++					break;
++				}
++				pending &= ~BIT(chid);
++			}
++
++			gpi->ev_ring.rp_off = (gpi->ev_ring.rp_off + gpi->ev_ring.el_size) &
++					      (gpi->ev_ring.len - 1);
++			gpi->ev_ring.wp_off = (gpi->ev_ring.wp_off + gpi->ev_ring.el_size) &
++					      (gpi->ev_ring.len - 1);
++			recycled = true;
++		}
++
++		if (xfer_err)
++			break;
++		if (recycled) {
++			writel(lower_32_bits(gpi->ev_ring.phys_addr + gpi->ev_ring.wp_off),
++			       ev_db_reg);
++			writel(BIT(0), gpi->ee_base + GPII_n_CNTXT_SRC_IEOB_IRQ_CLR_OFFS(n));
++		}
++
++		if (!pending)
++			break;
++
++		udelay(1);
++	}
++
++	if (xfer_err || pending) {
++		if (!xfer_err)
++			xfer_err = -ETIMEDOUT;
++		dev_err(bus, "GPI SPI failed (err=%d len=%u pending=%#x TYPE_IRQ=%#010x ERR=%#010x)\n",
++			xfer_err, len, pending,
++			readl(gpi->ee_base + GPII_n_CNTXT_TYPE_IRQ_OFFS(n)),
++			readl(gpi->ee_base + GPII_n_ERROR_LOG_OFFS(n)));
++		geni_gpi_teardown(priv);
++		priv->broken = true;
++	} else {
++		if (need_rx) {
++			geni_dma_invalidate(rx_bounce, ALIGN(len, ARCH_DMA_MINALIGN));
++			memcpy(din, rx_bounce, len);
++		}
++		priv->cs_asserted = frag;
++	}
++	free(tx_bounce);
++	free(rx_bounce);
++	return xfer_err;
++}
++
++/* [FIFO Helpers] */
++static void geni_spi_setup_m_cmd(struct geni_spi_priv *priv, u32 cmd, u32 params)
++{
++	u32 m_cmd = (cmd << M_OPCODE_SHFT) | (params & M_PARAMS_MSK);
++
++	writel(m_cmd, priv->base + SE_GENI_M_CMD0);
++}
++
++static void geni_spi_config_packing(struct geni_spi_priv *priv, int bpw,
++				    int pack_words, bool msb_to_lsb)
++{
++	u32 cfg0, cfg1, cfg[NUM_PACKING_VECTORS] = { 0 };
++	int len;
++	int temp_bpw = bpw;
++	int idx_start = msb_to_lsb ? bpw - 1 : 0;
++	int idx = idx_start;
++	int idx_delta = msb_to_lsb ? -BITS_PER_BYTE : BITS_PER_BYTE;
++	int ceil_bpw = ALIGN(bpw, BITS_PER_BYTE);
++	int iter = (ceil_bpw * pack_words) / BITS_PER_BYTE;
++	int i;
++
++	if (iter <= 0 || iter > NUM_PACKING_VECTORS)
++		return;
++
++	for (i = 0; i < iter; i++) {
++		len = min_t(int, temp_bpw, BITS_PER_BYTE) - 1;
++		cfg[i] = idx << PACKING_START_SHIFT;
++		cfg[i] |= (u32)msb_to_lsb << PACKING_DIR_SHIFT;
++		cfg[i] |= len << PACKING_LEN_SHIFT;
++
++		if (temp_bpw <= BITS_PER_BYTE) {
++			idx = ((i + 1) * BITS_PER_BYTE) + idx_start;
++			temp_bpw = bpw;
++		} else {
++			idx += idx_delta;
++			temp_bpw -= BITS_PER_BYTE;
++		}
++	}
++
++	cfg[iter - 1] |= PACKING_STOP_BIT;
++	cfg0 = cfg[0] | (cfg[1] << PACKING_VECTOR_SHIFT);
++	cfg1 = cfg[2] | (cfg[3] << PACKING_VECTOR_SHIFT);
++
++	writel(cfg0, priv->base + SE_GENI_TX_PACKING_CFG0);
++	writel(cfg1, priv->base + SE_GENI_TX_PACKING_CFG1);
++	writel(cfg0, priv->base + SE_GENI_RX_PACKING_CFG0);
++	writel(cfg1, priv->base + SE_GENI_RX_PACKING_CFG1);
++
++	if (pack_words || bpw == 32)
++		writel(bpw / 16, priv->base + SE_GENI_BYTE_GRAN);
++}
++
++static void geni_spi_setup_word_len(struct geni_spi_priv *priv, uint mode,
++				    unsigned int bits_per_word)
++{
++	bool msb_first = !(mode & SPI_LSB_FIRST);
++	unsigned int pack_words;
++	u32 word_len;
++
++	if (!(priv->fifo_width_bits % bits_per_word))
++		pack_words = priv->fifo_width_bits / bits_per_word;
++	else
++		pack_words = 1;
++
++	geni_spi_config_packing(priv, bits_per_word, pack_words, msb_first);
++	word_len = (bits_per_word - MIN_WORD_LEN) & WORD_LEN_MSK;
++	writel(word_len, priv->base + SE_SPI_WORD_LEN);
++}
++
++static void geni_spi_drain_rx_fifo(struct geni_spi_priv *priv)
++{
++	u32 wc;
++	unsigned int limit = priv->tx_fifo_depth ? priv->tx_fifo_depth * 2 : 64;
++
++	while (limit--) {
++		wc = readl(priv->base + SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK;
++		if (!wc)
++			break;
++		(void)readl(priv->base + SE_GENI_RX_FIFOn);
++	}
++}
++
++static void geni_spi_abort_cmd(struct geni_spi_priv *priv)
++{
++	ulong start;
++	u32 status;
++
++	writel(0, priv->base + SE_GENI_TX_WATERMARK_REG);
++
++	if (!(readl(priv->base + SE_GENI_STATUS) & M_GENI_CMD_ACTIVE))
++		goto cleanup;
++
++	writel(M_GENI_CMD_CANCEL, priv->base + SE_GENI_M_CMD_CTRL_REG);
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_ABORT_TIMEOUT_MS) {
++		status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++		if (status & M_CMD_CANCEL_EN) {
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++			goto cleanup;
++		}
++		udelay(10);
++	}
++
++	writel(M_GENI_CMD_ABORT, priv->base + SE_GENI_M_CMD_CTRL_REG);
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_ABORT_TIMEOUT_MS) {
++		status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++		if (status & M_CMD_ABORT_EN) {
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++			goto cleanup;
++		}
++		udelay(10);
++	}
++
++	priv->broken = true;
++	log_err("geni-spi: CANCEL and ABORT both timed out; marking SE broken\n");
++
++cleanup:
++	geni_spi_drain_rx_fifo(priv);
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	priv->cs_asserted = false;
++}
++
++static int geni_spi_cs_deassert(struct geni_spi_priv *priv)
++{
++	ulong start;
++
++	if (!priv->cs_asserted)
++		return 0;
++
++	if (priv->gpi_mode) {
++		priv->cs_asserted = false;
++		return 0;
++	}
++
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	geni_spi_setup_m_cmd(priv, SPI_CS_DEASSERT, 0);
++
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_ABORT_TIMEOUT_MS) {
++		u32 status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++
++		if (status)
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++		if (status & M_CMD_DONE_EN) {
++			priv->cs_asserted = false;
++			return 0;
++		}
++		if (status & GENI_SPI_M_ERR_MASK)
++			break;
++		udelay(1);
++	}
++
++	geni_spi_abort_cmd(priv);
++	return -ETIMEDOUT;
++}
++
++static void geni_spi_se_init_common(struct geni_spi_priv *priv)
++{
++	u32 val;
++
++	writel(0, priv->base + SE_GSI_EVENT_EN);
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_GENI_S_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_DMA_TX_IRQ_CLR);
++	writel(0xffffffff, priv->base + SE_DMA_RX_IRQ_CLR);
++
++	val = readl(priv->base + GENI_CGC_CTRL);
++	val |= DEFAULT_CGC_EN;
++	writel(val, priv->base + GENI_CGC_CTRL);
++
++	val = readl(priv->base + SE_DMA_GENERAL_CFG);
++	val |= AHB_SEC_SLV_CLK_CGC_ON | DMA_AHB_SLV_CFG_ON;
++	val |= DMA_TX_CLK_CGC_ON | DMA_RX_CLK_CGC_ON;
++	writel(val, priv->base + SE_DMA_GENERAL_CFG);
++
++	writel(DEFAULT_IO_OUTPUT_CTRL_MSK, priv->base + GENI_OUTPUT_CTRL);
++	writel(FORCE_DEFAULT, priv->base + GENI_FORCE_DEFAULT_REG);
++
++	writel(priv->tx_fifo_depth - 3, priv->base + SE_GENI_RX_WATERMARK_REG);
++	writel(priv->tx_fifo_depth - 2, priv->base + SE_GENI_RX_RFR_WATERMARK_REG);
++}
++
++static void geni_spi_se_init_fifo(struct geni_spi_priv *priv)
++{
++	u32 val;
++
++	geni_spi_abort_cmd(priv);
++	geni_spi_se_init_common(priv);
++
++	val = readl(priv->base + SE_IRQ_EN);
++	val |= GENI_M_IRQ_EN | GENI_S_IRQ_EN | DMA_TX_IRQ_EN | DMA_RX_IRQ_EN;
++	writel(val, priv->base + SE_IRQ_EN);
++
++	val = readl(priv->base + SE_GENI_DMA_MODE_EN);
++	val &= ~GENI_DMA_MODE_EN;
++	writel(val, priv->base + SE_GENI_DMA_MODE_EN);
++
++	val = M_COMMON_GENI_M_IRQ_EN | M_CMD_DONE_EN |
++	      M_TX_FIFO_WATERMARK_EN | M_RX_FIFO_WATERMARK_EN |
++	      M_RX_FIFO_LAST_EN;
++	writel(val, priv->base + SE_GENI_M_IRQ_EN);
++	writel(S_COMMON_GENI_S_IRQ_EN, priv->base + SE_GENI_S_IRQ_EN);
++
++	writel(0, priv->base + SE_SPI_LOOPBACK);
++	writel(0, priv->base + SE_SPI_DEMUX_SEL);
++	writel(0, priv->base + SE_SPI_CPHA);
++	writel(0, priv->base + SE_SPI_CPOL);
++	writel(0, priv->base + SE_SPI_DEMUX_OUTPUT_INV);
++
++	val = readl(priv->base + SE_SPI_TRANS_CFG);
++	val &= ~CS_TOGGLE;
++	writel(val, priv->base + SE_SPI_TRANS_CFG);
++
++	geni_spi_setup_word_len(priv, 0, 8);
++}
++
++static void geni_spi_se_init_gpi(struct geni_spi_priv *priv)
++{
++	u32 val;
++
++	geni_spi_se_init_common(priv);
++
++	/* Match Linux geni_se_select_gpi_mode() (qcom-geni-se.c). */
++	writel(0, priv->base + SE_IRQ_EN);
++
++	val = M_COMMON_GENI_M_IRQ_EN;
++	val &= ~(M_CMD_DONE_EN | M_TX_FIFO_WATERMARK_EN |
++		 M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN);
++	writel(val, priv->base + SE_GENI_M_IRQ_EN);
++	writel(S_COMMON_GENI_S_IRQ_EN, priv->base + SE_GENI_S_IRQ_EN);
++
++	writel(GENI_DMA_MODE_EN, priv->base + SE_GENI_DMA_MODE_EN);
++
++	val = readl(priv->base + SE_GSI_EVENT_EN);
++	val |= DMA_RX_EVENT_EN | DMA_TX_EVENT_EN | GENI_M_EVENT_EN | GENI_S_EVENT_EN;
++	writel(val, priv->base + SE_GSI_EVENT_EN);
++
++	val = readl(priv->base + SE_SPI_TRANS_CFG);
++	val &= ~CS_TOGGLE;
++	writel(val, priv->base + SE_SPI_TRANS_CFG);
++}
++
++/* [DM SPI Ops] */
++static int geni_spi_set_speed(struct udevice *bus, uint hz)
++{
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	ulong sclk = priv->sclk_hz ? priv->sclk_hz : GENI_SPI_DEFAULT_SCLK_HZ;
++	ulong denom;
++	u32 div;
++
++	if (!hz)
++		hz = 1000000;
++	if (hz > GENI_SPI_MAX_SPEED_HZ)
++		hz = GENI_SPI_MAX_SPEED_HZ;
++
++	denom = (ulong)priv->oversampling * hz;
++	div = DIV_ROUND_UP(sclk, denom);
++	if (!div)
++		div = 1;
++	if (div > (CLK_DIV_MSK >> CLK_DIV_SHFT))
++		div = CLK_DIV_MSK >> CLK_DIV_SHFT;
++
++	priv->clk_div = div;
++	priv->speed_hz = (uint)(sclk / ((ulong)priv->oversampling * div));
++
++	if (!priv->fifo_disabled) {
++		writel(0, priv->base + SE_GENI_CLK_SEL);
++		writel((div << CLK_DIV_SHFT) | SER_CLK_EN,
++		       priv->base + GENI_SER_M_CLK_CFG);
++	}
++
++	return 0;
++}
++
++static int geni_spi_set_mode(struct udevice *bus, uint mode)
++{
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	uint changed = priv->mode ^ mode;
++
++	priv->mode = mode;
++	if (priv->fifo_disabled)
++		return 0;
++
++	writel((mode & SPI_LOOP) ? LOOPBACK_ENABLE : 0,
++	       priv->base + SE_SPI_LOOPBACK);
++	writel((mode & SPI_CPHA) ? CPHA : 0, priv->base + SE_SPI_CPHA);
++	writel((mode & SPI_CPOL) ? CPOL : 0, priv->base + SE_SPI_CPOL);
++	writel((mode & SPI_CS_HIGH) ? BIT(priv->last_cs) : 0,
++	       priv->base + SE_SPI_DEMUX_OUTPUT_INV);
++
++	if (changed & SPI_LSB_FIRST)
++		geni_spi_setup_word_len(priv, mode, 8);
++
++	return 0;
++}
++
++static int geni_spi_claim_bus(struct udevice *dev)
++{
++	struct udevice *bus = dev_get_parent(dev);
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	int cs = spi_chip_select(dev);
++
++	if (cs < 0 || (uint)cs >= GENI_SPI_MAX_CS)
++		return -EINVAL;
++	if (priv->broken)
++		return -EIO;
++	if (priv->fifo_disabled) {
++		int ret;
++
++		if (priv->gpi_mode)
++			return cs == priv->last_cs ? 0 : -EBUSY;
++		ret = geni_gpi_init(bus, priv);
++		if (ret)
++			return ret;
++	}
++
++	priv->last_cs = (u8)cs;
++	if (!priv->fifo_disabled) {
++		writel(priv->last_cs, priv->base + SE_SPI_DEMUX_SEL);
++		writel((priv->mode & SPI_CS_HIGH) ? BIT(priv->last_cs) : 0,
++		       priv->base + SE_SPI_DEMUX_OUTPUT_INV);
++	}
++
++	return 0;
++}
++
++static int geni_spi_release_bus(struct udevice *dev)
++{
++	struct udevice *bus = dev_get_parent(dev);
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++
++	if (priv->fifo_disabled) {
++		geni_gpi_teardown(priv);
++		return 0;
++	}
++	if (priv->cs_asserted)
++		return geni_spi_cs_deassert(priv);
++
++	return 0;
++}
++
++static int geni_spi_cs_info(struct udevice *bus, uint cs,
++			    struct spi_cs_info *info)
++{
++	if (cs >= GENI_SPI_MAX_CS)
++		return -EINVAL;
++
++	return 0;
++}
++
++static void geni_spi_tx_fill(struct geni_spi_priv *priv, const u8 *tx_buf,
++			     unsigned int total_len, unsigned int *tx_rem)
++{
++	unsigned int bytes_per_word = priv->fifo_width_bits / BITS_PER_BYTE;
++	unsigned int max_bytes;
++	unsigned int i = 0;
++	const u8 *cur;
++
++	max_bytes = (priv->tx_fifo_depth - priv->tx_wm) * bytes_per_word;
++	if (*tx_rem < max_bytes)
++		max_bytes = *tx_rem;
++
++	cur = tx_buf + (total_len - *tx_rem);
++	while (i < max_bytes) {
++		u32 fifo_word = 0;
++		unsigned int n = min(bytes_per_word, max_bytes - i);
++		unsigned int j;
++
++		for (j = 0; j < n; j++)
++			fifo_word |= (u32)cur[i++] << (j * 8);
++		writel(fifo_word, priv->base + SE_GENI_TX_FIFOn);
++	}
++
++	*tx_rem -= max_bytes;
++	if (!*tx_rem)
++		writel(0, priv->base + SE_GENI_TX_WATERMARK_REG);
++}
++
++static void geni_spi_rx_drain(struct geni_spi_priv *priv, u8 *rx_buf,
++			      unsigned int total_len, unsigned int *rx_rem)
++{
++	unsigned int bytes_per_word = priv->fifo_width_bits / BITS_PER_BYTE;
++	u32 rx_status = readl(priv->base + SE_GENI_RX_FIFO_STATUS);
++	unsigned int rx_bytes = (rx_status & RX_FIFO_WC_MSK) * bytes_per_word;
++	unsigned int i = 0;
++	u8 *cur;
++
++	if (!rx_bytes)
++		return;
++
++	if (rx_status & RX_LAST) {
++		unsigned int valid = (rx_status & RX_LAST_BYTE_VALID_MSK) >>
++				     RX_LAST_BYTE_VALID_SHFT;
++
++		if (valid && valid < bytes_per_word)
++			rx_bytes -= bytes_per_word - valid;
++	}
++
++	if (*rx_rem < rx_bytes)
++		rx_bytes = *rx_rem;
++
++	cur = rx_buf + (total_len - *rx_rem);
++	while (i < rx_bytes) {
++		u32 fifo_word = readl(priv->base + SE_GENI_RX_FIFOn);
++		unsigned int n = min(bytes_per_word, rx_bytes - i);
++		unsigned int j;
++
++		for (j = 0; j < n; j++)
++			cur[i++] = (u8)((fifo_word >> (j * 8)) & 0xff);
++	}
++
++	*rx_rem -= rx_bytes;
++}
++
++static int geni_spi_xfer(struct udevice *dev, unsigned int bitlen,
++			 const void *dout, void *din, unsigned long flags)
++{
++	struct udevice *bus = dev_get_parent(dev);
++	struct geni_spi_priv *priv = dev_get_priv(bus);
++	unsigned int len, tx_rem = 0, rx_rem = 0;
++	u32 m_cmd = 0, m_params = 0;
++	ulong start;
++	bool err = false;
++
++	if (priv->broken)
++		return -EIO;
++	if (priv->fifo_disabled && !priv->gpi_mode)
++		return -EACCES;
++
++	if (!bitlen) {
++		if ((flags & SPI_XFER_END) && priv->cs_asserted)
++			return geni_spi_cs_deassert(priv);
++		return 0;
++	}
++
++	if ((bitlen % 8) != 0)
++		return -EINVAL;
++
++	len = bitlen / 8;
++	if (len > TRANS_LEN_MSK || (!dout && !din))
++		return -EINVAL;
++
++	if (priv->gpi_mode)
++		return geni_spi_gpi_xfer(bus, priv, len, dout, din, flags);
++
++	if (dout) {
++		m_cmd |= SPI_TX_ONLY;
++		tx_rem = len;
++		writel(len, priv->base + SE_SPI_TX_TRANS_LEN);
++	}
++	if (din) {
++		m_cmd |= SPI_RX_ONLY;
++		rx_rem = len;
++		writel(len, priv->base + SE_SPI_RX_TRANS_LEN);
++	}
++
++	if (!(flags & SPI_XFER_END))
++		m_params = FRAGMENTATION;
++
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	geni_spi_setup_m_cmd(priv, m_cmd, m_params);
++
++	if (dout) {
++		geni_spi_tx_fill(priv, dout, len, &tx_rem);
++		if (tx_rem)
++			writel(priv->tx_wm, priv->base + SE_GENI_TX_WATERMARK_REG);
++	}
++
++	start = get_timer(0);
++	while (get_timer(start) < GENI_SPI_TIMEOUT_MS) {
++		u32 status = readl(priv->base + SE_GENI_M_IRQ_STATUS);
++
++		if (status & GENI_SPI_M_ERR_MASK) {
++			dev_err(bus, "SPI transfer IRQ error: %#010x\n", status);
++			err = true;
++		}
++
++		if (din && rx_rem &&
++		    ((status & (M_RX_FIFO_WATERMARK_EN | M_RX_FIFO_LAST_EN)) ||
++		     (readl(priv->base + SE_GENI_RX_FIFO_STATUS) & RX_FIFO_WC_MSK)))
++			geni_spi_rx_drain(priv, din, len, &rx_rem);
++
++		if (dout && tx_rem && (status & M_TX_FIFO_WATERMARK_EN))
++			geni_spi_tx_fill(priv, dout, len, &tx_rem);
++
++		if (status)
++			writel(status, priv->base + SE_GENI_M_IRQ_CLEAR);
++
++		if (err) {
++			geni_spi_abort_cmd(priv);
++			return -EIO;
++		}
++
++		if (status & M_CMD_DONE_EN) {
++			if (din && rx_rem)
++				geni_spi_rx_drain(priv, din, len, &rx_rem);
++			writel(0, priv->base + SE_GENI_TX_WATERMARK_REG);
++			priv->cs_asserted = !(flags & SPI_XFER_END);
++			if (tx_rem || rx_rem) {
++				dev_err(bus, "Premature SPI done (tx_rem=%u rx_rem=%u)\n",
++					tx_rem, rx_rem);
++				return -EIO;
++			}
++			return 0;
++		}
++
++		udelay(1);
++	}
++
++	dev_err(bus, "SPI transfer timed out (len=%u tx_rem=%u rx_rem=%u)\n",
++		len, tx_rem, rx_rem);
++	geni_spi_abort_cmd(priv);
++	return -ETIMEDOUT;
++}
++
++static int geni_spi_probe(struct udevice *dev)
++{
++	ofnode parent_node = ofnode_get_parent(dev_ofnode(dev));
++	struct geni_spi_priv *priv = dev_get_priv(dev);
++	u32 proto, hw_ver, major, minor, depth_mask, hw_param0;
++	ulong rate;
++	int ret;
++
++	priv->wrapper = ofnode_get_addr(parent_node);
++	if (priv->wrapper == FDT_ADDR_T_NONE)
++		return -EINVAL;
++
++	priv->base = dev_read_addr(dev);
++	if (priv->base == FDT_ADDR_T_NONE)
++		return -EINVAL;
++
++	ret = clk_get_by_name(dev, "se", &priv->se_clk);
++	if (ret) {
++		dev_err(dev, "Failed to get se clock: %d\n", ret);
++		return ret;
++	}
++
++	ret = clk_enable(&priv->se_clk);
++	if (ret) {
++		dev_err(dev, "Failed to enable se clock: %d\n", ret);
++		return ret;
++	}
++	priv->clocks_enabled = true;
++
++	rate = clk_set_rate(&priv->se_clk, GENI_SPI_DEFAULT_SCLK_HZ);
++	if (IS_ERR_VALUE(rate) || !rate)
++		priv->sclk_hz = GENI_SPI_DEFAULT_SCLK_HZ;
++	else
++		priv->sclk_hz = rate;
++
++	udelay(10);
++
++	priv->fw_rev = readl(priv->base + GENI_FW_REVISION_RO);
++	proto = (priv->fw_rev & FW_REV_PROTOCOL_MSK) >> FW_REV_PROTOCOL_SHFT;
++
++	if (proto == GENI_SE_INVALID_PROTO &&
++	    IS_ENABLED(CONFIG_QCOM_GENI) && dev_get_priv(dev->parent)) {
++		qcom_geni_load_firmware(priv->base, dev);
++		priv->fw_rev = readl(priv->base + GENI_FW_REVISION_RO);
++		proto = (priv->fw_rev & FW_REV_PROTOCOL_MSK) >> FW_REV_PROTOCOL_SHFT;
++	}
++
++	if (proto != GENI_SE_SPI) {
++		dev_err(dev, "Invalid GENI protocol %u (FW_REV=%#010x)\n",
++			proto, priv->fw_rev);
++		return -ENXIO;
++	}
++
++	hw_ver = readl(priv->wrapper + QUP_HW_VER_REG);
++	major = GENI_SE_VERSION_MAJOR(hw_ver);
++	minor = GENI_SE_VERSION_MINOR(hw_ver);
++	if ((major == 3 && minor >= 10) || major > 3)
++		depth_mask = TX_FIFO_DEPTH_MSK_256_BYTES;
++	else
++		depth_mask = TX_FIFO_DEPTH_MSK;
++
++	hw_param0 = readl(priv->base + SE_HW_PARAM_0);
++	priv->tx_fifo_depth = (hw_param0 & depth_mask) >> TX_FIFO_DEPTH_SHFT;
++	priv->fifo_width_bits = (hw_param0 & TX_FIFO_WIDTH_MSK) >> TX_FIFO_WIDTH_SHFT;
++	if (priv->tx_fifo_depth < 4 || priv->fifo_width_bits < BITS_PER_BYTE ||
++	    priv->fifo_width_bits > 32) {
++		dev_err(dev, "Invalid GENI FIFO geometry: depth=%u width=%u\n",
++			priv->tx_fifo_depth, priv->fifo_width_bits);
++		return -ENXIO;
++	}
++
++	priv->oversampling = (major == 1 && minor == 0) ? 2 : 1;
++	priv->tx_wm = 1;
++
++	priv->fifo_disabled = !!(readl(priv->base + GENI_IF_DISABLE_RO) &
++				 FIFO_IF_DISABLE);
++	if (priv->fifo_disabled)
++		geni_spi_se_init_gpi(priv);
++	else
++		geni_spi_se_init_fifo(priv);
++
++	geni_spi_set_speed(dev, 1000000);
++	return 0;
++}
++
++static int geni_spi_remove(struct udevice *dev)
++{
++	struct geni_spi_priv *priv = dev_get_priv(dev);
++
++	if (!priv->clocks_enabled)
++		return 0;
++
++	if (priv->fifo_disabled) {
++		geni_gpi_teardown(priv);
++	} else {
++		if (priv->cs_asserted)
++			geni_spi_cs_deassert(priv);
++		geni_spi_abort_cmd(priv);
++	}
++
++	writel(0, priv->base + SE_GENI_M_IRQ_EN);
++	writel(0, priv->base + SE_GENI_S_IRQ_EN);
++	writel(0, priv->base + SE_GSI_EVENT_EN);
++	writel(0, priv->base + SE_IRQ_EN);
++	writel(0xffffffff, priv->base + SE_GENI_M_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_GENI_S_IRQ_CLEAR);
++	writel(0xffffffff, priv->base + SE_DMA_TX_IRQ_CLR);
++	writel(0xffffffff, priv->base + SE_DMA_RX_IRQ_CLR);
++	writel(0, priv->base + GENI_SER_M_CLK_CFG);
++
++	priv->clocks_enabled = false;
++	return 0;
++}
++
++static const struct dm_spi_ops geni_spi_ops = {
++	.claim_bus	= geni_spi_claim_bus,
++	.release_bus	= geni_spi_release_bus,
++	.xfer		= geni_spi_xfer,
++	.set_speed	= geni_spi_set_speed,
++	.set_mode	= geni_spi_set_mode,
++	.cs_info	= geni_spi_cs_info,
++};
++
++static const struct udevice_id geni_spi_ids[] = {
++	{ .compatible = "qcom,geni-spi" },
++	{ }
++};
++
++U_BOOT_DRIVER(spi_geni_qcom) = {
++	.name		= "spi_geni_qcom",
++	.id		= UCLASS_SPI,
++	.of_match	= geni_spi_ids,
++	.ops		= &geni_spi_ops,
++	.priv_auto	= sizeof(struct geni_spi_priv),
++	.probe		= geni_spi_probe,
++	.remove		= geni_spi_remove,
++	.flags		= DM_FLAG_OS_PREPARE | DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};
++
++/* [Qualcomm GPI DMA Controller Stub (SMMU Connect + DT Geometry)] */
++static int qcom_gpi_dma_probe(struct udevice *dev)
++{
++	struct qcom_gpi_dma_priv *priv = dev_get_priv(dev);
++	ulong ee_offset = dev_get_driver_data(dev);
++	phys_addr_t regs = dev_read_addr(dev);
++	int ret;
++
++	if (regs == FDT_ADDR_T_NONE || regs < ee_offset)
++		return -EINVAL;
++
++	ret = dev_read_u32(dev, "dma-channels", &priv->max_gpii);
++	if (ret)
++		return ret;
++
++	ret = dev_read_u32(dev, "dma-channel-mask", &priv->gpii_mask);
++	if (ret)
++		return ret;
++
++	priv->regs = regs;
++	priv->ee_base = regs - ee_offset;
++	priv->used_mask = 0;
++	return 0;
++}
++
++static const struct udevice_id qcom_gpi_dma_ids[] = {
++	{ .compatible = "qcom,sdm845-gpi-dma", .data = 0x0 },
++	{ .compatible = "qcom,sm6350-gpi-dma", .data = 0x10000 },
++	{ .compatible = "qcom,sm8550-gpi-dma", .data = 0x10000 },
++	{ }
++};
++
++U_BOOT_DRIVER(qcom_gpi_dma) = {
++	.name		= "qcom_gpi_dma",
++	.id		= UCLASS_MISC,
++	.of_match	= qcom_gpi_dma_ids,
++	.priv_auto	= sizeof(struct qcom_gpi_dma_priv),
++	.probe		= qcom_gpi_dma_probe,
++	.flags		= DM_FLAG_DEFAULT_PD_CTRL_OFF,
++};

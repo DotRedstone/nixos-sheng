@@ -1,0 +1,66 @@
+From: DotRedstone <noreply@github.com>
+Subject: [PATCH] misc: qcom_geni: enable wrapper and SE clocks before probing FW revision
+
+On SM8550 devices such as Xiaomi Pad 6S Pro (sheng), ABL leaves the
+QUPv3 wrapper1 AHB clocks (m-ahb / s-ahb) and SE4 clock gated off.
+Reading GENI_FW_REVISION_RO in geni_se_of_to_plat() before enabling
+clocks can trigger a synchronous bus hang during EVT_LAST_STAGE_INIT.
+
+Move the child FW-revision scan from of_to_plat() into probe(), enable
+the wrapper's DT clocks via clk_enable_bulk() first (skipping the SE
+scan with a warning rather than failing probe if AHB clocks cannot be
+enabled), and require each enabled child's "se" clock to be acquired
+and enabled before reading its GENI_FW_REVISION_RO.
+
+--- a/drivers/misc/qcom_geni.c
++++ b/drivers/misc/qcom_geni.c
+@@ -10,0 +11 @@
++#include <clk.h>
+@@ -36,0 +38 @@
++	struct clk_bulk clks;
+@@ -396,0 +399,9 @@
++	struct geni_se_plat *plat = dev_get_plat(dev);
++
++	plat->need_firmware_load = false;
++
++	return 0;
++}
++
++static int geni_se_probe(struct udevice *dev)
++{
+@@ -399,0 +411 @@
++	int ret;
+@@ -403,0 +416,13 @@
++	ret = clk_get_bulk(dev, &plat->clks);
++	if (!ret && plat->clks.count) {
++		ret = clk_enable_bulk(&plat->clks);
++		if (ret) {
++			dev_warn(dev, "failed to enable QUP AHB clocks: %d\n", ret);
++			return 0;
++		}
++		udelay(10);
++	} else if (ret && ret != -ENOENT && ret != -ENOTSUPP) {
++		dev_warn(dev, "failed to get QUP AHB clocks: %d\n", ret);
++		return 0;
++	}
++
+@@ -404,0 +430,2 @@
++		struct clk se_clk;
++
+@@ -409,0 +437,14 @@
++
++		ret = clk_get_by_name_nodev(child, "se", &se_clk);
++		if (ret) {
++			dev_warn(dev, "Skip %s: se clk unavailable: %d\n",
++				 ofnode_get_name(child), ret);
++			continue;
++		}
++		ret = clk_enable(&se_clk);
++		if (ret) {
++			dev_warn(dev, "Skip %s: se clk enable failed: %d\n",
++				 ofnode_get_name(child), ret);
++			continue;
++		}
++		udelay(10);
+@@ -577,0 +619 @@
++	.probe = geni_se_probe,
