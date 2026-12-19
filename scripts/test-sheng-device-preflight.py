@@ -219,6 +219,16 @@ class PreflightTests(unittest.TestCase):
             manifest.write(f"{'2' * 64}  EFI/../../FAKE_PRIVATE_ACCOUNT\n")
         self.assertIn("manifest path", self.sample(*args, status=1)["issues"][0])
 
+    def test_artifact_unlisted_file_and_split_revision(self):
+        args, esp = self.artifact_fixture()
+        extra = esp / "EFI/BOOT/extra.efi"
+        extra.write_bytes(b"unlisted")
+        self.assertIn("ESP payload SHA-256 mismatch", self.sample(*args, status=1)["issues"][0])
+        extra.unlink()
+        (esp.parents[1] / "sheng-uboot-efi-esp.source-revision").write_text(
+            COMMIT[:20] + "\n" + COMMIT[20:] + "\n")
+        self.assertIn("source revision mismatch", self.sample(*args, status=1)["issues"][0])
+
     def test_android_and_abl_report_distinct_slots(self):
         self.android_fixture()
         android = self.sample("android", "--adb-serial", SECRET, "--path", "uboot-direct-a")

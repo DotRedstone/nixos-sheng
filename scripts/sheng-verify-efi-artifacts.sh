@@ -33,17 +33,17 @@ esp_sum="$esp_dir/sheng-uboot-efi-esp.manifest.sha256"
 esp_revision="$esp_dir/sheng-uboot-efi-esp.source-revision"
 
 for path in "$boot_img" "$boot_sum" "$boot_revision" "$esp_manifest" "$esp_sum" "$esp_revision"; do
-  [[ -s $path && ! -L $path ]] || die "missing, empty, or symbolic-link file: $path"
+  [[ -f $path && -s $path && ! -L $path ]] || die "missing, empty, or symbolic-link file: $path"
 done
-[[ ! -L $esp ]] || die "ESP tree must not be a symbolic link"
+[[ ! -L $esp_dir/sheng-uboot-efi-esp && ! -L $esp ]] || die "ESP tree must not be a symbolic link"
 if find "$esp" -type l -print -quit | grep -q .; then
   die "ESP tree contains symbolic links"
 fi
 
-boot_sha=$(tr -d '\n' < "$boot_revision")
-esp_sha=$(tr -d '\n' < "$esp_revision")
-[[ $boot_sha == "$expected_sha" && $esp_sha == "$expected_sha" ]] ||
-  die "boot and ESP source revisions must both equal $expected_sha"
+for revision in "$boot_revision" "$esp_revision"; do
+  printf '%s\n' "$expected_sha" | cmp -s - "$revision" ||
+    die "boot and ESP source revisions must both equal $expected_sha"
+done
 
 read -r recorded_boot_hash recorded_boot_name < "$boot_sum"
 [[ $recorded_boot_hash =~ ^[0-9a-f]{64}$ ]] || die "invalid boot SHA-256 record"
@@ -61,7 +61,12 @@ esac
 actual_manifest_hash=$(sha256sum "$esp_manifest")
 [[ ${actual_manifest_hash%% *} == "$recorded_manifest_hash" ]] || die "ESP manifest SHA-256 mismatch"
 
-(cd "$esp" && sha256sum --quiet -c manifest.sha256) || die "ESP payload SHA-256 mismatch"
+# 从实际文件树重建清单，拒绝漏项、重复项和指向树外的路径。
+(
+  cd "$esp" || exit 1
+  find EFI loader -type f -print0 | xargs -0 -r sha256sum -- | LC_ALL=C sort |
+    cmp -s - <(LC_ALL=C sort manifest.sha256)
+) || die "ESP payload SHA-256 mismatch"
 
 mapfile -t entries < <(find "$esp/loader/entries" -maxdepth 1 -type f \
   -name 'nixos-sheng-*.conf' -printf '%f\n' | sort)
@@ -79,7 +84,9 @@ for field in \
   "devicetree /$payload/sm8550-xiaomi-sheng.dtb"; do
   grep -Fxq "$field" "$esp/loader/entries/$entry" || die "entry is missing: $field"
 done
-[[ -s $esp/$payload/kernel.store-path ]] || die "missing kernel closure identity"
+for path in EFI/BOOT/BOOTAA64.EFI loader/entries.srel "$payload"/{linux,initrd,sm8550-xiaomi-sheng.dtb,kernel.store-path}; do
+  [[ -f $esp/$path && -s $esp/$path ]] || die "missing EFI payload file: $path"
+done
 kernel_path=$(cat "$esp/$payload/kernel.store-path")
 [[ $kernel_path =~ ^/nix/store/[a-z0-9]{32}-linux-[A-Za-z0-9._+-]+$ ]] ||
   die "invalid kernel closure identity"
