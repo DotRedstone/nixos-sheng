@@ -1,0 +1,46 @@
+Subject: [RFC] rpmsg: glink: abort blocked transmitters before draining RX work
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/rpmsg/qcom_glink_native.c b/drivers/rpmsg/qcom_glink_native.c
+--- a/drivers/rpmsg/qcom_glink_native.c
++++ b/drivers/rpmsg/qcom_glink_native.c
+@@ -378,9 +378,14 @@
+ 		spin_unlock_irqrestore(&glink->tx_lock, flags);
+ 
+ 		wait_event_timeout(glink->tx_avail_notify,
++				   READ_ONCE(glink->abort_tx) ||
+ 				   qcom_glink_tx_avail(glink) >= tlen, 10 * HZ);
+ 
+ 		spin_lock_irqsave(&glink->tx_lock, flags);
++		if (glink->abort_tx) {
++			ret = -EIO;
++			goto out;
++		}
+ 
+ 		if (qcom_glink_tx_avail(glink) >= tlen)
+ 			glink->sent_read_notify = false;
+@@ -1951,11 +1956,9 @@
+ 	int cid;
+ 	int ret;
+ 
+-	qcom_glink_cancel_rx_work(glink);
+-
+-	/* Fail all attempts at sending messages */
++	/* A running RX worker may itself be waiting for TX space. */
+ 	spin_lock_irqsave(&glink->tx_lock, flags);
+-	glink->abort_tx = true;
++	WRITE_ONCE(glink->abort_tx, true);
+ 	wake_up_all(&glink->tx_avail_notify);
+ 	spin_unlock_irqrestore(&glink->tx_lock, flags);
+ 
+@@ -1965,6 +1968,8 @@
+ 		qcom_glink_intent_req_abort(channel);
+ 	spin_unlock_irqrestore(&glink->idr_lock, flags);
+ 
++	qcom_glink_cancel_rx_work(glink);
++
+ 	ret = device_for_each_child(glink->dev, NULL, qcom_glink_remove_device);
+ 	if (ret)
+ 		dev_warn(glink->dev, "Can't remove GLINK devices: %d\n", ret);

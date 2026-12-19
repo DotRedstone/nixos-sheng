@@ -1,0 +1,50 @@
+Subject: [RFC] drm/panel: nt36532e: complete shutdown and guard backlight after failed prepare
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/gpu/drm/panel/panel-novatek-nt36532e.c b/drivers/gpu/drm/panel/panel-novatek-nt36532e.c
+--- a/drivers/gpu/drm/panel/panel-novatek-nt36532e.c
++++ b/drivers/gpu/drm/panel/panel-novatek-nt36532e.c
+@@ -360,13 +360,18 @@
+ 
+ 	mipi_dsi_dcs_set_display_off_multi(&dsi_ctx);
+ 
+-	mipi_dsi_msleep(&dsi_ctx, 50);
++	msleep(50);
+ 
+ 	mipi_dsi_dcs_enter_sleep_mode_multi(&dsi_ctx);
+ 
+-	mipi_dsi_msleep(&dsi_ctx, 120);
+-
+-	return dsi_ctx.accum_err;
++	msleep(120);
++
++	/* Backlight is off. Full unprepare will assert reset and cut power. */
++	if (dsi_ctx.accum_err)
++		dev_warn(panel->dev, "DCS shutdown failed (%d), relying on reset\n",
++			 dsi_ctx.accum_err);
++
++	return 0;
+ }
+ 
+ static int nt36532e_unprepare(struct drm_panel *panel)
+@@ -426,7 +431,18 @@
+ 	return pinfo->orientation;
+ }
+ 
++static int nt36532e_enable(struct drm_panel *panel)
++{
++	if (!panel->prepared) {
++		dev_err(panel->dev, "panel not prepared, keeping backlight off\n");
++		return -EIO;
++	}
++
++	return 0;
++}
++
+ static const struct drm_panel_funcs nt36532e_panel_funcs = {
++	.enable = nt36532e_enable,
+ 	.disable = nt36532e_disable,
+ 	.prepare = nt36532e_prepare,
+ 	.unprepare = nt36532e_unprepare,

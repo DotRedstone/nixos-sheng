@@ -1,0 +1,27 @@
+Subject: [RFC] driver core: distinguish two sync-only link rejections with dynamic debug
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/base/core.c b/drivers/base/core.c
+--- a/drivers/base/core.c
++++ b/drivers/base/core.c
+@@ -843,6 +843,9 @@
+ 	if (!device_pm_initialized(supplier)
+ 	    || (!(flags & DL_FLAG_SYNC_STATE_ONLY) &&
+ 		  device_is_dependent(consumer, supplier))) {
++		if (flags & DL_FLAG_SYNC_STATE_ONLY)
++			dev_dbg(consumer, "sync link to %s: supplier PM not initialized\n",
++				dev_name(supplier));
+ 		link = NULL;
+ 		goto out;
+ 	}
+@@ -854,6 +857,8 @@
+ 	if (flags & DL_FLAG_SYNC_STATE_ONLY &&
+ 	    consumer->links.status != DL_DEV_NO_DRIVER &&
+ 	    consumer->links.status != DL_DEV_PROBING) {
++		dev_dbg(consumer, "sync link to %s: consumer status %u\n",
++			dev_name(supplier), consumer->links.status);
+ 		link = NULL;
+ 		goto out;
+ 	}

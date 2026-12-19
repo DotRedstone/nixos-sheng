@@ -1,0 +1,80 @@
+Subject: [RFC] Input: nt36532e: keep IRQ disabled if firmware or REK fails
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/input/touchscreen/nt36532e/nt36xxx.c b/drivers/input/touchscreen/nt36532e/nt36xxx.c
+--- a/drivers/input/touchscreen/nt36532e/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36532e/nt36xxx.c
+@@ -1756,6 +1756,9 @@
+ *******************************************************/
+ static int32_t nvt_ts_resume(struct device *dev)
+ {
++	bool hold_awake;
++	int ret = 0;
++
+ 	if (bTouchIsAwake) {
+ 		NVT_LOG("Touch is already resume\n");
+ 		return 0;
+@@ -1766,7 +1769,8 @@
+ 		return 0;
+ 	}
+ 
+-	if (ts->dev_pm_suspend)
++	hold_awake = READ_ONCE(ts->dev_pm_suspend);
++	if (hold_awake)
+ 		pm_stay_awake(dev);
+ 
+ 	mutex_lock(&ts->lock);
+@@ -1776,10 +1780,12 @@
+ 	ts->ic_state = NVT_IC_RESUME_IN;
+ 
+ 	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
+-	if (nvt_update_firmware(ts->fw_name)) {
+-		NVT_ERR("download firmware failed, ignore check fw state\n");
+-	} else {
+-		nvt_check_fw_reset_state(RESET_STATE_REK);
++	if (nvt_update_firmware(ts->fw_name) ||
++	    nvt_check_fw_reset_state(RESET_STATE_REK)) {
++		NVT_ERR("firmware or REK failed, keeping touch IRQ disabled\n");
++		ts->ic_state = NVT_IC_SUSPEND_OUT;
++		ret = -EIO;
++		goto out;
+ 	}
+ 
+ 	nvt_irq_enable(true);
+@@ -1798,13 +1804,14 @@
+ 	//enter doze mode
+ 	nvt_set_custom_cmd(0x01, 0x02);
+ 
++out:
+ 	mutex_unlock(&ts->lock);
+ 
+ 	NVT_LOG("end\n");
+ 
+-	if (ts->dev_pm_suspend)
++	if (hold_awake)
+ 		pm_relax(dev);
+-	return 0;
++	return ret;
+ }
+ 
+ 
+@@ -1860,7 +1867,7 @@
+ static int nvt_pm_suspend(struct device *dev)
+ {
+ 	NVT_LOG("system enters into pm_suspend");
+-	ts->dev_pm_suspend = true;
++	WRITE_ONCE(ts->dev_pm_suspend, true);
+ 	reinit_completion(&ts->dev_pm_suspend_completion);
+ 	NVT_LOG("system enters into pm_suspend2");
+ 	return 0;
+@@ -1869,7 +1876,7 @@
+ static int nvt_pm_resume(struct device *dev)
+ {
+ 	NVT_LOG("system resume from pm_suspend");
+-	ts->dev_pm_suspend = false;
++	WRITE_ONCE(ts->dev_pm_suspend, false);
+ 	complete(&ts->dev_pm_suspend_completion);
+ 	NVT_LOG("system resume from pm_suspend2");
+ 	return 0;

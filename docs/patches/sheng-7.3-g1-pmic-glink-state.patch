@@ -1,0 +1,19 @@
+Subject: [RFC] soc: qcom: pmic_glink: reject requests while the service is down
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -126,9 +126,8 @@
+ 	int ret;
+ 
+ 	guard(mutex)(&pg->state_lock);
+-	if (!pg->ept) {
++	if (!pg->ept || pg->client_state != SERVREG_SERVICE_STATE_UP)
+ 		return -ECONNRESET;
+-	}
+ 
+ 	start = jiffies;
+ 	for (;;) {

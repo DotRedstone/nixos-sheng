@@ -1,0 +1,32 @@
+Subject: [RFC] wifi: ath12k: unwind MHI preparation and PCI state on failed start
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/net/wireless/ath/ath12k/mhi.c b/drivers/net/wireless/ath/ath12k/mhi.c
+--- a/drivers/net/wireless/ath/ath12k/mhi.c
++++ b/drivers/net/wireless/ath/ath12k/mhi.c
+@@ -490,8 +490,10 @@
+ 		goto out;
+ 
+ 	ret = ath12k_mhi_set_state(ab_pci, ATH12K_MHI_POWER_ON);
+-	if (ret)
++	if (ret) {
++		ath12k_mhi_set_state(ab_pci, ATH12K_MHI_DEINIT);
+ 		goto out;
++	}
+ 
+ 	return 0;
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/pci.c b/drivers/net/wireless/ath/ath12k/pci.c
+--- a/drivers/net/wireless/ath/ath12k/pci.c
++++ b/drivers/net/wireless/ath/ath12k/pci.c
+@@ -1457,6 +1457,8 @@
+ 
+ 	ret = ath12k_mhi_start(ab_pci);
+ 	if (ret) {
++		ath12k_pci_msi_disable(ab_pci);
++		ath12k_pci_aspm_restore(ab_pci);
+ 		ath12k_err(ab, "failed to start mhi: %d\n", ret);
+ 		return ret;
+ 	}
