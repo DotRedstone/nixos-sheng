@@ -84,6 +84,10 @@ run_check() {
   shift
   echo "RUN  $name"
   if "$@" > "$work/log" 2>&1; then
+    case $name in
+      scripts/test-sheng-uboot-ui-entry.py*|scripts/test-sheng-console-vt.sh|'nix flake check')
+        sed 's/^/  /' "$work/log" ;;
+    esac
     echo "PASS $name ($((SECONDS - start))s)"
     passed=$((passed + 1))
   else
@@ -112,15 +116,12 @@ for test_file in scripts/test-* nixos/tests/test-*; do
         continue
       fi
       sandbox=${SHENG_UBOOT_SANDBOX:-${SANDBOX64:-out/sandbox64}/u-boot}
-      missing=()
-      for tool in python3 sfdisk mformat mmd mcopy mtype; do
-        command -v "$tool" >/dev/null || missing+=("$tool")
-      done
-      [[ -f $sandbox && -x $sandbox ]] || missing+=("SHENG_UBOOT_SANDBOX ($sandbox)")
-      for companion in u-boot.dtb lib/efi_loader/helloworld.efi; do
-        [[ -s $(dirname "$sandbox")/$companion ]] || missing+=("$companion")
-      done
-      if (( ${#missing[@]} )); then skip "missing: ${missing[*]}"; continue; fi
+      command -v python3 >/dev/null || { skip 'missing: Python >= 3.11'; continue; }
+      if ! sandbox=$(python3 -B "$test_file" --check-sandbox "$sandbox" 2>&1); then
+        skip "$sandbox"
+        continue
+      fi
+      echo "sandbox64: $sandbox"
 
       for mode in DirectV4 Preview; do
         args=()
@@ -142,6 +143,7 @@ for test_file in scripts/test-* nixos/tests/test-*; do
           fi
         fi
         [[ -f $image && -s $image ]] || { skip "$mode image missing: $image"; continue; }
+        echo "$mode image: $image"
         run_check "$test_file ($mode)" python3 -B "$test_file" "${args[@]}" "$image" "$sandbox"
       done
       continue ;;
@@ -159,6 +161,8 @@ for test_file in scripts/test-* nixos/tests/test-*; do
       [[ -x $painter ]] || { skip 'SHENG_FB_PAINTER or cc + fontTools'; continue; }
       args=("$charging" "$painter") ;;
     test-sheng-boot-artifact.sh) needs=(cmp sha256sum) ;;
+    test-sheng-console-vt.sh) needs=(nix jq "${SYSTEMD_ANALYZE:-systemd-analyze}") ;;
+    test-sheng-suspend-diag.sh) needs=(flock) ;;
     test-sheng-device-preflight.py) needs=(bash cmp sha256sum xargs) ;;
     test-sheng-efi.sh) needs=(python3 flock sha256sum) ;;
     test-sheng-release.py) needs=(bash git awk) ;;

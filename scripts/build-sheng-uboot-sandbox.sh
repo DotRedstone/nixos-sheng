@@ -19,9 +19,14 @@ echo 'obj-y += sheng_esp.o' >> cmd/Makefile
 sed -i 's/compatible = "sandbox";/compatible = "sandbox", "xiaomi,sheng";/' arch/sandbox/dts/sandbox64.dts
 make sandbox64_defconfig
 scripts/config --disable LTO --disable SANDBOX_SDL --disable TOOLS_MKEFICAPSULE \
+    --disable MAC_PARTITION --disable AMIGA_PARTITION \
     --enable HUSH_PARSER --enable PARTITION_TYPE_GUID --enable CMD_MEMORY --enable CMD_PART \
     --enable CMD_FAT --enable FAT_WRITE --enable CMD_IMPORTENV --enable CMD_EXPORTENV \
     --enable CMD_ITEST --enable BOOTEFI_HELLO_COMPILE --enable FS_FAT_HANDLE_SECTOR_SIZE_MISMATCH \
     --set-val SYS_CBSIZE 4096
 make olddefconfig
+# 保持与 DirectV4 和 Preview 相同的分区探测顺序，检查 Kconfig 最终选择。
+for option in MAC_PARTITION AMIGA_PARTITION; do
+    grep -Fx "# CONFIG_${option} is not set" .config
+done
 make -j"${JOBS:-4}" NO_PYTHON=1 CONFIG_PYLIBFDT= u-boot u-boot.dtb

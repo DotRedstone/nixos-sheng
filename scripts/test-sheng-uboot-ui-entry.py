@@ -5,8 +5,10 @@ import argparse
 import hashlib
 import os
 import re
+import shutil
 import struct
 import subprocess
+import sys
 import zlib
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -220,13 +222,53 @@ def execute(sandbox, directory, image, second, compiled, *, charger=False, rescu
     return re.findall(r"(?m)^ROUTE_([A-Z_]+)\b", clean), clean
 
 
+def check_sandbox(path):
+    if sys.version_info < (3, 11):
+        raise ValueError("Python >= 3.11 required for hashlib.file_digest")
+    if not __debug__:
+        raise ValueError("sandbox tests require Python assertions")
+    missing = [tool for tool in ("sfdisk", "mformat", "mmd", "mcopy", "mtype")
+               if not shutil.which(tool)]
+    if missing:
+        raise ValueError("missing: " + ", ".join(missing))
+    help_text = subprocess.run(["sfdisk", "--help"], capture_output=True,
+                               env={**os.environ, "LC_ALL": "C"})
+    if help_text.returncode or b"--sector-size" not in help_text.stdout:
+        raise ValueError("sfdisk with --sector-size required")
+
+    # 二进制可能是单独的软链接。配套文件与执行目录必须取自同一次构建。
+    sandbox = path.resolve(strict=True)
+    if not sandbox.is_file() or not os.access(sandbox, os.X_OK) or not sandbox.stat().st_size:
+        raise ValueError(f"invalid sandbox executable: {sandbox}")
+    for name in ("u-boot.dtb", "lib/efi_loader/helloworld.efi"):
+        companion = sandbox.parent / name
+        if not companion.is_file() or not companion.stat().st_size:
+            raise ValueError(f"missing or empty: {companion}")
+    config = sandbox.parent / ".config"
+    lines = config.read_text().splitlines()
+    for option in ("MAC_PARTITION", "AMIGA_PARTITION"):
+        if f"# CONFIG_{option} is not set" not in lines:
+            raise ValueError(f"rebuild sandbox with CONFIG_{option} disabled: {config}")
+    return sandbox
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("image", type=Path)
+    parser.add_argument("image", type=Path, nargs="?")
     parser.add_argument("sandbox", type=Path, help="sandbox64 u-boot binary")
     parser.add_argument("--direct", action="store_true", help="test the DirectV4 text menu")
+    parser.add_argument("--check-sandbox", action="store_true", help="check tools and print resolved sandbox path")
     args = parser.parse_args()
-    hello = args.sandbox.parent / "lib/efi_loader/helloworld.efi"
+    if not args.check_sandbox and args.image is None:
+        parser.error("image required for boot tests")
+    try:
+        sandbox = check_sandbox(args.sandbox)
+    except (ValueError, OSError, RuntimeError) as exc:
+        parser.error(str(exc))
+    if args.check_sandbox:
+        print(sandbox)
+        return
+    hello = sandbox.parent / "lib/efi_loader/helloworld.efi"
     env = image_environment(args.image, args.direct)
     if not args.direct:
         quiet_value = env["sheng_loader_quiet"].split(" LoaderConfigTimeout =H", 1)[1]
@@ -263,7 +305,7 @@ def main():
             gpt_before = gpt_regions(disk)
             unchanged = [second, disk] if unbound else [second]
             before = {path: digest(path) for path in unchanged}
-            observed, log = execute(args.sandbox.resolve(), directory, disk, second, env,
+            observed, log = execute(sandbox, directory, disk, second, env,
                                     sector=sector, second_sector=4096 if ufs is not None else 512, **kwargs)
             assert gpt_regions(disk) == gpt_before, (name, "GPT changed")
             for path, checksum in before.items():
@@ -356,7 +398,7 @@ def main():
              preview_target="android-a")
         android_request = run("mtype", "-i", f"{disk}@@{OFFSET}", NEXT)
         case("staged Android request runs once before EFI", android_request, ["ANDROID", *normal])
-        routes, log = execute(args.sandbox.resolve(), directory, disk, alternate, env)
+        routes, log = execute(sandbox, directory, disk, alternate, env)
         assert routes == preview, log
         print("PASS next normal boot does not repeat Android")
         for request in (b"sheng_next=touch-probe\n", b"sheng_next=touch-fw\n"):
