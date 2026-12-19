@@ -3,12 +3,15 @@
 
 import argparse
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import runpy
+import shlex
 import struct
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import zlib
 
@@ -34,7 +37,7 @@ DTS = """
         linux,initrd-start = <0 0x84000000>;
         linux,initrd-end = <0 0x85000000>;
     };
-    memory@80000000 { device_type = "memory"; reg = <0 0x80000000 0 0x40000000>; };
+    memory@80000000 { device_type = "memory"; reg = <0 0x80000000 0 0x47cc0000>; };
     reserved-memory {
         #address-cells = <2>;
         #size-cells = <2>;
@@ -63,15 +66,54 @@ PLACEHOLDERS = """
     demura_region_1 { reg = <0 0 0 0>; };
     linux,cma { size = <0 0x30000000>; };
 """
-ABL = DTS.replace("0x40000000>", "0x40000000>, <0 0xd8800000 0 0>").replace(
+ABL = DTS.replace("0x47cc0000>", "0x47cc0000>, <0 0xd8800000 0 0>").replace(
     "ranges;", "ranges;\n" + PSTORE + POOL + PLACEHOLDERS)
-RD_ABL = ABL.replace("0x40000000>", "0x57000000>").replace(
+RD_ABL = ABL.replace("0x47cc0000>", "0x57000000>").replace(
     "ranges;", "ranges; rmtfs@ccd00000 { reg = <0 0xccd00000 0 0x280000>; no-map; };", 1)
 RD_PATH = "::/SHENG/UNIXNU-INITRD.img"
+RD_END = {176: 0xcad00000, 208: 0xccd00000}
 
 
 def run(*cmd, **kwargs):
     return subprocess.run(cmd, check=True, capture_output=True, **kwargs).stdout
+
+
+def reservations(path):
+    """dtc 和本版 booti 均将保留表放在结构块前。按记录读取，严格核对终止项。"""
+    raw = path.read_bytes()
+    magic, total, structure, _, offset = struct.unpack_from(">5I", raw)
+    assert magic == 0xd00dfeed and 40 <= offset < structure <= total <= len(raw) and not offset % 8
+    entries = []
+    while offset + 16 <= structure:
+        start, size = struct.unpack_from(">QQ", raw, offset)
+        if (start, size) == (0, 0):
+            return entries
+        assert size and start + size < 1 << 64
+        entries.append((start, size))
+        offset += 16
+    raise AssertionError("FDT 保留表缺少完整的 (0,0) 终止项")
+
+
+def check_final_tree(name, source, copy, mib):
+    # 逐属性读取，避免把空属性、单 cell 地址或残留的另一半地址当作正确交接。
+    props = run("fdtget", "-p", copy, "/chosen").splitlines()
+    chosen = {key.decode(): bytes(int(b, 16) for b in
+              run("fdtget", "-tbx", copy, "/chosen", key).split()) for key in props}
+    assert len(chosen) == len(props) and chosen["bootargs"] == b"\0"
+    # board/sandbox/sandbox.c:ft_board_setup 在 fdt_initrd 前追加固定的测试保留项。
+    expected = reservations(source) + [(0xd02000, 0x4000)]
+    fields = {}
+    if mib:
+        fields = {"linux,initrd-start": 0xbfd00000, "linux,initrd-end": RD_END[mib]}
+        expected.append((0xbfd00000, mib * 1024**2))
+    addresses = {k: v for k, v in chosen.items() if k.startswith("linux,initrd-")}
+    assert addresses == {k: struct.pack(">Q", v) for k, v in fields.items()}, addresses
+    actual = reservations(copy)
+    assert actual == expected, (name, actual, expected)
+    # 仅留布局证据，避免打印其他 /chosen 属性的内容。
+    print("FDT", json.dumps(dict(case=name, mib=mib, bootargs="empty", source_unchanged=True,
+                                 initrd={k: hex(v) for k, v in fields.items()},
+                                 memreserve=[(hex(a), hex(n)) for a, n in actual], terminator=[0, 0])))
 
 
 def environment(path, preview=True):
@@ -232,8 +274,17 @@ def main():
     assert "=run sheng_recovery_entries;" in compiled["bootmenu_4"]
     sandbox = args.sandbox.resolve()
     payload_env = environment(args.payload_firmware) if args.payload_firmware else compiled
-    rd_sandbox = sandbox.with_name("u-boot-initrd")
-    fixture = sandbox.with_name("fixture.img")
+    print("ARGV", shlex.join(sys.orig_argv))
+    print("V4 commands only; sandbox64 executes synthetic FD fixtures")
+    if not args.payload_firmware:
+        print("No payload firmware supplied, reusing Preview commands")
+    for path in (args.firmware, args.payload_firmware, args.direct, args.shim, sandbox,
+                 sandbox.with_name("u-boot.dtb"), sandbox.with_name("u-boot-old-fd"),
+                 *(sandbox.with_name(f"u-boot-initrd-{mib}") for mib in RD_END),
+                 *(sandbox.with_name(f"fixture-{mib}.img") for mib in RD_END)):
+        if path:
+            with path.open("rb") as stream:
+                print("SHA256", hashlib.file_digest(stream, "sha256").hexdigest(), path)
     converter = runpy.run_path(str(Path(__file__).with_name("prepare-unixnu-uboot.py")))
     shim = bytearray(args.shim.read_bytes())
     assert hashlib.sha256(shim).hexdigest() == converter["SHIM_SHA256"]
@@ -253,17 +304,19 @@ def main():
                  remaining=b"", charger=False, clear=None, release=True, reset=True, before="true",
                  attrs="-bs", entry=False, maintenance=False, ui=b"EFI", esp=True,
                  reuse=False, readback=True, fault=None, gpt=None, text=False, sector=512, ufs=None,
-                 report=None, rd=None):
+                 report=None, rd=None, mib=208, reject_layout=False):
             # 复用镜像时仍启动全新的 sandbox 进程，保留 FAT 而丢弃所有易失变量。
             pinned = rd is not None and rd not in ("empty", "stray")
+            rd_sandbox = sandbox.with_name("u-boot-old-fd" if rd == "old FD" else f"u-boot-initrd-{mib}")
+            fixture = sandbox.with_name(f"fixture-{mib}.img")
             if pinned and rd != "old FD":
                 blob = bytes(shim) + fixtures["synthetic_fv"](reserve=True)
                 sha = hashlib.sha256(blob).digest()
             fat = f"{medium}@@1048576" if reuse else disk(
                 medium, request, blob, sha, ui, esp, sector=sector, mib=240 if pinned else 64)
-            if rd in ("ok", "corrupt", "fake BPB", "short", "oversized"):
+            if rd in ("ok", "old FD", "corrupt", "fake BPB", "short", "oversized"):
                 source = fixture
-                if rd != "ok":
+                if rd not in ("ok", "old FD"):
                     source = root / "bad.img"
                     run("cp", "--sparse=always", fixture, source)
                     with source.open("r+b") as stream:
@@ -344,19 +397,19 @@ def main():
                 tree.write_bytes(run("dtc", "-q", "-I", "dts", "-O", "dtb", input=dts.encode()))
                 env["prevbl_fdt_addr"] = "3000000"
             booti = "booti 0xa8000000 ${unixnu_ramdisk} 0xb4000000"
-            # 非空卷实际执行同版 booti 的 raw initrd、LMB 和 FDT fixup。
-            transfer = (f'test "${{unixnu_ramdisk}}" = 0xbfd00000:0xd000000 && {booti} && '
-                        if pinned else 'test "${unixnu_ramdisk}" = - && ')
-            env["mock_booti"] = (
+            # 各尺寸都执行真实 booti，只有最终进入内核的动作由 sandbox 返回。
+            arg = f"0xbfd00000:{mib * 1024**2:#x}" if pinned else "-"
+            env["verify_booti"] = (
                 'test -z "${bootargs}${sheng_next}" && test "${fdt_high}" = 0xffffffffffffffff && '
                 'test "${initrd_high}" = 0xffffffffffffffff && '
                 'fatsize host ${android_esp_dev}:${android_esp_part} /SHENG/NEXT.ENV && '
-                'itest.q ${filesize} -eq 0 && ' + transfer +
-                f'host save hostfs - b4000000 {root}/copy.dtb 1fd000 && '
+                'itest.q ${filesize} -eq 0 && '
+                f'test "${{unixnu_ramdisk}}" = {arg} && {booti} && '
+                f'host save hostfs - b4000000 {root}/copy.dtb 200000 && '
                 f'host save hostfs - 3000000 {root}/source.dtb {tree.stat().st_size:x} && echo ROUTE_BOOTI')
             if not text:
                 env["boot_unixnu_uefi"] = env["boot_unixnu_uefi"].replace(
-                    booti, "run mock_booti").replace("reset;", "echo ROUTE_RETURN;")
+                    booti, "run verify_booti").replace("reset;", "echo ROUTE_RETURN;")
             env["sheng_stage_next"] = env["sheng_stage_next"].replace(
                 "reset;", "echo ROUTE_RESET; exit;" if reset else "echo ROUTE_RESET;")
             if not readback:
@@ -383,20 +436,22 @@ def main():
                 commands.append(f"host load hostfs - 3000000 {tree}")
             if fault == "busy":
                 commands.append(f"host load hostfs - a7100000 {tree}")
+            if fault == "heap busy":
+                commands.append(f"host load hostfs - bac00000 {tree}")
             if rd == "busy":
                 commands.append(f"host load hostfs - cccff000 {tree}")
-            untouched_rd = pinned and rd not in ("ok", "corrupt", "fake BPB")
+            untouched_rd = pinned and (reject_layout or rd not in ("ok", "corrupt", "fake BPB"))
             if untouched_rd:
                 commands.append("mw.l bfd00000 55667788 1")
             commands.extend(["mw.l b4000000 decafbad 1", before])
-            if request == DIAG:
+            if request == DIAG or reject_layout:
                 commands.extend(["mw.l a7100000 c001f00d 1", "mw.l a8000000 31415926 1"])
             commands.append("run preboot")
-            if request == DIAG:
+            if request == DIAG or reject_layout:
                 commands.append("itest.l *0xa7100000 -eq 0xc001f00d && itest.l *0xa8000000 -eq 0x31415926 && echo NO_PROBE")
                 if dts:
                     commands.append(f"host save hostfs - 3000000 {root}/observed.dtb {tree.stat().st_size:x}")
-            check_copy = (request == DIAG or rd in ("blocked", "busy") or
+            check_copy = (request == DIAG or reject_layout or rd in ("blocked", "busy") or
                           (not rd and (dts != DTS or before != "true" or fault == "busy"))) and "BOOTI" not in expected
             if untouched_rd:
                 commands.append("itest.l *0xbfd00000 -eq 0x55667788 && echo RD_INTACT")
@@ -425,6 +480,8 @@ def main():
             if target:
                 assert log.count("Hello, world!") == 2, log
             assert observed == expected, (name, expected, observed, log)
+            if rd == "old FD":
+                assert "FD lacks paired DXE Heap and Sheng Initrd descriptors" in log, log
             if untouched_rd:
                 assert "RD_INTACT" in log, (name, log)
             if fault == "handles":
@@ -436,14 +493,18 @@ def main():
                     assert "EFI System Partition" in handle and "Simple File System" in handle, log
             if check_copy:
                 assert "COPY_INTACT" in log, (name, log)
-            if request == DIAG:
+            if request == DIAG or reject_layout:
                 assert "NO_PROBE" in log and "entering booti" not in log, log
                 if dts:
                     assert (root / "observed.dtb").read_bytes() == tree.read_bytes()
+            if request == DIAG:
                 if report:
                     data = run("mtype", "-i", fat, REPORT)
                     assert data.endswith(b"END UXFDT\n") and b"bootargs" not in data and b"stale" not in data
                     assert "UXFDT.TXT saved" in log and all(x in data for x in report), (data, log)
+                    for line in data.decode().splitlines():
+                        if line.startswith(("HEAP", "INITRD", "layout=")) or "BLOCK" in line:
+                            print("UXFDT", name, line)
                 elif fault == "old log":
                     assert run("mtype", "-i", fat, REPORT) == b"preserve"
                 elif fault == "log directory":
@@ -463,29 +524,68 @@ def main():
             else:
                 assert run("mtype", "-i", fat, NEXT) == remaining, (name, log)
             if "BOOTI" in expected:
+                assert log.count("sandbox: continuing") == 1, log
                 assert (root / "source.dtb").read_bytes() == tree.read_bytes()
                 copy = root / "copy.dtb"
-                assert run("fdtget", "-ts", copy, "/chosen", "bootargs") == b"\n"
-                if pinned:
-                    assert "sandbox: continuing" in log, log
-                    for field, value in (("start", 0xbfd00000), ("end", 0xccd00000)):
-                        cells = run("fdtget", "-tx", copy, "/chosen", "linux,initrd-" + field)
-                        assert cells.split() == [b"0", f"{value:x}".encode()], cells
-                    raw = copy.read_bytes()
-                    offset = struct.unpack_from(">I", raw, 16)[0]
-                    assert struct.pack(">QQ", 0xbfd00000, 0xd000000) in raw[offset:offset + 64]
-                else:
-                    assert b"initrd" not in run("fdtget", "-p", copy, "/chosen")
+                check_final_tree(name, tree, copy, mib if pinned else 0)
                 for prop in ("/memory@80000000", "/reserved-memory/splash_region@b8000000"):
                     assert run("fdtget", "-tx", copy, prop, "reg") == run("fdtget", "-tx", tree, prop, "reg")
                 if PSTORE in dts:
                     assert run("fdtget", "-tx", copy, "/reserved-memory/ramoops@0xa7000000", "reg") == b"0 a7000000 0 400000\n"
-            print("PASS", name, flush=True)
+            print("PASS", name, f"rc={process.returncode}", flush=True)
 
-        case("208 MiB raw initrd through booti", UNIXNU, ["RELEASE", "BOOTI", "RETURN"],
-             dts=RD_ABL, sector=4096, ufs="stale", rd="ok", entry=True)
-        case("diagnostic checks initrd without load", DIAG, ["LEGACY"], entry=True,
-             dts=RD_ABL, rd="missing", report=(b"INITRD bfd00000..ccd00000", b"layout=PASS"))
+        # 预置五项，保证新增 initrd 远在保留表前 64 字节之外。splash、堆、
+        # 整个载荷保留窗及 RMTFS 首尾相邻，空版则使 /memory 恰止于堆尾。
+        extra = "".join(f"/memreserve/ {0x82000000 + i * 0x100000:#x} 4096; " for i in range(5))
+        for mib in (0, 176, 208):
+            layout = RD_ABL if mib else ABL
+            case(f"{mib} MiB through booti", UNIXNU, ["RELEASE", "BOOTI", "RETURN"],
+                 dts=layout.replace("/dts-v1/;", "/dts-v1/; " + extra), sector=4096, ufs="stale",
+                 rd="ok" if mib else "empty", mib=mib, entry=True)
+            bounds = ((b"HEAP bab00000..bfd00000", f"INITRD bfd00000..{RD_END[mib]:x} reserve-end=ccd00000".encode(),
+                       b"HEAP=PASS INITRD=PASS") if mib else
+                      (b"HEAP bab00000..c7cc0000", b"INITRD none", b"HEAP=PASS INITRD=NONE"))
+            case(f"{mib} MiB layout without load", DIAG, ["LEGACY"], entry=True,
+                 dts=layout, rd="missing" if mib else None, mib=mib, report=(*bounds, b"layout=PASS"))
+
+        def reject_window(name, layout, *reasons, mib=208, **opts):
+            # 同一冲突分别用纯诊断和完整的、摘要正确的配套卷验证。后者必须在
+            # FDT 副本、Image 和载荷首字被改写之前返回，不能借缺文件回退。
+            case("diagnose " + name, DIAG, ["LEGACY"], dts=layout, entry=True, mib=mib,
+                 rd="missing" if mib else None, report=(*reasons, b"layout=BLOCK"), **opts)
+            case("refuse " + name, UNIXNU, ["LEGACY"], dts=layout, entry=True, mib=mib,
+                 rd="ok" if mib else "empty", reject_layout=True, **opts)
+
+        def reg(layout, start, size=1):
+            return layout.replace("0x90000000 0 0x100000", f"{start:#x} 0 {size:#x}")
+
+        for mib, layout, end in ((0, ABL, 0xc7cc0000), (208, RD_ABL, 0xbfd00000)):
+            label = f"{mib} MiB heap"
+            reject_window(label + " last byte", reg(layout, end - 1), b"HEAP=BLOCK",
+                          f"reg {end - 1:x} +1 BLOCK".encode(), mib=mib)
+            reject_window(label + " memreserve", layout.replace(
+                "/dts-v1/;", "/dts-v1/; /memreserve/ 0xbab00000 4096;"),
+                b"memreserve bab00000 +1000 BLOCK", b"HEAP=BLOCK", mib=mib)
+            reject_window(label + " LMB", layout, b"LMB used bac00000", b"HEAP=BLOCK",
+                          b"RAM/LMB BLOCK", mib=mib, fault="heap busy")
+            reject_window(label + " source tree", layout, b"BLOCK source overlap", b"HEAP=BLOCK",
+                          mib=mib, before="cp.b 3000000 bab00000 1000; setenv prevbl_fdt_addr bab00000")
+        reject_window("DRAM bank ends inside heap", ABL, b"bank 0 +c7cbffff", b"HEAP=BLOCK",
+                      b"RAM/LMB BLOCK", mib=0, before="test_short_bank")
+        reject_window("empty heap lacks memory", ABL.replace("0x47cc0000", "0x47cbffff"),
+                      b"HEAP=0 INITRD=1", b"HEAP=BLOCK", mib=0)
+        # 独立覆盖整卷，恰好缺少堆的最后一个字节。
+        reject_window("payload heap lacks memory",
+                      RD_ABL.replace("0x57000000>", "0x3fcfffff>, <0 0xbfd00000 0 0xd000000>"),
+                      b"HEAP=0 INITRD=1", b"HEAP=BLOCK INITRD=UNVERIFIED")
+        reject_window("heap and initrd crossing", reg(RD_ABL, 0xbfc00001, 0x100000),
+                      b"HEAP=BLOCK INITRD=BLOCK")
+        reject_window("initrd first byte", reg(RD_ABL, 0xbfd00000),
+                      b"reg bfd00000 +1 BLOCK", b"HEAP=UNVERIFIED INITRD=BLOCK")
+        reject_window("176 MiB reserved tail", reg(RD_ABL, 0xcad00000),
+                      b"reg cad00000 +1 BLOCK", b"INITRD=BLOCK", mib=176)
+        reject_window("initrd last byte", reg(RD_ABL, 0xcccfffff),
+                      b"reg cccfffff +1 BLOCK", b"INITRD=BLOCK")
         case("initrd LMB collision", DIAG, ["LEGACY"], entry=True, rd="busy",
              dts=RD_ABL, report=(b"RAM/LMB BLOCK", b"layout=BLOCK"))
         for fault in ("old FD", "missing", "directory", "zero", "short", "oversized", "fake BPB", "corrupt", "busy"):
@@ -493,8 +593,6 @@ def main():
         for desc, layout in (
             ("short bank", ABL),
             ("memreserve", RD_ABL.replace("/dts-v1/;", "/dts-v1/; /memreserve/ 0xbfd00000 4096;")),
-            ("first byte", RD_ABL.replace("0x90000000", "0xbfc00001")),
-            ("last byte", RD_ABL.replace("0x90000000", "0xcccfffff")),
             ("secure pool", RD_ABL.replace("0 0 0 0xffffffff", "0 0xbfd00000 0 0xd000000")),
         ):
             case("initrd refuses " + desc, UNIXNU, ["LEGACY"], dts=layout, entry=True, rd="blocked")
@@ -646,7 +744,7 @@ def main():
         case("source too large", UNIXNU, [], before="mw.b 3000004 01 1")
         case("truncated source", UNIXNU, [], before="mw.l 3000004 0 1")
         case("header only", UNIXNU, [], before="mw.l 3000004 28000000 1")
-        case("empty memory", UNIXNU, [], dts=DTS.replace("0x40000000", "0"))
+        case("empty memory", UNIXNU, [], dts=DTS.replace("0x47cc0000", "0"))
         case("wrong splash", UNIXNU, [], dts=DTS.replace("0xb8000000", "0xb7000000"))
         case("missing ranges", UNIXNU, [], dts=DTS.replace("ranges;", ""))
         case("partial ranges", UNIXNU, [], dts=DTS.replace("ranges;", "ranges = [01];"))

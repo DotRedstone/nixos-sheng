@@ -39,8 +39,13 @@ DECLARE_GLOBAL_DATA_PTR;
 #define RD_BASE 0xbfd00000UL
 #define RD_CAP (208UL * SZ_1M)
 #define RD_END (RD_BASE + RD_CAP)
+/* SEC 在建立 MMU 前就用具名 DXE Heap 创建 HOB，不能借用其中任何一页。 */
+#define HEAP_BASE 0xbab00000UL
+#define HEAP_END (SHENG_INITRD_SIZE ? RD_BASE : 0xc7cc0000UL)
+#define HEAP_SIZE (HEAP_END - HEAP_BASE)
 
-static_assert(TREE_END <= 0xb8000000UL && 0xbab00000UL <= RD_BASE);
+static_assert(TREE_END <= 0xb8000000UL && 0xb8000000UL + 0x2b00000 == HEAP_BASE);
+static_assert(HEAP_SIZE == (SHENG_INITRD_SIZE ? 0x05200000UL : 0x0d1c0000UL));
 static_assert(RD_END == 0xccd00000UL);
 static_assert(!SHENG_INITRD_SIZE || (SHENG_INITRD_SIZE >= SZ_32M &&
 	      SHENG_INITRD_SIZE <= RD_CAP && !(SHENG_INITRD_SIZE % 512)));
@@ -86,16 +91,6 @@ static int next_request(bool encode)
 	return ret;
 }
 
-/* 覆盖 FD、SEC 栈和堆、Image 与带 booti 额外填充的 FDT。 */
-static bool conflicts(u64 start, u64 size)
-{
-	u64 end = start + size;
-
-	return end < start || (start < IMAGE_END && FD_BASE < end) ||
-	       (start < TREE_END && TREE_BASE < end) ||
-	       (SHENG_INITRD_SIZE && start < RD_END && RD_BASE < end);
-}
-
 /* 使用重定位时记录的映射边界，不能先解引用待检查的树来证明它可读。 */
 static bool in_dram(ulong addr, ulong len)
 {
@@ -130,7 +125,23 @@ struct layout_log {
 	char *data;
 	size_t used;
 	bool overflow;
+	bool heap_blocked, rd_blocked;
 };
+
+/* 实际占用逐窗记录。动态池的候选选址只作试算，不能记成已发生的冲突。 */
+static bool conflicts(u64 start, u64 size, struct layout_log *log)
+{
+	u64 end = start + size;
+	bool heap = start < HEAP_END && HEAP_BASE < end;
+	bool rd = SHENG_INITRD_SIZE && start < RD_END && RD_BASE < end;
+
+	if (log) {
+		log->heap_blocked |= heap;
+		log->rd_blocked |= rd;
+	}
+	return end < start || (start < IMAGE_END && FD_BASE < end) ||
+	       (start < TREE_END && TREE_BASE < end) || heap || rd;
+}
 
 static void __printf(2, 3) record(struct layout_log *log, const char *fmt, ...)
 {
@@ -257,7 +268,7 @@ static bool unallocated(const void *tree, int node, const char *name, struct lay
 			u64 first = base + pad;
 			u64 last = (base + span - bytes) & ~(alignment - 1);
 
-			fits |= !bytes || !conflicts(first, bytes) || !conflicts(last, bytes);
+			fits |= !bytes || !conflicts(first, bytes, NULL) || !conflicts(last, bytes, NULL);
 		}
 	}
 	record(log, "  %s size=%llx align=%llx\n", size ? "dynamic" : "placeholder",
@@ -286,7 +297,7 @@ static bool reservation(const void *tree, int node, const char *name, bool *psto
 		if (!size && len == 16 && !start &&
 		    (!strcmp(name, "demura_region_0") || !strcmp(name, "demura_region_1"))) {
 			result = "placeholder";
-		} else if (!size || conflicts(start, size)) {
+		} else if (!size || conflicts(start, size, log)) {
 			if (!*pstore && len == 16 && pstore_window(tree, node, name, start, size)) {
 				result = "PERSISTENT_LOG_OVERWRITE";
 				*pstore = true;
@@ -304,25 +315,36 @@ static bool check_lmb(struct layout_log *log)
 {
 	struct lmb *lmb = lmb_get();
 	u64 image = lmb_get_free_size(FD_BASE), tree = lmb_get_free_size(TREE_BASE);
+	u64 heap = lmb_get_free_size(HEAP_BASE);
+	bool heap_ok = in_dram(HEAP_BASE, HEAP_SIZE) && heap >= HEAP_SIZE;
 	bool ok = in_dram(FD_BASE, IMAGE_END - FD_BASE) && in_dram(TREE_BASE, TREE_SIZE) &&
-		  image >= IMAGE_END - FD_BASE && tree >= TREE_SIZE;
+		  image >= IMAGE_END - FD_BASE && tree >= TREE_SIZE && heap_ok;
 	int i;
 
 	record(log, "FD %lx..%lx free=%llx FDT %lx..%lx free=%llx\n",
 	       FD_BASE, IMAGE_END, image, TREE_BASE, TREE_END, tree);
+	record(log, "HEAP %lx..%lx free=%llx RAM/LMB=%s\n", HEAP_BASE, HEAP_END,
+	       heap, heap_ok ? "OK" : "BLOCK");
+	if (log)
+		log->heap_blocked = !heap_ok;
 	if (SHENG_INITRD_SIZE) {
 		u64 avail = lmb_get_free_size(RD_BASE);
+		bool rd_ok = in_dram(RD_BASE, RD_CAP) && avail >= RD_CAP;
 
-		record(log, "INITRD %lx..%lx reserve-end=%lx free=%llx\n",
-		       RD_BASE, RD_BASE + SHENG_INITRD_SIZE, RD_END, avail);
-		ok &= in_dram(RD_BASE, RD_CAP) && avail >= RD_CAP;
+		record(log, "INITRD %lx..%lx reserve-end=%lx free=%llx RAM/LMB=%s\n",
+		       RD_BASE, RD_BASE + SHENG_INITRD_SIZE, RD_END, avail, rd_ok ? "OK" : "BLOCK");
+		if (log)
+			log->rd_blocked = !rd_ok;
+		ok &= rd_ok;
+	} else {
+		record(log, "INITRD none\n");
 	}
 	for (i = 0; i < CONFIG_NR_DRAM_BANKS; i++)
 		if (gd->dram[i].size)
 			record(log, "bank %llx +%llx\n", (u64)gd->dram[i].start, (u64)gd->dram[i].size);
 	for (i = 0; i < lmb->used_mem.count; i++) {
 		const struct lmb_region *r = alist_get(&lmb->used_mem, i, struct lmb_region);
-		bool hit = conflicts(r->base, r->size);
+		bool hit = conflicts(r->base, r->size, log);
 
 		record(log, "LMB used %llx +%llx flags=%x %s\n", (u64)r->base, (u64)r->size,
 		       r->flags, hit ? "BLOCK" : "clear");
@@ -338,7 +360,7 @@ static bool safe_layout(const void *tree, struct layout_log *log)
 	int reserved = fdt_path_offset(tree, "/reserved-memory");
 	int splash = fdt_path_offset(tree, "/reserved-memory/splash_region");
 	bool image_ok = false, tree_ok = false, pstore = false, ok = true;
-	bool rd_ok = !SHENG_INITRD_SIZE;
+	bool heap_ok = false, rd_ok = !SHENG_INITRD_SIZE;
 	const fdt64_t *reg;
 	int len, i, node;
 	u64 start, size;
@@ -366,10 +388,16 @@ static bool safe_layout(const void *tree, struct layout_log *log)
 			ok = false;
 		image_ok |= start <= FD_BASE && start + size >= IMAGE_END;
 		tree_ok |= start <= TREE_BASE && start + size >= TREE_END;
+		heap_ok |= start <= HEAP_BASE && start + size >= HEAP_END;
 		rd_ok |= start <= RD_BASE && start + size >= RD_END;
 	}
-	if (!image_ok || !tree_ok || !rd_ok || !ok) {
-		record(log, "BLOCK memory coverage\n");
+	if (log) {
+		log->heap_blocked |= !heap_ok;
+		log->rd_blocked |= !rd_ok;
+	}
+	if (!image_ok || !tree_ok || !heap_ok || !rd_ok || !ok) {
+		record(log, "BLOCK memory coverage FD=%d FDT=%d HEAP=%d INITRD=%d\n",
+		       image_ok, tree_ok, heap_ok, rd_ok);
 		ok = false;
 	}
 	reg = splash < 0 ? NULL : fdt_getprop(tree, splash, "reg", &len);
@@ -383,11 +411,14 @@ static bool safe_layout(const void *tree, struct layout_log *log)
 		ok = false;
 	}
 	for (i = 0; i < fdt_num_mem_rsv(tree); i++) {
+		bool hit;
+
 		if (fdt_get_mem_rsv(tree, i, &start, &size))
 			return false;
+		hit = conflicts(start, size, log);
 		record(log, "memreserve %llx +%llx %s\n", start, size,
-		       conflicts(start, size) ? "BLOCK" : "clear");
-		ok &= !conflicts(start, size);
+		       hit ? "BLOCK" : "clear");
+		ok &= !hit;
 	}
 	fdt_for_each_subnode(node, tree, reserved) {
 		const char *name = fdt_get_name(tree, node, &len);
@@ -441,7 +472,7 @@ static int inspect_tree(struct layout_log *log)
 		record(log, "BLOCK source length\n");
 		return CMD_RET_FAILURE;
 	}
-	if (conflicts(addr, size)) {
+	if (conflicts(addr, size, log)) {
 		record(log, "BLOCK source overlap\n");
 		ok = false;
 	}
@@ -501,6 +532,10 @@ static int prepare_tree(bool diagnostic)
 		return CMD_RET_FAILURE;
 	record(&log, "UXFDT v1 preboot layout only, no jump\n");
 	ret = inspect_tree(&log);
+	/* 源树无效或提前退出时不能给未检完的窗口签发 PASS。 */
+	record(&log, "HEAP=%s INITRD=%s\n",
+	       log.heap_blocked ? "BLOCK" : ret ? "UNVERIFIED" : "PASS",
+	       !SHENG_INITRD_SIZE ? "NONE" : log.rd_blocked ? "BLOCK" : ret ? "UNVERIFIED" : "PASS");
 	record(&log, "layout=%s\nEND UXFDT\n", ret ? "BLOCK" : "PASS");
 	/* 即使布局不合格也要保留证据。日志截断或旧文件存在时不写。 */
 	ret = log.overflow || sheng_esp_save_report(log.data, log.used);
@@ -517,7 +552,7 @@ static bool reserved_initrd(const u8 *fv)
 		u64 base, size;
 		u32 hob, resource, caps, type, cache, pad;
 	} map[] = {
-		{ "DXE Heap", 0xbab00000, 0x05200000, 1, 0, 0x703c07, 7, 1, 0 },
+		{ "DXE Heap", HEAP_BASE, RD_BASE - HEAP_BASE, 1, 0, 0x703c07, 7, 1, 0 },
 		{ "Sheng Initrd", RD_BASE, RD_CAP, 1, 5, 0x703c07, 0, 1, 0 },
 	};
 	uint i;
@@ -552,8 +587,11 @@ static int check_fv(void)
 	/* 同盘摘要负责传输校验。允许执行的整个卷由固件构建时固定。 */
 	if (ok) {
 		sha256_csum_wd(fv, FD_SIZE, actual, CHUNKSZ_SHA256);
-		ok = !memcmp(expected, actual, sizeof(expected)) &&
-		     (!SHENG_INITRD_SIZE || reserved_initrd(fv));
+		ok = !memcmp(expected, actual, sizeof(expected));
+		if (ok && SHENG_INITRD_SIZE && !reserved_initrd(fv)) {
+			puts("UniXNU: FD lacks paired DXE Heap and Sheng Initrd descriptors\n");
+			ok = false;
+		}
 	}
 	unmap_sysmem(fv);
 	volume_ready = tree_ready && ok;
