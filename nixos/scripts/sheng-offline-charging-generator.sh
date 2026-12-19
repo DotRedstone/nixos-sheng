@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 set -eu
 
 # A generator runs again at daemon-reload. Resolve once and retain both normal
