@@ -217,9 +217,16 @@ static bool unallocated(const void *tree, int node, const char *name, struct lay
 		bytes = fdt64_ld(size);
 		if (!bytes)
 			return false;
-	} else if (align || !((!ranges && listed(name, empty, ARRAY_SIZE(empty))) ||
-			      (!strcmp(name, "ramoops_region") &&
-			       exact_string(tree, node, "compatible", "ramoops")))) {
+	} else if (align) {
+		if (ranges || strcmp(name, "oem_vm_region@f7c00000") ||
+		    alignment != 0x400000 ||
+		    !exact_string(tree, node, "compatible", "shared-dma-pool") ||
+		    !fdt_getprop(tree, node, "reusable", NULL) ||
+		    fdt_getprop(tree, node, "no-map", NULL))
+			return false;
+	} else if (!((!ranges && listed(name, empty, ARRAY_SIZE(empty))) ||
+		     (!strcmp(name, "ramoops_region") &&
+		      exact_string(tree, node, "compatible", "ramoops")))) {
 		return false;
 	}
 	if (ranges && (!rlen || rlen % 16))

@@ -57,6 +57,7 @@ POOL = """qseecom_region {
 PLACEHOLDERS = """
     xbl_dt_log_merged@81a00000 { no-map; };
     trust_ui_vm_region@f3800000 { no-map; };
+    oem_vm_region@f7c00000 { compatible = "shared-dma-pool"; reusable; alignment = <0 0x400000>; };
     ramoops_region { compatible = "ramoops"; alloc-ranges = <0 0 0xffffffff 0xffffffff>; };
     demura_region_0 { reg = <0 0 0 0>; };
     demura_region_1 { reg = <0 0 0 0>; };
