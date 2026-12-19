@@ -1,10 +1,11 @@
 # sheng 三系统交接与独立根存储
 
-适用 Xiaomi Pad 6S Pro 12.4（SM8550）。基线为 `sheng@15c3d7b`，实验仅覆盖
-B 槽 Preview 版 U-Boot、一级 EFI 菜单及跨复位启动 BootShim → Mu-Silicium 的空
-ramdisk 探针。**尚未证实 BootShim 已在本机执行。** 第三项 UniXNU 用于验证
-固件点亮，不含 iPadOS、OS 负载、分区工具或安装流程。先用第 5 节的
-`unixnu-fdt` 采集当前启动的布局，复核后再决定是否允许第一次跳转。
+适用 Xiaomi Pad 6S Pro 12.4（SM8550）。基线为 `sheng@15c3d7b`。据设备验收记录，
+`d68794e` 的空探针已通过活树诊断，显式选择 UniXNU 后经 B 槽 U-Boot → BootShim
+点亮 Mu-Silicium / UniXNU 界面。2026-12-20 的 `UXFDT.TXT` 记录了旧布局通过。
+**新增的非空 initrd 和调整过内存表的 FD 仅做过离线验证。** 208 MiB FAT32 验收卷
+仅含识别菜单，不含操作系统。必须为新版重新执行第 5 节诊断。识别卷、进入 DarwinBoot、
+启动 XNU、挂载独立根是四个不同的验收点。
 
 **不能签署 userdata 零风险。** 本级一次性交接只写经检查的 ESP 上的
 `NEXT.ENV`，显式诊断还会创建 `UXFDT.TXT`。固件变量、后级驱动与原生根另有写入路径。
@@ -33,7 +34,7 @@ LMB 分配、是否跳转、是否仅丢失画面。普通 `bootmenu 15` 未带 
 | CPU | `cmd/booti.c` 走 Linux ARM64 启动路径，关闭中断。`arch/arm/lib/bootm.c` 经 `bootm_final` 静止设备、移除带标志的设备，再由 `cleanup_before_linux` 处理缓存。当前 `CMO_BY_VA_ONLY=n`，关闭并失效 I-cache，正常 D-cache 开启时清 SCTLR.C/M、清理数据缓存和 TLB | 不另发 `dcache off`、`go` 或手动改 MMU。若 C 位本来为零，`dcache_disable()` 有提前返回，实际 SCTLR 需在入口测量 |
 | EL 和寄存器 | `ARMV8_SWITCH_TO_EL1=n`。按 `transition.S`，AArch64 从 EL1/EL2 可直接分支，从 EL3 按宏转换。x0 是最终 FDT，x1–x3 为 0。SEC 的 `ModuleEntryPoint.S` 选 SP_ELx、保存 x0、处理缓存并区分 EL1/EL2 | 记录跳前 CurrentEL，不能假定或强制 EL1。跳后 EL、DAIF、SCTLR、x0 尚未测量。参见 [Arm64 启动协议](https://docs.kernel.org/arch/arm64/booting.html) |
 | FDT | 留存附带树有 splash，但 `memory@a0000000/reg` 长度为 0，`/chosen/bootargs` 非空。ARM 的 `arch_fixup_fdt` 可用 `gd->dram` 回填首个内存节点，不能断定交给固件的是零长度表 | 使用 `prevbl_fdt_addr` 的副本，不用 `OF_EMBED` 控制树或 ESP 静态树，检查真实 RAM 和保留区。最终树还会经 U-Boot fixup |
-| 命令行和 initrd | `setenv bootargs` 删除变量，`fdt_chosen()` 缺少变量时可保留原属性。锁定版本删除不存在的变量也返回成功。BootShim 不解析字符串 | 同时清环境变量和副本中的 bootargs 字符串，删除旧 `linux,initrd-start/end`，`booti` 显式传 `-`。这是隔离 Android 状态的选择，未发现 BootShim 要求空参数 |
+| 命令行和 initrd | `setenv bootargs` 删除变量，`fdt_chosen()` 缺少变量时可保留原属性。BootShim 不解析字符串 | 同时清环境变量和副本中的 bootargs 字符串，删除旧 `linux,initrd-start/end`。空探针显式传 `-`，非空卷由 booti 回填地址。这是隔离 Android 状态的选择，未发现 BootShim 要求空参数 |
 
 ### 定位规则与实际依赖
 
@@ -59,7 +60,13 @@ v0 的 `kernel_addr=0x8000` 是 Android 容器字段。原始 ARM64 Image 头另
 | `[0xa7400000,0xa8000000)` | 固件后续栈、页表、堆、FV 和保留区，按整段保守检查 |
 | `[0xa8000000,0xa83000c0)` | BootShim 和 FD 源。与目标无交集 |
 | `[0xb4000000,0xb4200000)` | 8 字节对齐的工作树。先留出 `CONFIG_SYS_FDT_PAD=0x3000`，`fdt_high=~0` 原地交给 booti |
+| `[0xb602f000,0xb610fe58)` | 12 月 20 日 EL1 的 x0 源树，长度 `0xe0e58`。每次重新取值，只读 |
 | `[0xb8000000,0xbab00000)` | 3048×2032、32 bpp 的 Display Reserved，拒绝地址或大小不符的 splash |
+| `[0xbab00000,0xbfd00000)` | 载荷版 Mu 的 DXE Heap，82 MiB |
+| `[0xbfd00000,0xccd00000)` | 载荷版固定预留 208 MiB，实际末端为基址加核准长度 |
+| `[0xccd00000,0xccf80000)` | LMB 与 Mu 内存表的 RMTFS，2.5 MiB，禁止使用 |
+| `[0xccf80000,0xd4d00000)` | 至下一段 MPSS 前仅 125.5 MiB，不合并使用 |
+| `[0xd4d00000,0xd8000000)` | ABL `mpss_dsm_region`，51 MiB，禁止使用 |
 
 `sheng_handoff prepare` 在 ARM64 上核对保存的 x0 来源。先按重定位时的
 `gd->dram[]` 检查最小树头，再按 `totalsize` 检查整段不回绕、在同一 bank 内且
@@ -96,7 +103,7 @@ Linux 的 `sm8550-xiaomi-sheng.dts` 和实机 ABL 布局把同一段交给 ramoo
 无尺寸、选址范围及 `no-map`。动态池检查非零双 cell 尺寸、对齐、选址范围与
 回绕。`alloc-ranges` 表示允许 Linux 分配的范围，尚未给出物理占用。
 若选址受限且找不到避开交接窗口的对齐位置则拒绝。任何实际 `reg` 仍逐段检查，包括 TZ、HYP、
-PIL、QSEE、显示与未知节点。该规则只适用于此空 ramdisk 固件探针。
+PIL、QSEE、显示与未知节点。载荷版将完整 initrd 窗口纳入同一检查，没有新增豁免。
 
 BootShim 只保留 x0。SEC 将入口参数传入 HOB，`ShengBootMemoryDxe` 按 FDT
 的 memory 和 reserved-memory 补充 GCD 内存，缺树时可跳过，无法据此认定
@@ -104,6 +111,38 @@ SEC 必然停机。`SHENG_VENDOR_HW=0` 的 `SimpleFbDxe` 从平台内存描述�
 取得基址及几何。上游 `scripts/sheng-abl-dtb.py` 的 splash 节点旨在让 **ABL**
 保留显示，后级换树不能让已关闭的面板恢复。B 槽 v4 的 ABL 输入也不同于
 直接启动上游 v0。需分别验证扫描是否持续、GOP 是否安装和菜单是否绘制。
+
+### 208 MiB 卷在三个阶段的所有权
+
+1. **U-Boot**。实机低 bank 为 `[0x811d0000,0xd8000000)`。表面上的
+   `[0xbb000000,0xd4d00000)` 共 413 MiB，RMTFS 将它分成 285 和 125.5 MiB。
+   即使从 `0xbe000000` 起算也有 237 MiB 连续空间。选前一段的最高 208 MiB，
+   保留尽可能大的低端 DXE 堆。不能只看 ABL 的静态节点，RMTFS 也必须按 LMB 扣除。
+   编译期断言窗口位于 splash 后、止于 RMTFS。运行时核对 bank、memory、LMB、
+   x0 源、FDT 保留表、各非零 reg 和受限动态池。先验证整图再复制树，最后在
+   读卷之前重查目标的 LMB 空间，此时 Image 已由 fatload 登记。任一步失败均不跳转。
+2. **Mu SEC 和 DXE**。`uefi-sheng-device@66421cb` 的 `MemoryMapLib.c:52–63`
+   原将 `[0xbab00000,0xc7cc0000)` 交给 DXE Heap，后到 `0xccd00000` 也是
+   ConventionalMemory。`SiliciumPkg/Sec/Sec.c:97–115` 在 DXE 前使用具名堆建 HOB。
+   `ShengBootMemoryDxe.c:178–248` 只给 GCD 未描述的低地址内存补洞，扣除收集到的
+   静态非零 reg，不按 /chosen 或 FDT 保留表回收已经发布的堆。
+   **原 FD 不能直接搭配非空卷**。配套[内存表补丁](../nixos/patches/unixnu/0001-sheng-reserve-initrd.patch)
+   缩短堆、移除相交的 gap，用 `MEM_RES / Reserv / WRITE_BACK_XN` 保留并映射完整窗口。
+   转换器与 U-Boot 均要求连续的两条 72 字节小端描述符和独立 FD 摘要。描述符检查仅防误配，
+   `MemoryInitPeiLib/MemoryInitPei.c:AddHob` 为该条目建立保留资源 HOB，
+   `MemoryPeim` 按原址映射。新版仍需验证缩小后的堆、GCD、读卷期间内容稳定性及 GOP。
+3. **UniXNU**。`UniXNURamDiskDxe.c:133–202` 从 HOB 所指 FDT 读取 /chosen 的
+   `linux,initrd-start` 和 `linux,initrd-end`，每项为 4 或 8 字节大端整数，末端不含。
+   长度向上取整到 512 字节，以 `(UINT8 *)(UINTN)Start` 原址发布只读 Block I/O。
+   AArch64 上解析器支持 4 GiB 以上地址，但 `[0x8c0000000,0xa00000000)` 已在
+   静态表作为可分配 RAM，高处还有 LMB 占用。没有独立预留、映射与硬件验收，不选高址。
+
+锁定 U-Boot 启用 `CONFIG_SUPPORT_RAW_INITRD` 和 `CONFIG_SYS_BOOT_RAMDISK_HIGH`。
+工作树先清除旧属性，`initrd_high` 与 `fdt_high` 均置为全 1。
+满卷执行 `booti 0xa8000000 0xbfd00000:0xd000000 0xb4000000`。
+`cmd/booti.c`、`boot/image-board.c` 及 `boot/fdt_support.c:fdt_initrd` 原地保留卷，
+写入两 cell 的 `<0 0xbfd00000>`、`<0 0xccd00000>` 和相应的 FDT 保留项。
+小卷按实际长度传递，例如 176 MiB 末端为 `0xcad00000`，整段 208 MiB 仍须安全。
 
 ## 2. 一级菜单与一次性请求
 
@@ -162,7 +201,10 @@ UniXNU 请求时只清零并回退。**普通 Preview 构建不批准任何 FD**
    （允许 `efi_init_early()`），在 EFI 取得 LMB 页之前检查 ABL 树与内存，
    限长读探针，校验长度、转换后 shim 摘要、卷头、编译期固定的完整 FD
    SHA-256 以及同盘的全文件 SHA-256。
-   通过后才释放 ACM、清空 bootargs、执行 `booti 0xa8000000 - 0xb4000000`。
+   `sheng_handoff initrd` 再核实 ESP 和已清零请求。空探针只接受文件缺失或零字节，
+   参数为 `-`。载荷版只读同一分区的 `/SHENG/UNIXNU-INITRD.img`，严格匹配编译期长度、
+   足量读取、FAT32 BPB 和独立 SHA-256，成功才设置地址和长度。两版都不导入 ESP 上的参数，
+   不允许缺卷时静默降级。全部通过后才释放 ACM、清空 bootargs、执行 booti。
    仅退回 shell 无法恢复 EFI 分配前的内存图。全文件摘要与文件同盘，检测损坏
    但不能认证来源。EFI 程序及探针均须另行校验来源和回读哈希。
 
@@ -220,7 +262,7 @@ EFI 可写句柄和文件系统发布条件，并限制 FAT 写目标和扇区�
   的 `UniXNURamDiskDxe` 从 FDT 的 initrd 属性发布只读 Block I/O，供 FAT 暴露
   启动负载。另有 `UniXNULib/Slice.c` 按 EFI GPT 分区名匹配切片，是否启用由
   负载配置决定。不能把通用切片示例当作本机原生根路径。无 initrd 只测固件，
-  后续还要另行规划 FAT payload、XNU、ADT、信任缓存、策略和内存窗口。
+  可识别验收卷只测 FAT 配置来源。XNU、ADT、信任缓存、策略和持久化须另行验收。
 - [DarwinBoot 3c75734](https://github.com/UniXNU/DarwinBoot/blob/3c75734014cdab0acd9541e88057b7606ee7ae08/DarwinBootPkg/Driver/DarwinBoot.c)
   消费 Request 的内核、设备树、BootArgs 和可选 RAMDisk 等数据。此版未在该驱动
   发现按 GPT 名字寻找 Android 根分区的逻辑。XNU BootArgs 与前级 Linux FDT
@@ -253,6 +295,11 @@ EFI 可写句柄和文件系统发布条件，并限制 FAT 写目标和扇区�
 给定布局为 `userdata → linux (76.7 GiB) → linux-boot (1 GiB)`。
 容量为近似值。第 2 节的 sda 样本共 32 个表项，已用 31 个，仅剩一个名额。
 空表项不代表存在未分配的连续空间，不为新增分区扩表或移动现有 ESP。
+2026-12-20 的 `02-ufs-esp.txt` 中 sda31 对应 4096 B LBA
+`63745024..64006911`（含末块）。分区约 1023 MiB，FAT 报告 1021 MiB、
+剩余约 327 MiB。一次放入 208 MiB 卷后约余 119 MiB，另计 FD、EFI、簇开销和
+世代升级空间。按安装当时的可用字节核算，不能假设能同时存放两卷。先离机备份，
+容量不足即停，无需清理旧世代、占用 sda32 或重分区。
 本项目早期扩容文档中的历史容量不能用于计算 LBA。
 [上游分区工具](https://unixnu.com/zh/porting/dual-system-partition)要求 userdata
 位于末尾并会调整 F2FS，直接写入[默认根镜像](https://unixnu.com/zh/concepts/userdata)
@@ -294,6 +341,23 @@ EFI 可写句柄和文件系统发布条件，并限制 FAT 写目标和扇区�
    确认其空间可释放且其他分区未漂移，再撤销新表项、恢复 linux 原边界和校验主备表，
    最后检查并扩回 ext4。遇到错位、文件损坏或 GPT 不一致，停止自动恢复，按已验证的
    离线镜像恢复受影响的 Linux 数据。任何回退都不得改写 userdata。
+
+### 从一级菜单直接进入 DarwinBoot 的最小改动
+
+直进仅针对已显式选中的一次 `unixnu` 请求。保持原 U-Boot 默认项、充电和维护分支，
+不向一级 EFI 写持久 BootOrder。以下仅为后续受控构建方案，验收卷不自动启动内核。
+
+| 阶段 | 已核对的本地实现 | 建议 |
+| --- | --- | --- |
+| Mu BDS | `SiliciumPkg.dsc.inc` 的 `PcdPlatformBootTimeOut` 为 3，编译后 BdsDxe 的 AutoGen 值相符。`BdsEntry.c:BdsWait` 读取该值。`UniXNUDxe` 将 FV 应用排在 Mu 自身 BootOrder 首位 | 先保留。若实测确实等待，在 sheng 专用 DSC 构建副本将有效 PCD 设为 0，检查 AutoGen、运行时变量、优先启动键和 BootNext 顺序。保留可恢复的原 FD |
+| 配置来源 | `UniXNULib/Main.c` 先连接控制器，`Config.c:1530–1591` 先试应用卷再枚举其他 SimpleFileSystem。无配置可进入内建菜单（超时 10 秒、可枚举其他加载器） | 确保只有 RAM 卷有 `EFI/UniXNU/unixnu.toml`。设备验收须确认来源，不能仅凭出现菜单判定。自动模式应在来源不符或解析报错时停在人工选择 |
+| 配置生成 | `UniXNU@e67a79e/scripts/unixnu/payload.py:223–246` 从设备的 `[payload]` 生成 `[boot]`，缺省 3 秒，`default = "xnu"`。sheng 的 `loader = "firmware"` 对应 FV 中的 DarwinBoot | 在独立 profile 副本把 `payload.timeout` 设为整数 0，重打卷并重新绑定。核对卷内唯一默认项 `id = "xnu"`、`type = "xnu"`、`path = "Payloads/kernel.macho"`、无确认要求和 `kits.autoload = false`。去掉安装、重置数据与持久化入口，不再链载另一个 EFI |
+| 渲染及失败 | `UniXNULib/Menu.c:114–155` 先绘制再判断零超时。负值在有输入时等候，无输入改用 `fallback_timeout`。`Main.c:121–169` 出错后禁用常规倒计时，无输入仍可走回退计时 | 零超时能免确认，仍可能闪屏。若需完全跳过二级绘制，只在临时固件补丁中让第一次有效默认 XNU 选择早于 `UniXNUUiDrawFrame`，保留正常驱动连接、策略检查和 `UniXNUBootEntry`。按键、确认、未知配置或一次失败即退回界面，无输入也禁止自动重试失败项 |
+
+DarwinBoot 消费的是 UniXNU 提交的内核、ADT、参数与可选数据盘。配置中的
+`initrd = "Payloads/scratch-data.img"` 指卷内数据盘，不能把外层 FAT32 卷传作该数据盘。
+应先单独核对合法来源的系统文件、设备专属输入、信任缓存和驱动写入范围。
+U-Boot 绑定卷的摘要并不能约束 Mu 从其他卷选择配置，也不能保证 XNU 不写盘。
 
 ## 4. 离线复验
 
@@ -337,21 +401,22 @@ python3 scripts/test-unixnu-uboot.py "$work/preview.img" "$work/sandbox/u-boot" 
 
 宿主机 Nix 编译器若未自动发现 OpenSSL，可为 sandbox 构建设置
 `NIX_CFLAGS_COMPILE="$(pkg-config --cflags openssl)"` 和
-`NIX_LDFLAGS="$(pkg-config --libs-only-L openssl)"`。沙盒使用 3072 MiB 虚拟 RAM。
+`NIX_LDFLAGS="$(pkg-config --libs-only-L openssl)"`。沙盒使用 3584 MiB 虚拟 RAM。
 
 沙盒提取 Direct 与绑定版 Preview 的编译后环境命令，实际运行的 C 校验器
 绑定测试生成的固件卷。另对交叉产物核对绑定值、未绑定版本和转换后的完整卷。
 新增合成 4 KiB 双盘、32/96 项短表、切槽、损坏主备表、动态池、精确 pstore、
 相邻及额外重叠，以及诊断单次消费、旧日志保护和充电、维护、回退失败用例。
-模拟 booti 前根据实际选中的分区回读零长度请求，覆盖第 31 项 ESP 与第 44 项
-槽位差异同时存在的交接。
+在模拟复位时根据实际选中的分区回读零长度请求，覆盖第 31 项 ESP 与第 44 项
+槽位差异同时存在的交接。非空用例另建绑定版沙盒与 208 MiB FAT32 卷，使用同版 ARM64
+定位函数和实际 booti 命令，回读最终 FDT 的两个属性、保留项和源树完整性。
 
 | 验证层 | 已验证 | 未覆盖 |
 | --- | --- | --- |
 | Nix | x86_64 主机交叉构建文本 Direct V4、图形 Preview V4 和 AA64 PE32+ EFI，检查头、尺寸、DTB、配置、命令、导入表、内存原语及浮点指令。全平台 flake 离线求值通过 | 其他平台的实际构建、ABL 接受性和硬件运行 |
 | EFI 主机测试 | 以模拟协议运行实际 `efi_main`，验证目录、分页、触控、按键、默认项、GUID、属性、目标字节及拒写。对照 `5dc6ae5` 的 3048×2032 首页、Android 焦点与世代页，三个 PPM 逐字节相同 | 实机 GOP、NT36532E、物理键、EFI 设备路径与退出 |
-| sandbox64 | 从两个 V4 提取真实命令，使用补丁 0009（总线替为 host）、0010、0013、`sheng_handoff`、`bootefi hello`、`efidebug dh`、临时 GPT/FAT、libfdt、LMB 和 SHA-256。覆盖 512 B 与 4 KiB 设备、读写失败和跨进程重启、歧义分区、协议发布、充电、维护、源树边界、重算摘要的坏卷头及坏正文 | 沙盒只绑定合成 FD，UI 和标准加载器使用替身，模拟按键、Android 入口、reset 及最终 booti。进程切换只模拟写入完成后中断，不覆盖扇区撕裂、真实掉电或 ARM64 执行 |
-| 工具与存储 | 6 组转换、12 组 Android 配置、两版 ShengUfs 共 8 项断言通过 | 真实 UFS 读写、GPT 调整、根文件系统启动 |
+| sandbox64 | 202 项。提取 V4 命令，使用补丁 0009（总线替为 host）、0010、0013、临时 GPT/FAT、真实 C 检查、EFI 协议、LMB 与 SHA-256。覆盖缺卷、短读或超长、伪造 BPB、错误摘要、旧 FD、边界重叠、充电、维护和回退 | 常规回归使用合成 FD，空探针模拟 booti。非空在 sandbox 最终跳转处返回。另用留存 ABL DTB、新 FD 和验收卷回放诊断及交接，未复现硬件 LMB、DMA、真实掉电或 ARM64 执行 |
+| 工具与存储 | 9 组转换、12 组 Android 配置、两版 ShengUfs 共 8 项断言通过 | 真实 UFS 读写、GPT 调整、根文件系统启动 |
 
 ### 为单个空 ramdisk 探针绑定 FD
 
@@ -373,7 +438,7 @@ nix build --offline --no-write-lock-file --impure --expr '
   }' -o "$work/boot_b.img"
 ```
 
-仅支持固定 shim 和 3 MiB 卷，输入上限 8 MiB，拒绝非空 initrd、未知指令摘要、
+仅支持固定 shim 和 3 MiB 卷，v0 头、内核与页填充合计上限 8 MiB。此模式拒绝非空 initrd、未知指令摘要、
 二次转换、非 sheng DTB 和已有输出目录。DTB 按原始 NUL 分隔的 compatible 列表核对。
 转换器与 `sheng_handoff fv` 共同检查指定 `sheng.fdf` 外层卷的长度、签名、72 字节头、
 修订 2、16 位校验和、768 × 4096 字节块表及零终止项。合成测试只构造合法头，
@@ -381,11 +446,77 @@ nix build --offline --no-write-lock-file --impure --expr '
 **原始二进制**摘要 `UNIXNU-UEFI.sha256`，不要用文本清单替代。附带 DTB、空
 initrd 和 JSON 留在主机。更换 shim 必须重审代码、布局、转换前后摘要及测试。
 
-## 5. 先采活树，再验证首次跳转
+### 绑定非空 payload.img
+
+1. 仅在已备齐依赖的 `uefi-sheng-device@66421cb` **临时源码副本**上执行以下步骤。
+   保留 `UniXNU-sheng@965460a` 的固件 defines、原厂输入校验、Mu BaseCore 的
+   `Resources/MuPatches/Gic-Spurious.patch` 和 UniXNU、DarwinBoot 包路径。
+   本地用隔离的 LLVM 18 和 BaseCore `8f10084c`，按 `scripts/unixnu/firmware.py`
+   设置 EDK 环境，在 sheng 平台目录所属的 WORKSPACE 构建。
+
+```sh
+patchfile=$PWD/nixos/patches/unixnu/0001-sheng-reserve-initrd.patch
+(
+  set -eu
+  cd "$MU_COPY"
+  git apply --check "$patchfile"
+  git apply "$patchfile"
+  build -p Platforms/Xiaomi/shengPkg/sheng.dsc -a AARCH64 -b DEBUG -t CLANGPDB \
+    -D FD_BASE=0xa7100000 -D FD_SIZE=0x300000 -D FD_BLOCKS=768 \
+    -D ENABLE_SECUREBOOT=1 -D DEVICE_MODEL=sheng -D MEMORY_PROTECTION=TRUE \
+    -D SHIP_MODE=FALSE -D BUILDID_STRING=sheng-research
+  cd Build/shengPkg/DEBUG_CLANGPDB/FV
+  grep -E 'UniXNURamDiskDxe|ShengBootMemoryDxe|DarwinBoot|UniXNU$' Guid.xref
+  sha256sum SILICIUM_UEFI.fd
+)
+```
+
+2. 复核 FD 来源、静态描述符及 FV 模块。用上游 `scripts/unixnu/bootimg.py` 的
+   v0 封装约定组合原始 shim、新 FD 和已核准的 sheng DTB。外置卷模式的
+   `PAYLOAD_V0` 必须含新 FD 且 ramdisk 为空。已有内嵌完整卷的同版 v0 时，省略
+   下文的 `--payload "$PAYLOAD_IMG"`。两种方式互斥，v0 总长至多 216 MiB。
+   本地交付的 `out/unixnu-conversion/reserved-v0.input` 可作为外置卷模式的
+   `PAYLOAD_V0`，含配套 FD，无 ramdisk。该 v0 只作主机输入，绝不能直接刷入 B 槽。
+3. 只验证读卷时，执行 `python3 scripts/make-unixnu-test-volume.py "$work/payload.img"`。
+   它按上游 mtools 方式创建 425984 个 512 B 扇区，只有返回固件与重启菜单。
+   实际系统卷应来自独立核准的上游构建记录。设备 README 写 208 MiB，
+   `board.toml:51–60,168–190` 的 27 默认配置为 176 MiB，17、26 覆盖为 208 MiB。
+   以最终卷的核准字节数为准。接受 32 至 208 MiB，要求整扇区且 FAT32 簇数、
+   分配表及总扇区数与尺寸相符。BPB 检查不验证文件系统全部内容。
+4. 从各自可信记录导出新 FD 的 `SHENG_FD_SHA256`、整卷的 `SHENG_INITRD_SHA256`
+   和十进制 `SHENG_INITRD_SIZE`（满卷为 `218103808`）。Nix 不读取二进制。
+
+```sh
+(
+  set -eu
+  export SHENG_FD_SHA256 SHENG_INITRD_SHA256 SHENG_INITRD_SIZE
+  python3 scripts/prepare-unixnu-uboot.py "$PAYLOAD_V0" "$work/with-rd" \
+    --fd-sha256 "$SHENG_FD_SHA256" --initrd-sha256 "$SHENG_INITRD_SHA256" \
+    --payload "$PAYLOAD_IMG"
+  test "$(stat -c %s "$work/with-rd/UNIXNU-INITRD.img")" = "$SHENG_INITRD_SIZE"
+  fsck.fat -n "$work/with-rd/UNIXNU-INITRD.img"
+  nix build --offline --no-write-lock-file --impure --expr '
+    let f = builtins.getFlake ("git+file://" + (toString ./.) + "?dir=nixos");
+    in f.packages.x86_64-linux.shengUbootUiPreviewBootimg.override {
+      unixnuFdSha256 = builtins.getEnv "SHENG_FD_SHA256";
+      unixnuInitrdSha256 = builtins.getEnv "SHENG_INITRD_SHA256";
+      unixnuInitrdSize = builtins.fromJSON (builtins.getEnv "SHENG_INITRD_SIZE");
+    }' -o "$work/boot-rd.img"
+  python3 scripts/test-unixnu-uboot.py "$work/boot_b.img" "$work/sandbox/u-boot" \
+    "$work/shim.bin" --direct "$work/direct.img" --payload-firmware "$work/boot-rd.img"
+)
+```
+
+更换任何一卷须重新审批和构建配对 Preview，仅替换 ESP 文件会被拒绝。
+不从同盘的文本摘要或 JSON 导入 initrd 地址、长度或哈希。菜单仍只检测 bin 和
+旁置摘要的外观，确认请求后由 preboot 校验完整配对。此设计不要求 EFI 读取大卷。
+
+## 5. 先采活树，再验证读卷
 
 以下仅供另行授权的设备验收。使用第 4 节同一待测提交生成的绑定版
 `boot_b.img`、配套 EFI 和探针，禁止混用旧产物或把文本 Direct 当作 Preview。
-`out/unixnu-preview/` 是实验分支的交付目录。第 6 节集成后需重新构建和制表。
+`out/unixnu-preview/` 为 208 MiB 菜单验收卷版，`out/unixnu-preview-empty/`
+为原 FD 的空探针对照。分别制表，整组选择。第 6 节集成后需重新构建和制表。
 四张预览图分别是
 `boot-ui-main.png`（双系统）、`boot-ui-three.png`（三系统）、
 `boot-ui-focus.png` 和 `boot-ui-press.png`（第三项焦点与按下）。目录中的
@@ -393,8 +524,9 @@ initrd 和 JSON 留在主机。更换 shim 必须重审代码、布局、转换�
 
 ### 主机离线检查
 
-从仓库根执行，沿用第 4 节独立核准的环境变量。八项都须通过，另核对 192 字节
-shim 后的 FD、Preview 内绑定的摘要及旁置摘要。清单本身须来自可信交付。
+从仓库根执行，沿用第 4 节独立核准并导出的环境变量。默认核对载荷版九项。
+核对空探针时改为另一个目录，使用原 FD 摘要并清除两个 `SHENG_INITRD_*` 变量。
+清单本身须来自可信交付。
 
 ```sh
 (
@@ -406,8 +538,11 @@ import hashlib, os
 from pathlib import Path
 names = [line[66:] for line in Path("SHA256SUMS").read_text().splitlines()]
 files = {str(p) for p in Path(".").rglob("*") if p.is_file()} - {"SHA256SUMS"}
-if len(names) != 8 or set(names) != files or len(files) != 8:
-    raise SystemExit("交付目录与八项清单不一致")
+rd = Path("esp/SHENG/UNIXNU-INITRD.img")
+rd_pin = os.environ.get("SHENG_INITRD_SHA256")
+count = 9 if rd_pin else 8
+if len(names) != count or set(names) != files or len(files) != count:
+    raise SystemExit("交付目录与清单不一致")
 probe = Path("esp/SHENG/UNIXNU-UEFI.bin")
 data = probe.read_bytes()
 pin = os.environ["SHENG_FD_SHA256"]
@@ -417,19 +552,25 @@ if (len(data) != 0x3000c0 or hashlib.sha256(data[192:]).hexdigest() != pin
         or b"unixnu_fdt=if sheng_handoff diagnose" not in boot
         or probe.with_suffix(".sha256").read_bytes() != hashlib.sha256(data).digest()):
     raise SystemExit("探针、独立摘要或绑定版 Preview 不匹配")
+if rd_pin:
+    with rd.open("rb") as stream:
+        if (rd.stat().st_size != int(os.environ["SHENG_INITRD_SIZE"])
+                or hashlib.file_digest(stream, "sha256").hexdigest() != rd_pin
+                or boot.count(rd_pin.encode()) != 1):
+            raise SystemExit("载荷与独立绑定不符")
+elif rd.exists() or "SHENG_INITRD_SIZE" in os.environ:
+    raise SystemExit("空探针混入载荷或尺寸")
 PY
 )
 ```
 
 ### 只采集布局的预检
 
-已有两份设备记录。首份在 `oem_vm_region@f7c00000` 被拒，第二份记录了
+早期设备记录在 `oem_vm_region@f7c00000` 被拒，后续空探针记录了
 4 MiB 对齐占位、`x0=prevbl_fdt_addr=0xb602f000`、EL1、`totalsize=0xe0e58`、
 `RAM/LMB OK`、一处 pstore 覆盖提示和 `layout=PASS`。日志中未绑定构建摘要，
 不能代替新镜像复验。每次启动重新判断，历史日志不参与放行。
-另按第二份日志的 8 段 memory 和 65 个保留节点重建合成树，补入日志未列出的
-OEM 池兼容串和 reusable 标志。沙盒复现了 memory 至末行的布局输出，能够到达
-模拟 booti，另加 TZ 重叠时拒绝。该对照未还原完整 DTB、真实 x0 或设备 LMB。
+12 月 20 日的 ABL 树离线回放可检查 FDT 字段和内存约束，仍需用新 B 槽读取实际 LMB。
 
 1. 按[双系统验收指南](uboot-dualboot-rc_zh.md)核对 sheng、当前 B 槽、配套
    DTBO、fastboot 和恢复键。先离机备份并校验原 `boot_b` 全分区、ESP 和所需
@@ -437,7 +578,7 @@ OEM 池兼容串和 reusable 标志。沙盒复现了 memory 至末行的布局�
    块大小、起止 LBA 及所有分区不重叠。出现其他差异、缺同盘配对槽或仅 CRC 异常即停，
    不执行 GPT 修复。确认标准加载器（1 字节至 4 MiB）、默认 NixOS BLS 及 Android A
    配置有效。保留原 `BOOTAA64.EFI`、`loader.conf`、`ANDROID.ENV`、BLS 和触控固件。
-2. 先备份并移走旧探针、摘要、`UXFDT.TXT`。有非空 `NEXT.ENV` 时先查明来源，禁止覆盖。
+2. 先备份并移走旧探针、摘要、`UNIXNU-INITRD.img` 和 `UXFDT.TXT`。有非空 `NEXT.ENV` 时先查明来源，禁止覆盖。
    诊断无需安装图形 EFI。只在 ABL fastboot 再确认设备和当前 B 槽后，从主机仓库根执行
    `fastboot flash boot_b out/unixnu-preview/boot_b.img`。成功后执行
    `fastboot reboot`，正常返回 NixOS，回读 B 槽与镜像等长的前缀核对摘要。
@@ -457,6 +598,7 @@ flock -xn 9
 test ! -e UXFDT.TXT
 test ! -e UNIXNU-UEFI.bin
 test ! -e UNIXNU-UEFI.sha256
+test ! -e UNIXNU-INITRD.img
 if test -e NEXT.ENV; then
   test -f NEXT.ENV
   test ! -s NEXT.ENV
@@ -482,7 +624,9 @@ Preview 在 preboot 清零并复核请求，使用与真实跳转相同的 `insp
 `sudo cat /boot/SHENG/UXFDT.TXT`。需完整记录 `UXFDT v1` 至 `END UXFDT`，
 确认 x0 和源树地址相同、EL、RAM bank、LMB、splash、各静态段和动态池符合预期，
 仅一处精确的 `PERSISTENT_LOG_OVERWRITE`、`RAM/LMB OK`、`layout=PASS` 且无
-`BLOCK`。记录对应镜像和日志摘要。缺日志、截断、残留请求或异常均停止后续流程并排查，
+`BLOCK`。208 MiB 版还必须见到 `INITRD bfd00000..ccd00000 reserve-end=ccd00000`，
+十六进制 `free` 不小于 `d000000`，复核 RMTFS 起点。记录对应镜像和日志摘要。
+缺日志、截断、残留请求或异常均停止后续流程并排查，
 禁止用真实跳转替代诊断。PASS 只说明本轮布局通过。
 
 ### 点亮与回退
@@ -498,17 +642,25 @@ Preview 在 preboot 清零并复核请求，使用与真实跳转相同的 `insp
    `esp/SHENG/UNIXNU-UEFI.bin`，确保没有同名摘要。应显示不可用，确认后不写
    请求、不复位。若再验证固件拒绝路径，使用故意不匹配的 32 字节旁置摘要，
    预期复位后拒绝跳转、请求清零、直接回原标准加载器。未通过负对照时不要继续。
-4. 补齐配对的 `esp/SHENG/UNIXNU-UEFI.sha256`，同步并按主机清单回读核对两文件。
+4. 在确认无竞争配置、无其他写入者且空间足够后，持同一世代锁放入
+   `esp/SHENG/UNIXNU-INITRD.img`（空探针不放），最后补齐配对的
+   `esp/SHENG/UNIXNU-UEFI.sha256`。同步并按主机清单回读核对所有文件。
    候选的 `status` 不覆盖 `SHENG/`。正常重启进入一级菜单，**点一次 UniXNU**
    （完整三项时排第三），或菜单出现后用音量键选中、电源键确认。无需手写
    `NEXT.ENV`。预期自动复位一次，提前录制屏幕与独立串口，观察 preboot EL、
    ABL 检查、verified、ACM 退出、booti、SEC/DXE。以可辨识固件菜单或 GOP 标记
-   为点亮证据，再核对请求长度为零、下一次启动无重复。不得附带 OS 或根镜像。
+   为点亮证据。载荷版还须看到 `Sheng 208 MiB RAM disk` 或
+   `RAM disk 208 MiB - Return to firmware`，若有串口再核对
+   `UNIXNURAMDISK: initrd block device 0xbfd00000 size 0xd000000` 及成功状态。
+   有输入时等候选择，无输入时配置为 120 秒后返回固件。
+   只见通用菜单不能判读卷成功。选择 Restart 回到原引导，复核请求长度为零且无重复。
+   本阶段不得附带 OS 或根镜像。
 5. 未点亮立即停止。优先从上电前按住音量减进入维护，必要时使用已验证的硬件恢复
    通道，核对归属后清除本次残留请求、恢复 ESP 文件与原 `boot_b`，核对分区哈希及 NixOS 返回。
    托管应用若最近一次变更就是本次安装，使用 `sudo sheng-efi rollback-optional`
    并复核 `status`。该操作不还原探针或 B 槽。
-   仅撤下探针及摘要可隐藏第三项，撤下图形 EFI 则回文本菜单。无入口证据前不进入存储阶段。
+   撤下 bin 可隐藏第三项，一并移走配套摘要和载荷。撤下图形 EFI 则回文本菜单。
+   不混用新旧 FD 或 B 槽，不进入持久化阶段。
 
 ## 6. 在集成候选上叠加 UniXNU
 

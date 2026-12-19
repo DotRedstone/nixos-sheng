@@ -28,9 +28,10 @@ U-Boot directly booted the installed Android A image; ADB reported
 `sys.boot_completed=1` and Fastboot still reported slot B. Alpine and Debian
 have only passed short EFI PID 1 probes. Direct V4 retains the text menu.
 The separate `shengUbootUiPreviewBootimg` offers an [optional UniXNU entry](docs/unixnu-multiboot-plan_zh.md)
-and rejects the probe unless the build pins its firmware volume digest. Use the manual
-`unixnu-fdt` preflight to save the live memory layout to the ESP before attempting a handoff. Offline tests cover
-the menu and one-shot handoff. Device storage isolation and iPadOS boot remain unverified.
+and requires a pinned firmware volume digest. The empty probe reached Mu-Silicium on hardware.
+A nonempty FAT32 payload also requires a reserved memory window in the firmware, a separate digest
+and an exact length. The 208 MiB menu fixture has only passed offline tests. Run `unixnu-fdt`
+again after changing builds. Device payload discovery, storage isolation and iPadOS boot remain unverified.
 See the [RC build and device acceptance guide](docs/uboot-dualboot-rc_zh.md) for paired artifacts, hardware regressions and rollback. See the [EFI experiment record](docs/uboot-efi-experiment_zh.md)
 and [multiboot roadmap](docs/uboot-multiboot-roadmap_zh.md).
 
