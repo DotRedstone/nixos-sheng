@@ -393,6 +393,7 @@ static void check_remove(void)
 }
 
 void check_glink(void);
+void check_panel(void);
 
 int main(void)
 {
@@ -401,5 +402,6 @@ int main(void)
 	check_unwind();
 	check_service();
 	check_glink();
+	check_panel();
 	return 0;
 }

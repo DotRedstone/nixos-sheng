@@ -136,6 +136,10 @@ for patch in "${patches[@]}"; do
     case $id in
         a3) sed -n '/^int cs35l43_remove(/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3.h"
             sed -n '/^err_pm:$/,/^}/p' "$tree/sound/soc/codecs/cs35l43.c" >"$tmp/a3-err.h" ;;
+        d1) sed -n -E '/^static int nt36532e_(disable|unprepare|enable)\(/,/^}/p' \
+                "$tree/drivers/gpu/drm/panel/panel-novatek-nt36532e.c" >"$tmp/d1.h" ;;
+        d2) sed -n -E '/^(static )?(int32_t|int) nvt_(get_fw_info|check_fw_reset_state|ts_resume|pm_suspend|pm_resume)\(.*\)$/,/^}/p' \
+                "$tree/drivers/input/touchscreen/nt36532e/nt36xxx.c" >"$tmp/d2.h" ;;
         w1) sed -n -E '/^int ath12k_core_(suspend|resume_early|resume)\(/,/^}/p' \
                 "$ath/core.c" >"$tmp/w1.h" ;;
         w2) sed -n '/^int mhi_reset_failed_start(/,/^}/p' "$tree/drivers/bus/mhi/host/pm.c" >"$tmp/w2.h"
@@ -157,6 +161,6 @@ for patch in "${patches[@]}"; do
         cmp "$src/$path" "$tree/$path"
     done
 done
-gcc -pthread -std=gnu11 -Wall -Werror -I"$tmp" scripts/test-sheng-7.3-{pm,glink}.c -o "$tmp/check-pm"
+gcc -pthread -std=gnu11 -Wall -Werror -I"$tmp" scripts/test-sheng-7.3-{pm,glink,panel}.c -o "$tmp/check-pm"
 timeout 30s "$tmp/check-pm"
 echo 'sheng 7.3 independent patch, DTC, AArch64 and PM mock checks passed'
