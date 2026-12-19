@@ -3,6 +3,7 @@ name: Build Sheng U-Boot EFI boot image
 on:
   push:
     branches:
+      - sheng
       - exp/uboot-efi
       - "*/feat-uboot-dualboot-release"
       - feat/uboot-dualboot-release
@@ -11,6 +12,8 @@ on:
       - nixos/flake.lock
       - nixos/packages/sheng-uboot-android-bootimg.nix
       - nixos/packages/sheng-uboot-android-direct-v4-bootimg.nix
+      - nixos/packages/sheng-uboot-esp.c
+      - nixos/packages/sheng-uboot-esp.h
       - nixos/packages/sheng-uboot.env
       - nixos/packages/sheng-uboot-android-direct.env
       - scripts/sheng-android-rom-config.py
@@ -23,6 +26,8 @@ on:
       - nixos/flake.lock
       - nixos/packages/sheng-uboot-android-bootimg.nix
       - nixos/packages/sheng-uboot-android-direct-v4-bootimg.nix
+      - nixos/packages/sheng-uboot-esp.c
+      - nixos/packages/sheng-uboot-esp.h
       - nixos/packages/sheng-uboot.env
       - nixos/packages/sheng-uboot-android-direct.env
       - scripts/sheng-android-rom-config.py
