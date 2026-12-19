@@ -140,4 +140,11 @@ for patch in "${patches[@]}"; do
 done
 check_host_c "$tmp/check-pm" -I"$tmp" scripts/test-sheng-7.3-{pm,glink,panel}.c
 
-echo 'sheng 7.3 independent patch checks passed'
+check_stack a1 a2 a3 a4
+check_stack w1 w2
+check_stack g1 g2
+check_stack d1 d2
+# 保守组合与全量冲突检查分开。加入指纹节点的最后一组需重新生成配置。
+check_stack a1 a3 a4 w1 l1 u1
+check_stack a1 a2 a3 a4 w1 w2 g1 g2 d1 d2 l1 u1 fpc
+echo 'sheng 7.3 independent and stacked patches, DTC, AArch64, ASan/UBSan checks passed'
