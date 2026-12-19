@@ -319,7 +319,7 @@ BOOLEAN sheng_bls_parse_entry_buf(
     UINTN pos = 0;
     BOOLEAN has_linux = FALSE;
     BOOLEAN has_efi = FALSE;
-    BOOLEAN arch_ok = TRUE;
+    BOOLEAN arch_ok = TRUE, has_arch = FALSE;
 
     if (!out || !filename || !buf || filename[0] == '.' || str_len(filename) >= sizeof(out->filename) ||
         !str_iends_with(filename, ".conf") || !is_id(filename) || contains_nul(buf, len)) {
@@ -361,11 +361,13 @@ BOOLEAN sheng_bls_parse_entry_buf(
                 str_copy(out->sort_key, sizeof(out->sort_key),
                          val_len < sizeof(out->sort_key) && is_id(val) ? val : NULL);
             } else if (str_ieq(key, "architecture")) {
+                if (has_arch) return FALSE;
+                has_arch = TRUE;
                 arch_ok = str_ieq(val, "aa64");
             } else if (str_ieq(key, "uki") || str_ieq(key, "uki-url")) {
                 return FALSE;
             } else if (str_ieq(key, "linux") || str_ieq(key, "efi")) {
-                if (val_len < 2 || val_len >= sizeof(val) || (val[0] != '/' && val[0] != '\\')) {
+                if (has_linux || has_efi || val_len < 2 || val_len >= sizeof(val) || (val[0] != '/' && val[0] != '\\')) {
                     return FALSE;
                 }
                 for (UINTN i = 0; i < val_len; i++) {
@@ -560,6 +562,10 @@ VOID sheng_bls_finalize(SHENG_BLS_CATALOG *cat)
 }
 
 /* [UEFI File Reading Helpers] */
+static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path, BOOLEAN allow_empty,
+                                    EFI_FILE_PROTOCOL **out, UINT64 *size);
+static EFI_STATUS read_exact(EFI_FILE_PROTOCOL *file, VOID *buf, UINTN bytes);
+
 static EFI_STATUS read_small_file(
     EFI_FILE_PROTOCOL *dir,
     CHAR16 *name,
@@ -568,27 +574,20 @@ static EFI_STATUS read_small_file(
     UINTN *out_len)
 {
     EFI_FILE_PROTOCOL *file = NULL;
-    EFI_STATUS status;
-    UINTN to_read = buf_cap;
-
-    status = dir->Open(dir, &file, name, EFI_FILE_MODE_READ, 0);
-    if (EFI_ERROR(status) || !file) {
-        return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
-    }
-
-    status = file->Read ? file->Read(file, &to_read, buf) : EFI_UNSUPPORTED;
-    if (file->Close) {
-        file->Close(file);
-    }
+    UINT64 size;
+    EFI_STATUS status = open_regular_file(dir, name, TRUE, &file, &size);
     if (EFI_ERROR(status)) {
         return status;
     }
-    /* 缓冲区读满时无法区分恰好读完和文件还有内容，统一交给标准引导器。 */
-    if (to_read >= buf_cap) {
-        return EFI_BAD_BUFFER_SIZE;
+    /* 短读可能恰好留下完整的 default 或 linux 行，不能据此前缀选择世代。 */
+    if (size >= buf_cap) {
+        status = EFI_BAD_BUFFER_SIZE;
+    } else if (size) {
+        status = read_exact(file, buf, (UINTN)size);
     }
-    *out_len = to_read;
-    return EFI_SUCCESS;
+    (VOID)file->Close(file);
+    if (!EFI_ERROR(status)) *out_len = (UINTN)size;
+    return status;
 }
 
 /* EFI_NOT_FOUND 表示无需解析的目录项，其他错误表示扫描不完整。 */
@@ -725,6 +724,37 @@ static VOID scan_entries(EFI_FILE_PROTOCOL *dir, SHENG_BLS_CATALOG *cat,
     }
 }
 
+/* 仅识别 ROM 配置工具生成的 v1 格式。实际分区和镜像由 U-Boot 再验证。 */
+static BOOLEAN android_profile_valid(const char *text, UINTN len)
+{
+    static const struct {
+        const char *prefix;
+        UINTN max_value;
+    } rows[] = {
+        {"android_profile_version=1", 0}, {"android_profile_board=sheng", 0},
+        {"android_profile_slot=_a", 0}, {"android_boot_devices=", 128},
+        {"android_bootdevice=", 128}, {"android_fstab_suffix=", 32},
+        {"android_dynamic_partitions=true", 0}, {"android_verifiedbootstate=orange", 0}
+    };
+    UINTN pos = 0;
+    for (UINTN i = 0; i < sizeof(rows)/sizeof(rows[0]); i++) {
+        for (const char *p = rows[i].prefix; *p; p++) {
+            if (pos >= len || text[pos++] != *p) return FALSE;
+        }
+        UINTN start = pos;
+        while (pos < len && text[pos] != '\n') {
+            char c = text[pos++];
+            if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '.' || c == '_' ||
+                  c == ',' || c == '/' || c == '+' || c == '-')) return FALSE;
+        }
+        if (pos - start > rows[i].max_value || (rows[i].max_value && pos == start) ||
+            pos == len) return FALSE;
+        pos++;
+    }
+    return pos == len;
+}
+
 EFI_STATUS sheng_bls_load_catalog_from_esp(
     EFI_BOOT_SERVICES *bs,
     EFI_HANDLE device_handle,
@@ -766,15 +796,9 @@ EFI_STATUS sheng_bls_load_catalog_from_esp(
 
     cat->esp_ok = TRUE;
     if (discovery) {
-        EFI_FILE_PROTOCOL *android = NULL;
-        status = root->Open(root, &android, (CHAR16 *)L"\\SHENG\\ANDROID.ENV", EFI_FILE_MODE_READ, 0);
-        if (!EFI_ERROR(status) && android && android->Close) {
-            UINT8 byte;
-            UINTN length = 1;
-            cat->android_a_configured = android->Read &&
-                !EFI_ERROR(android->Read(android, &length, &byte)) && length == 1;
-            android->Close(android);
-        }
+        status = read_small_file(root, (CHAR16 *)L"\\SHENG\\ANDROID.ENV",
+                                 text_buf, sizeof(text_buf), &text_len);
+        cat->android_a_configured = !EFI_ERROR(status) && android_profile_valid(text_buf, text_len);
     }
 
     status = root->Open(root, &loader_dir, (CHAR16 *)L"loader", EFI_FILE_MODE_READ, 0);
@@ -868,7 +892,7 @@ static EFI_STATUS find_linux_entry(EFI_FILE_PROTOCOL *dir, const char *id, CHAR1
     return EFI_BAD_BUFFER_SIZE;
 }
 
-static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path,
+static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path, BOOLEAN allow_empty,
                                     EFI_FILE_PROTOCOL **out, UINT64 *size)
 {
     EFI_FILE_PROTOCOL *file = NULL;
@@ -887,7 +911,7 @@ static EFI_STATUS open_regular_file(EFI_FILE_PROTOCOL *dir, CHAR16 *path,
             if (info_size < __builtin_offsetof(EFI_FILE_INFO, FileName) ||
                 info_size > sizeof(storage) || info->Size > info_size ||
                 info->Size < __builtin_offsetof(EFI_FILE_INFO, FileName) ||
-                !info->FileSize || (info->Attribute & EFI_FILE_DIRECTORY)) {
+                (!allow_empty && !info->FileSize) || (info->Attribute & EFI_FILE_DIRECTORY)) {
                 status = EFI_LOAD_ERROR;
             } else {
                 *out = file;
@@ -974,7 +998,7 @@ static EFI_STATUS check_linux_payload(EFI_FILE_PROTOCOL *root, const char *value
     }
     path[len] = 0;
 
-    EFI_STATUS status = open_regular_file(root, path, &file, &size);
+    EFI_STATUS status = open_regular_file(root, path, FALSE, &file, &size);
     if (EFI_ERROR(status)) {
         return status;
     }
@@ -1098,7 +1122,7 @@ EFI_STATUS sheng_bls_check_linux_entry(EFI_BOOT_SERVICES *bs, EFI_HANDLE device,
             ? find_linux_entry(dir, id, filename) : EFI_DEVICE_ERROR;
     }
     if (!EFI_ERROR(status)) {
-        status = open_regular_file(dir, filename, &file, &text_size);
+        status = open_regular_file(dir, filename, FALSE, &file, &text_size);
     }
     if (!EFI_ERROR(status)) {
         status = text_size >= sizeof(text) ? EFI_BAD_BUFFER_SIZE : read_exact(file, text, (UINTN)text_size);

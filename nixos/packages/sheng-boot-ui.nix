@@ -42,6 +42,7 @@ mkShengEfiApp {
     "$hostcc" "''${flags[@]}" "$srcdir/tools/preview_boot_ui.c" "''${painters[@]}" -o "$work/preview"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm" 640 360 --long-catalog
+    "$work/preview" "$work/community.ppm" - - 640 360 --debian-android
     "$hostcc" "''${flags[@]}" "$srcdir/tools/test_boot_ui.c" "''${painters[@]}" "''${boot[@]}" \
       -Wl,--wrap=sheng_input_wait_ex,--wrap=sheng_ui_build_cards,--wrap=sheng_bls_load_catalog_from_esp \
       -o "$work/input-check"

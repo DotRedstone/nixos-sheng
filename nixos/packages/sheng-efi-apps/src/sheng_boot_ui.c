@@ -170,7 +170,8 @@ static EFI_STATUS set_volatile_var(
         return EFI_UNSUPPORTED;
     }
     /* Clear any pre-existing variable first so differing attributes never cause INVALID_PARAMETER. */
-    (VOID)rt->SetVariable((CHAR16 *)name, guid, 0, 0, NULL);
+    EFI_STATUS status = rt->SetVariable((CHAR16 *)name, guid, 0, 0, NULL);
+    if (EFI_ERROR(status) && status != EFI_NOT_FOUND) return status;
     return rt->SetVariable((CHAR16 *)name, guid, attributes, data_size, data);
 }
 
@@ -180,16 +181,16 @@ static EFI_STATUS set_loader_entry_oneshot(EFI_RUNTIME_SERVICES *rt, const char 
     UINTN i = 0;
 
     if (!entry_filename || entry_filename[0] == '\0') {
-        if (rt && rt->SetVariable) {
-            (VOID)rt->SetVariable((CHAR16 *)L"LoaderEntryOneShot", &EFI_LOADER_GUID, 0, 0, NULL);
-        }
-        return EFI_SUCCESS;
+        if (!rt || !rt->SetVariable) return EFI_UNSUPPORTED;
+        EFI_STATUS status = rt->SetVariable((CHAR16 *)L"LoaderEntryOneShot", &EFI_LOADER_GUID, 0, 0, NULL);
+        return status == EFI_NOT_FOUND ? EFI_SUCCESS : status;
     }
 
     while (entry_filename[i] && i + 1 < 128) {
         u16[i] = (CHAR16)(UINT8)entry_filename[i];
         i++;
     }
+    if (entry_filename[i]) return EFI_BAD_BUFFER_SIZE;
     u16[i] = 0;
 
     return set_volatile_var(
@@ -528,8 +529,9 @@ EFI_STATUS sheng_boot_linux_once(EFI_SYSTEM_TABLE *st, EFI_HANDLE image,
                              EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
                              i * sizeof(id[0]), id);
     if (!EFI_ERROR(status)) {
+        EFI_STATUS timeout_write = EFI_SUCCESS;
         if (set_timeout) {
-            status = rt->SetVariable(timeout, &EFI_LOADER_GUID,
+            timeout_write = status = rt->SetVariable(timeout, &EFI_LOADER_GUID,
                 EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
                 sizeof(hidden_menu), hidden_menu);
         }
@@ -537,7 +539,7 @@ EFI_STATUS sheng_boot_linux_once(EFI_SYSTEM_TABLE *st, EFI_HANDLE image,
             status = bs->StartImage(child, NULL, NULL);
             if (!EFI_ERROR(status)) status = EFI_ABORTED;
         }
-        if (set_timeout) {
+        if (set_timeout && !EFI_ERROR(timeout_write)) {
             EFI_STATUS cleared = rt->SetVariable(timeout, &EFI_LOADER_GUID, 0, 0, NULL);
             if (EFI_ERROR(cleared) && cleared != EFI_NOT_FOUND) status = cleared;
         }
@@ -577,19 +579,23 @@ static EFI_STATUS handoff_nixos_entry(
     UINTN fallback_size = 0;
     EFI_STATUS status;
     /* TimeoutOneShot forces systemd-boot to open its menu even for menu-disabled. */
-    static const CHAR16 timeout_name[] = L"LoaderConfigTimeout";
+    static CHAR16 timeout_name[] = L"LoaderConfigTimeout";
     static const CHAR16 hidden_menu[] = L"menu-disabled";
 
     if (!self_image || !self_image->DeviceHandle || !bs->LoadImage || !bs->StartImage) {
         return EFI_UNSUPPORTED;
     }
 
-    (VOID)set_loader_entry_oneshot(st->RuntimeServices, entry_filename);
+    /* 选择写入失败或旧选择无法清除时，静默启动可能进入另一个世代。 */
+    status = set_loader_entry_oneshot(st->RuntimeServices, entry_filename);
+    if (EFI_ERROR(status)) {
+        return status;
+    }
 
     dp = build_file_device_path(bs, self_image->DeviceHandle, systemd_boot_path);
     if (!dp) {
-        (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
-        return EFI_NOT_FOUND;
+        status = set_loader_entry_oneshot(st->RuntimeServices, NULL);
+        return EFI_ERROR(status) ? status : EFI_NOT_FOUND;
     }
 
     status = bs->LoadImage(TRUE, image_handle, dp, NULL, 0, &child_handle);
@@ -602,17 +608,33 @@ static EFI_STATUS handoff_nixos_entry(
     }
 
     if (!EFI_ERROR(status) && child_handle != NULL) {
-        (VOID)set_volatile_var(st->RuntimeServices, timeout_name, &EFI_LOADER_GUID,
-                              EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
-                              sizeof(hidden_menu), hidden_menu);
-        status = bs->StartImage(child_handle, NULL, NULL);
-        if (st->RuntimeServices && st->RuntimeServices->SetVariable) {
-            (VOID)st->RuntimeServices->SetVariable((CHAR16 *)timeout_name, &EFI_LOADER_GUID, 0, 0, NULL);
+        /* 嵌套启动时保留调用者的超时策略。仅清理由本次交接创建的变量。 */
+        EFI_RUNTIME_SERVICES *rt = st->RuntimeServices;
+        UINTN size = 0;
+        status = rt->GetVariable ? rt->GetVariable(timeout_name, &EFI_LOADER_GUID,
+                                                   NULL, &size, NULL) : EFI_UNSUPPORTED;
+        BOOLEAN created = FALSE;
+        if (status == EFI_NOT_FOUND) {
+            status = rt->SetVariable(timeout_name, &EFI_LOADER_GUID,
+                                     EFI_VARIABLE_BOOTSERVICE_ACCESS | EFI_VARIABLE_RUNTIME_ACCESS,
+                                     sizeof(hidden_menu), hidden_menu);
+            created = !EFI_ERROR(status);
+        } else if (status == EFI_BUFFER_TOO_SMALL) {
+            status = EFI_SUCCESS;
+        }
+        if (!EFI_ERROR(status)) {
+            status = bs->StartImage(child_handle, NULL, NULL);
+        } else if (bs->UnloadImage) {
+            (VOID)bs->UnloadImage(child_handle);
+        }
+        if (created) {
+            EFI_STATUS cleared = rt->SetVariable(timeout_name, &EFI_LOADER_GUID, 0, 0, NULL);
+            if (EFI_ERROR(cleared) && cleared != EFI_NOT_FOUND) status = cleared;
         }
     }
 
-    /* Always clear LoaderEntryOneShot on any return path so no stale one-shot remains. */
-    (VOID)set_loader_entry_oneshot(st->RuntimeServices, NULL);
+    EFI_STATUS cleanup = set_loader_entry_oneshot(st->RuntimeServices, NULL);
+    if (EFI_ERROR(cleanup)) status = cleanup;
 
     if (fallback_buf && bs->FreePool) {
         bs->FreePool(fallback_buf);
@@ -821,7 +843,8 @@ static BOOLEAN execute_card(
         BOOLEAN version = card->action == SHENG_CARD_BOOT_VERSION;
         const SHENG_UI_SYSTEM *system = &ui->boot_systems[version ? ui->versions_system : (UINT32)card->entry_idx];
         INT32 entry = version ? card->entry_idx : system->default_index;
-        if (entry < 0) entry = 0;
+        /* NixOS 默认项不确定时与倒计时一致，交由标准引导器解析。 */
+        if (entry < 0 && system->action == SHENG_CARD_BOOT_LINUX_ENTRY) entry = 0;
         const char *entry_name = entry >= 0 ? system->entries[entry].filename : NULL;
         set_status_msg(ui, "Starting system...", FALSE);
         sheng_ui_draw_footer(gfx, ui);

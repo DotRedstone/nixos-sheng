@@ -10,7 +10,8 @@ extern void __real_sheng_ui_build_cards(SHENG_UI_STATE *, const SHENG_BLS_CATALO
 
 static SHENG_UI_STATE *menu;
 static UINT32 fixture_count = 9;
-static BOOLEAN partial_catalog;
+static BOOLEAN partial_catalog, inherited_timeout;
+static EFI_STATUS entry_write_status, entry_clear_status, timeout_status;
 static BOOLEAN menu_suppressed;
 static unsigned loader_clears;
 static unsigned quiet_handoffs;
@@ -217,8 +218,16 @@ static EFI_STATUS load(BOOLEAN policy, EFI_HANDLE parent, void *dp, void *buf, U
 static EFI_STATUS start(EFI_HANDLE h, UINTN *size, CHAR16 **data)
 {
     (void)h; (void)size; (void)data;
-    assert(menu_suppressed);
+    assert(menu_suppressed || inherited_timeout);
     quiet_handoffs++;
+    return EFI_NOT_FOUND;
+}
+
+static EFI_STATUS get_var(CHAR16 *name, const EFI_GUID *guid, UINT32 *attr, UINTN *n, VOID *data)
+{
+    (void)guid; (void)attr; (void)n; (void)data;
+    if (inherited_timeout && name[0] == 'L' && name[6] == 'C')
+        return EFI_BUFFER_TOO_SMALL;
     return EFI_NOT_FOUND;
 }
 
@@ -226,6 +235,8 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
 {
     (void)guid; (void)attr;
     if (name[0] == 'L' && name[6] == 'C') {
+        assert(!inherited_timeout);
+        if (EFI_ERROR(timeout_status)) { assert(n); return timeout_status; }
         assert(!memcmp(name, L"LoaderConfigTimeout", sizeof(L"LoaderConfigTimeout")));
         if (n) {
             assert(n == sizeof(L"menu-disabled") && !memcmp(data, L"menu-disabled", n));
@@ -234,10 +245,11 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
         return EFI_SUCCESS;
     }
     if (!n) {
-        if (name[0] == 'L') loader_clears++;
+        if (name[0] == 'L') { loader_clears++; return entry_clear_status; }
         return EFI_SUCCESS;
     }
     if (name[0] == 'L') {
+        if (EFI_ERROR(entry_write_status)) return entry_write_status;
         const CHAR16 *value = data;
         UINTN i = 0;
         while (i < n/2 && i+1 < sizeof(last_target) && value[i]) {
@@ -389,7 +401,7 @@ static void exercise(const STEP *steps, const char *target, unsigned expected_re
 {
     EFI_BOOT_SERVICES bs = {.HandleProtocol=handle, .LocateProtocol=locate, .AllocatePool=alloc,
                             .FreePool=release, .LoadImage=load, .StartImage=start};
-    EFI_RUNTIME_SERVICES rt = {.ResetSystem=reset, .SetVariable=set_var};
+    EFI_RUNTIME_SERVICES rt = {.ResetSystem=reset, .GetVariable=get_var, .SetVariable=set_var};
     EFI_SYSTEM_TABLE st = {.BootServices=&bs, .RuntimeServices=&rt};
     image.DeviceHandle = &image;
     full_frames = blits = resets = ticks = step = loader_clears = 0;
@@ -448,7 +460,7 @@ static void pagination(UINT32 count)
 
 /* 空白手势唤醒 WaitForInput 多次，实际 wait_ex 必须等到同一只 timer 到期。 */
 extern SHENG_WAIT_RESULT __real_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *, UINT64, SHENG_INPUT_EVENT *);
-static unsigned timers, waits, ignored;
+static unsigned timers, waits, ignored, closed, stalls;
 
 static EFI_STATUS create_timer(UINT32 type, EFI_TPL tpl, void (*notify)(EFI_EVENT, void *),
                                void *arg, EFI_EVENT *event)
@@ -470,6 +482,21 @@ static EFI_STATUS arm_timer(EFI_EVENT event, EFI_TIMER_DELAY delay, UINT64 durat
 static EFI_STATUS close_timer(EFI_EVENT event)
 {
     assert(event == &timers);
+    closed++;
+    return EFI_SUCCESS;
+}
+
+static EFI_STATUS bad_wait(UINTN count, EFI_EVENT *events, UINTN *index)
+{
+    (void)index;
+    assert(count == 1 && events[0] == &timers);
+    return EFI_DEVICE_ERROR;
+}
+
+static EFI_STATUS stall(UINTN us)
+{
+    assert(us == 10000);
+    stalls++;
     return EFI_SUCCESS;
 }
 
@@ -510,7 +537,13 @@ static void blank_deadline(void)
                                  .accept_event=reject_blank, .accept_context=&ui};
     SHENG_INPUT_EVENT event;
     assert(__real_sheng_input_wait_ex(&input, 1000, &event) == SHENG_WAIT_TIMEOUT);
-    assert(timers == 1 && waits == 4 && ignored == 3);
+    assert(timers == 1 && closed == 1 && waits == 4 && ignored == 3 && stalls == 0);
+
+    input.touch = NULL;
+    bs.WaitForEvent = bad_wait;
+    bs.Stall = stall;
+    assert(__real_sheng_input_wait_ex(&input, 1000, &event) == SHENG_WAIT_TIMEOUT);
+    assert(timers == 2 && closed == 2 && stalls == 100);
 }
 
 int main(void)
@@ -535,9 +568,31 @@ int main(void)
     const UINT32 counts[] = {1,5,6,9,48};
     for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++)
         if (counts[i] > 1) pagination(counts[i]);
+    const STEP rejected[] = {
+        {PRESS,MAIN,0}, {LIFT,MAIN,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
+    };
+    entry_write_status = EFI_WRITE_PROTECTED;
+    exercise(rejected, "android-a", 0);
+    assert(!quiet_handoffs);
+    entry_write_status = EFI_SUCCESS;
+    inherited_timeout = TRUE;
+    exercise(rejected, "android-a", 0);
+    assert(quiet_handoffs == 1);
+    inherited_timeout = FALSE;
+    timeout_status = EFI_WRITE_PROTECTED;
+    exercise(rejected, "android-a", 0);
+    assert(!quiet_handoffs);
+    timeout_status = EFI_SUCCESS;
+    entry_clear_status = EFI_WRITE_PROTECTED;
+    exercise(rejected, "android-a", 0);
+    assert(!quiet_handoffs);
     partial_catalog = TRUE;
+    exercise(rejected, "android-a", 0);
+    assert(loader_clears == 1 && !quiet_handoffs);
+    entry_clear_status = EFI_NOT_FOUND;
     const STEP fallback[] = {
         {TICK,MAIN,3}, {TICK,MAIN,2}, {TICK,MAIN,1}, {DELEGATED,MAIN,2},
+        {PRESS,MAIN,0}, {LIFT,MAIN,0}, {DELEGATED,MAIN,4},
         {PRESS,MAIN,3}, {LIFT,MAIN,3},
         {BACK,TOOLS,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
     };

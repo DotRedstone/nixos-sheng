@@ -306,9 +306,11 @@ SHENG_WAIT_RESULT sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 timeout_m
                 }
                 ctx->bs->SetTimer(timer, TimerCancel, 0);
                 ctx->bs->CloseEvent(timer);
-                return result;
+                /* 失效的等待句柄不能让主循环空转，改走下方的定时轮询。 */
+                if (!EFI_ERROR(status)) return result;
+            } else {
+                ctx->bs->CloseEvent(timer);
             }
-            ctx->bs->CloseEvent(timer);
         }
     }
 

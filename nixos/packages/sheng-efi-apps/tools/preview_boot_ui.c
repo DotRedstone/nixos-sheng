@@ -223,6 +223,27 @@ int main(int argc, char **argv)
     sheng_ui_build_cards(&ui, &cat);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(main_ppm, &hfb);
+    if (!strcmp(scenario, "--debian-android")) {
+        /* 超长标题和键盘焦点只能改变本侧标题框宽度内的像素。 */
+        size_t bytes = (size_t)W * H * sizeof(*hfb.fb);
+        SHENG_COLOR *normal = malloc(bytes);
+        if (!normal) { rc = 1; goto finish; }
+        memcpy(normal, hfb.fb, bytes);
+        memset(debian.title, 'W', sizeof(debian.title)-1);
+        debian.title[sizeof(debian.title)-1] = 0;
+        ui.keyboard_focus = TRUE;
+        sheng_ui_draw_full(&gfx, &ui);
+        SHENG_RECT title = ui.card_rects[0];
+        size_t changed = 0;
+        for (size_t i = 0; i < (size_t)W * H; i++) {
+            if (!memcmp(normal+i, hfb.fb+i, sizeof(*normal))) continue;
+            INT32 x = (INT32)(i % W);
+            if (x < title.x || x >= title.x + title.w) rc = 1;
+            changed++;
+        }
+        if (!changed) rc = 1;
+        free(normal);
+    }
     if (show_debian.count) goto finish;
 
     /* 用事件循环的局部路径分别复现倒计时、实体键焦点和触屏按压。 */

@@ -26,6 +26,7 @@ static EFI_FILE_PROTOCOL root, loader, entries, file;
 static UINT8 linux_image[512], dtb[40], manager_image[512];
 static UINTN initrd_size = 1;
 static BOOLEAN missing_initrd, short_read, dtb_directory;
+static const char *short_text, *android_profile;
 
 static EFI_STATUS opened(EFI_FILE_PROTOCOL **out, const void *data, UINTN size)
 {
@@ -66,6 +67,8 @@ static EFI_STATUS open_file(EFI_FILE_PROTOCOL *self, EFI_FILE_PROTOCOL **out,
                             CHAR16 *name, UINT64 mode, UINT64 attrs)
 {
     assert(mode == EFI_FILE_MODE_READ && attrs == 0);
+    if (self == &root && name_matches(name, "\\SHENG\\ANDROID.ENV") && android_profile)
+        return opened_text(out, android_profile);
     if (self == &root && name_matches(name, "loader")) {
         *out = &loader;
         open_count++;
@@ -116,6 +119,7 @@ static EFI_STATUS read_text(EFI_FILE_PROTOCOL *self, UINTN *size, VOID *data)
     if (short_read && *size && text == (const char *)linux_image) {
         (*size)--;
     }
+    if (text == short_text && *size >= 5) *size -= 5;
     memcpy(data, text + text_pos, *size);
     text_pos += *size;
     return EFI_SUCCESS;
@@ -364,6 +368,13 @@ static void error_checks(void)
     fixture_count = 0;
     static const char exact[] = "default nixos-sheng-generation-24.conf\n";
     add_generation(24);
+    short_text = "default nixos-sheng-generation-24.conf.bak\n";
+    assert(load(short_text, NULL) == EFI_DEVICE_ERROR);
+    check_selection(-1);
+    short_text = nixos;
+    assert(load(exact, NULL) == EFI_DEVICE_ERROR && !catalog.nixos_count);
+    check_selection(-1);
+    short_text = NULL;
     add_fixture(".hidden.conf", nixos);
     add_fixture("menu.conf", "efi /EFI/sheng/sheng-boot-ui.efi\n");
     add_fixture("nixos-sheng-no-linux.conf", "version 5\nlinux\n");
@@ -758,6 +769,21 @@ static void linux_handoff_checks(void)
 
 int main(void)
 {
+    SHENG_BLS_ENTRY entry;
+    const char *duplicates[] = {"linux /a\nlinux /b\n", "efi /a\nefi /b\n",
+                                "architecture x64\narchitecture aa64\nlinux /a\n"};
+    for (UINTN i = 0; i < sizeof(duplicates)/sizeof(duplicates[0]); i++)
+        assert(!sheng_bls_parse_entry_buf(&entry, "nixos-sheng-x.conf", duplicates[i], strlen(duplicates[i])));
+    SHENG_BLS_DISCOVERY discovery = {0};
+    android_profile = "x";
+    assert(load("", &discovery) == EFI_SUCCESS && !catalog.android_a_configured);
+    android_profile = "android_profile_version=1\nandroid_profile_board=sheng\nandroid_profile_slot=_a\n"
+                      "android_boot_devices=soc/test\nandroid_bootdevice=test\nandroid_fstab_suffix=test\n"
+                      "android_dynamic_partitions=true\nandroid_verifiedbootstate=orange\n";
+    assert(load("", &discovery) == EFI_SUCCESS && catalog.android_a_configured);
+    short_text = android_profile;
+    assert(load("", &discovery) == EFI_SUCCESS && !catalog.android_a_configured);
+    short_text = android_profile = NULL;
     capacity_checks();
     multisystem_checks();
     error_checks();
