@@ -10,7 +10,9 @@ from pathlib import Path
 import sys
 import time
 
-PREFIXES = {"TRL": "40", "TLH": "41", "TLL": "42", "BLH": "40", "BLL": "41", "BRL": "42"}
+# Linux 7.3 实测适配器号与 DTS 的 i2c8、i2c5 标签不同。重新枚举后须复核映射。
+ADDRESSES = {"BLH": "1-0040", "BLL": "1-0041", "BRL": "1-0042",
+             "TRL": "5-0040", "TLH": "5-0041", "TLL": "5-0042"}
 PHASES = ["start", "end", "playback", "recovery"]
 
 
@@ -35,7 +37,8 @@ def amplifiers(root):
         if "cirrus,cs35l43" not in (read(node / "compatible", True) or "").split("\0"):
             continue
         key = read(node / "sound-name-prefix").rstrip("\0")
-        require(key not in amps and PREFIXES.get(key) == dev.name[-2:], "功放前缀重复或地址错误")
+        require(key not in amps and ADDRESSES.get(key) == dev.name,
+                f"功放前缀重复或总线地址错误，{key} @ {dev.name}")
         require((dev / "driver").resolve(strict=True).name == "cs35l43", "功放未绑定 cs35l43")
         try:
             (node / "cirrus,low-pwr-mode-standby").stat()
@@ -43,11 +46,12 @@ def amplifiers(root):
         except FileNotFoundError:
             standby = False
         amps[key] = {
+            "address": dev.name,
             "standby": standby,
             "runtime": read(dev / "power/runtime_status", True),
             "suspended_ms": read(dev / "power/runtime_suspended_time", True),
         }
-    require(amps.keys() == PREFIXES.keys(), "未识别完整六路功放")
+    require(amps.keys() == ADDRESSES.keys(), "未识别完整六路功放")
     return amps
 
 
@@ -61,7 +65,9 @@ def pcm_status(root):
 
 
 def validate(row):
-    require(row["variant"] in ("A", "B") and row["amps"].keys() == PREFIXES.keys()
+    require({k: a.get("address") for k, a in row["amps"].items()} == ADDRESSES,
+            "六路功放总线地址缺失或不匹配，须重新采样")
+    require(row["variant"] in ("A", "B")
             and all(a["standby"] is (row["variant"] == "B") for a in row["amps"].values()),
             "六路待机属性混杂或不符合 A/B 标签")
     require(row["boot"] and row["status"] == "Discharging", "缺少启动标识或电池未放电")

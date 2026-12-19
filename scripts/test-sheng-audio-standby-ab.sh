@@ -58,8 +58,12 @@ for key, value in dict(type="Battery", status="Discharging", current_now=-100000
     put(bat / key, value)
 put(headphones, "closed")
 flags = []
-for i, key in enumerate(("TRL", "TLH", "TLL", "BLH", "BLL", "BRL")):
-    dev = root / f"sys/bus/i2c/devices/{i//3}-004{i%3}"
+bus = root / "sys/bus/i2c/devices"
+put(bus / "0-0042/of_node/compatible", "fcs,fsa4480\0")
+addresses = dict(TRL="5-0040", TLH="5-0041", TLL="5-0042",
+                 BLH="1-0040", BLL="1-0041", BRL="1-0042")
+for key, address in addresses.items():
+    dev = bus / address
     node = dev / "of_node"
     put(node / "compatible", "cirrus,cs35l43\0")
     put(node / "sound-name-prefix", key + "\0")
@@ -82,6 +86,7 @@ for name in ("A1", "B1", "B2", "A2"):
             fixture(version, name, "playback", 920, -100-dq, "state: RUNNING\nowner_pid: 1"),
             fixture(version, name, "recovery", 940, -100-dq)]
     assert rows[0]["instant_mW_from_IV"] == 380 and rows[0]["power_now"] is None
+    assert {k: v["address"] for k, v in rows[0]["amps"].items()} == addresses
     paths.append(save(name, rows))
 
 assert call("window", paths[0])["mean_discharge_mA"] == 100
@@ -92,6 +97,14 @@ call("compare", *paths[:2])
 call("compare", *paths[:2][::-1], fail=True)
 call("compare", paths[0], paths[1], paths[1], paths[0], fail=True)
 a, b = rows[:2]
+for address in ("0-0042", "5-0042", None):
+    amp = dict(b["amps"]["BRL"])
+    if address is None:
+        del amp["address"]
+    else:
+        amp["address"] = address
+    bad = dict(b, amps=dict(b["amps"], BRL=amp))
+    call("window", save("bad", [a, bad]), fail=True)
 for change in (dict(boot="other"), dict(mono=900), dict(t=8), dict(current_now=1),
                dict(charge_counter=-100), dict(charge_counter=100), dict(phase="start"),
                dict(status="Charging"), dict(variant="B"), dict(pcm={}), dict(t=float("nan"))):
@@ -104,6 +117,21 @@ assert coarse["pcm_recovery"] == "unobserved"
 put(bat / "power_now", 380000)
 (bat / "charge_counter").unlink()
 assert sample()["power_now"] == 380000
+# 地址低字节仍正确时，跨总线互换、适配器改号和额外同型功放均应失败。
+left = bus / "1-0040/of_node/sound-name-prefix"
+right = bus / "5-0040/of_node/sound-name-prefix"
+put(left, "TRL\0")
+put(right, "BLH\0")
+sample(fail=True)
+put(left, "BLH\0")
+put(right, "TRL\0")
+dev.rename(bus / "7-0042")
+sample(fail=True)
+(bus / "7-0042").rename(dev)
+put(bus / "0-0042/of_node/compatible", "cirrus,cs35l43\0")
+put(bus / "0-0042/of_node/sound-name-prefix", "BRL\0")
+sample(fail=True)
+put(bus / "0-0042/of_node/compatible", "fcs,fsa4480\0")
 for path, value in ((bat / "status", "Charging"), (bat / "current_now", "invalid"),
                     (speaker, "state: RUNNING"), (node / "sound-name-prefix", "TLL\0"),
                     (node / "compatible", "other\0"), (boot, "")):
