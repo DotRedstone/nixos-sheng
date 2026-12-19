@@ -20,17 +20,25 @@ generation_entry() {
 }
 
 lock_esp() {
-  local source
+  local source lock=$esp/.sheng-efi-generations.lock
   [[ $(id -u) == 0 ]] || efi_error 'Run as root.'
+  [[ ! -L $esp ]] || efi_error 'Refusing a symbolic link as ESP.'
   # 先触发 /boot 自动挂载，再选择 autofs 下的 FAT 层。
   ls -1 "$esp" >/dev/null
-  source=$(findmnt -rn -o SOURCE,FSTYPE --target "$esp" | awk '$2 == "vfat" { print $1; exit }')
+  source=$(findmnt -rn -o SOURCE,FSTYPE --mountpoint "$esp" | awk '$2 == "vfat" { print $1; exit }')
   [[ -n $source && $(blkid -s PARTLABEL -o value "$source") == linux-boot ]] ||
     efi_error "$esp is not the linux-boot FAT ESP."
 
   # 旧版独立世代同步脚本也持有此锁。文件名和 inode 必须保持稳定。
-  exec 9>>"$esp/.sheng-efi-generations.lock"
+  [[ ! -L $lock && ( ! -e $lock || -f $lock ) ]] || efi_error 'Invalid ESP lock.'
+  exec 9>>"$lock"
   flock -x 9
+  # 早期安装器仅持有状态目录下的锁，不能把它尚在写入的目录当成孤儿。
+  if [[ -e $state/install.lock || -L $state/install.lock ]]; then
+    [[ -f $state/install.lock && ! -L $state/install.lock ]] || efi_error 'Invalid legacy EFI lock.'
+    exec 8<"$state/install.lock"
+    flock -xn 8 || efi_error 'Legacy EFI installer is active. Retry later.'
+  fi
   entries=$esp/loader/entries
   loader_conf=$esp/loader/loader.conf
 }
@@ -109,6 +117,10 @@ read_payload() {
     [[ $expected_version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] ||
       efi_error 'Invalid legacy EFI payload kernel version.'
   fi
+}
+
+inspect_staging() {
+  python3 -I "$stage_helper" "$esp" "$1"
 }
 
 start_staging() {
@@ -236,6 +248,7 @@ sync_generations() {
     base=$(resolve_base "$(field default "$loader_conf")")
   fi
   read_payload "$entries/$base" "$esp"
+  inspect_staging clean
   start_staging
   prepare_generations "$entries/$base"
   commit_generations "$base"
@@ -271,6 +284,7 @@ standalone_generations() {
 
 if [[ ${BASH_SOURCE[0]} == "$0" ]]; then
   set -euo pipefail
+  stage_helper=$(dirname -- "${BASH_SOURCE[0]}")/sheng-efi-stage.py
   state=/var/lib/sheng-efi
   standalone_generations "$@"
 fi

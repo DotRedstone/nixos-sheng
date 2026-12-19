@@ -9,6 +9,7 @@ source "$repo/nixos/scripts/sheng-efi-generations.sh"
 source "$repo/nixos/scripts/sheng-efi.sh"
 
 optional_helper=$repo/nixos/scripts/sheng-efi-optional.py
+stage_helper=$repo/nixos/scripts/sheng-efi-stage.py
 fixture=$(mktemp -d)
 trap 'rm -rf -- "$fixture"' EXIT
 esp=$fixture/esp
@@ -33,6 +34,13 @@ id() { echo 0; }
 findmnt() { echo '/dev/synthetic vfat'; }
 blkid() { echo linux-boot; }
 uname() { echo 7.3.0; }
+stat() {
+  if [[ $1 == -f && -f $fixture/space ]]; then
+    cat "$fixture/space"
+  else
+    command stat "$@"
+  fi
+}
 mv() {
   if [[ ${*: -1} == "$failure_target" && -n $failure_target ]]; then
     echo "Injected mv failure: $failure_target" >&2
@@ -120,6 +128,7 @@ if [[ ${1:-} == fixture-action ]]; then
   if [[ $1 == standalone ]]; then
     # 使用独立 CLI 的真实入口，仅替换固定 store 路径和宿主机检测。
     export -f id findmnt blkid
+    ln -sfnT -- "$stage_helper" "$fixture/sheng-efi-stage.py"
     sed -e "s|^  nix_store=/nix/store$|  nix_store=$nix_store|" \
         -e "s|^  state=/var/lib/sheng-efi$|  state=$state|" \
       "$repo/nixos/scripts/sheng-efi-generations.sh" > "$fixture/standalone"
@@ -153,6 +162,100 @@ assert_manifest
 if grep -qE 'random-seed|ANDROID\.ENV' "$esp/manifest.sha256"; then
   efi_error 'The EFI manifest covered the random seed or Android ROM profile.'
 fi
+
+# 旧安装器与当前同步器的半成品都只允许在锁内、创建本轮暂存之前回收。
+legacy=$esp/.sheng-efi-stage-7.1.8-0123456789abcdef-4123456
+recent=$esp/.sheng-efi-stage.A2b3C4d5
+make_source "$legacy" 7.1.8-0123456789abcdef "$owner_kernel"
+mkdir -p "$recent/generations"
+cp "$entries/nixos-sheng-generation-1.conf" "$recent/generations/"
+cp "$esp/manifest.sha256" "$fixture/intact"
+run status > "$fixture/status"
+grep -Fxq 'ESP staging: orphans=2 skipped=0' "$fixture/status"
+[[ -d $legacy && -d $recent ]]
+reject 1 install "$legacy"
+[[ -d $legacy ]]
+(
+  exec 7>>"$state/install.lock"
+  flock -x 7
+  reject 1 sync-generations
+  grep -Fq 'Legacy EFI installer is active' "$fixture/rejected.log"
+  [[ -d $legacy && -d $recent ]]
+)
+(
+  exec 7>>"$esp/.sheng-efi-generations.lock"
+  flock -x 7
+  # shellcheck disable=SC2329 # 仅拦截下方 run 调用的 lock_esp。
+  flock() {
+    touch "$fixture/lock-attempt"
+    command flock "$@"
+  }
+  run sync-generations 7>&- > "$fixture/cleanup.log" &
+  waiter=$!
+  for _ in {1..500}; do
+    [[ ! -f $fixture/lock-attempt ]] || break
+    sleep 0.01
+  done
+  [[ -f $fixture/lock-attempt && -d $legacy && -d $recent ]]
+  kill -0 "$waiter"
+  exec 7>&-
+  wait "$waiter"
+)
+[[ ! -e $legacy && ! -e $recent ]]
+cmp "$fixture/intact" "$esp/manifest.sha256"
+assert_default nixos-sheng-generation-1.conf
+assert_manifest
+
+# 即使名称合法也不能穿越链接、清掉未知文件，或移除社区 BLS 仍引用的目录。
+ln -s "$esp/EFI/NixOS" "$legacy"
+mkdir -p "$recent/esp"
+touch "$recent/actual.sha256"
+ln -s "$esp/EFI" "$recent/esp/EFI"
+mkdir "$esp/.sheng-efi-stage-not-ours" "$esp/.sheng-efi-stage.abcdefghx" "$esp/.sheng-efi-stage.abcdefgh"
+touch "$esp/.sheng-efi-stage.abcdefgh/keep" "$esp/.sheng-efi-stage.abcdefgh/entry.conf"
+touch "$esp/.sheng-efi-stage.12345678"
+mkdir "$esp/.sheng-efi-stage.Qwerty12"
+live=$esp/.sheng-efi-stage-7.1.8-0123456789abcdef-$$
+mkdir "$live"
+printf 'efi /.sheng-efi-stage.Qwerty12/manager.efi\n' > "$entries/community.conf"
+touch "$esp/.sheng-efi-stage.Qwerty12/manager.efi"
+write_manifest "$esp" > "$esp/manifest.sha256"
+bash -- "$0" fixture-action "$fixture" "" standalone
+run status > "$fixture/status"
+grep -Fxq 'ESP staging: orphans=0 skipped=6' "$fixture/status"
+[[ -d $live ]]
+[[ -L $legacy && -L $recent/esp/EFI && -f $recent/actual.sha256 ]]
+[[ -d $esp/.sheng-efi-stage-not-ours && -d $esp/.sheng-efi-stage.abcdefghx ]]
+[[ -f $esp/.sheng-efi-stage.abcdefgh/keep && -f $esp/.sheng-efi-stage.abcdefgh/entry.conf ]]
+[[ -f $esp/.sheng-efi-stage.12345678 && -f $esp/.sheng-efi-stage.Qwerty12/manager.efi ]]
+assert_manifest
+mkdir "$fixture/preserved"
+command mv -- "$esp"/.sheng-efi-stage* "$entries/community.conf" "$fixture/preserved/"
+cmp "$fixture/intact" <(write_manifest "$esp")
+cp "$fixture/intact" "$esp/manifest.sha256"
+
+# 余量按可分配块计算，安装拒绝应发生在复制、备份或切换默认项之前。
+printf '0 4096\n' > "$fixture/space"
+run status > "$fixture/status" 2> "$fixture/warnings"
+grep -Eq '^ESP space: available_bytes=0 budget_bytes=[1-9][0-9]*$' "$fixture/status"
+grep -Fq 'low ESP space' "$fixture/warnings"
+mkdir "$recent"
+reject 1 install "$new_esp"
+grep -Fq 'Insufficient ESP space' "$fixture/rejected.log"
+[[ ! -e $recent && ! -e $state/previous && ! -e $entries/$new_entry ]]
+budget=$(awk -F 'budget_bytes=' '/^ESP space:/ {print $2}' "$fixture/rejected.log")
+[[ $budget =~ ^[1-9][0-9]*$ && $((budget % 4096)) == 0 ]]
+printf '%s 4096\n' "$((budget / 4096))" > "$fixture/space"
+cp -a "$new_esp" "$fixture/larger"
+truncate -s 8193 "$fixture/larger/EFI/NixOS/sheng-7.3.0-next/initrd"
+write_manifest "$fixture/larger" > "$fixture/larger/manifest.sha256"
+reject 1 install "$fixture/larger"
+grep -Fq "budget_bytes=$((budget + 8192))" "$fixture/rejected.log"
+grep -Fq 'Insufficient ESP space' "$fixture/rejected.log"
+cmp "$fixture/intact" "$esp/manifest.sha256"
+assert_default nixos-sheng-generation-1.conf
+assert_manifest
+rm -- "$fixture/space"
 
 # 使用无 BLS 的图形应用与带 BLS 的 Android 垫片。也可以传入 Nix 的实际输出。
 ui_package=$fixture/ui

@@ -10,7 +10,7 @@
 
 let
   cfg = config.services.sheng-uboot-efi;
-  runtimeInputs = with pkgs; [ coreutils diffutils findutils gawk util-linux ];
+  runtimeInputs = with pkgs; [ coreutils diffutils findutils gawk util-linux python3 ];
   generations = ../scripts/sheng-efi-generations.sh;
   shengEfiGenerations = pkgs.writeShellApplication {
     name = "sheng-efi-generations";
@@ -19,19 +19,21 @@ let
     text = ''
       # shellcheck source=${generations}
       source ${generations}
+      stage_helper=${../scripts/sheng-efi-stage.py}
       state=${lib.escapeShellArg cfg.statePath}
       standalone_generations "$@"
     '';
   };
   shengEfi = pkgs.writeShellApplication {
     name = "sheng-efi";
-    runtimeInputs = runtimeInputs ++ [ pkgs.python3 ];
+    inherit runtimeInputs;
     extraShellCheckFlags = [ "-x" ];
     text = ''
       # shellcheck source=${generations}
       source ${generations}
       # shellcheck source=${../scripts/sheng-efi.sh}
       source ${../scripts/sheng-efi.sh}
+      stage_helper=${../scripts/sheng-efi-stage.py}
       optional_helper=${../scripts/sheng-efi-optional.py}
       esp=${lib.escapeShellArg cfg.espPath}
       state=${lib.escapeShellArg cfg.statePath}

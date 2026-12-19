@@ -307,6 +307,46 @@ class PreflightTests(unittest.TestCase):
         self.assertEqual(evidence["requested_generation"], "42")
         self.assertTrue(evidence["esp"]["kernel_matches"]["esp_default_generation"])
         self.assertEqual(evidence["esp"]["payload_sha256"]["linux"], "3" * 64)
+        self.assertIn("no space or staging diagnostics", evidence["esp"]["warnings"][0])
+
+    def test_esp_current_status_space_and_staging(self):
+        self.linux_fixture()
+        entry = "nixos-sheng-generation-42.conf"
+        checks = self.responses["adb sheng-efi status"][0].split("Entries:")[0]
+        for available, orphans, skipped in ((4096, 0, 0), (4095, 1, 2), (0, 0, 1), (8192, 1, 0)):
+            with self.subTest(available=available, orphans=orphans, skipped=skipped):
+                self.response("adb sheng-efi status",
+                              f"Default: {entry}\nPrevious default: nixos-sheng-old.conf\n"
+                              f"ESP staging: orphans={orphans} skipped={skipped}\n"
+                              f"ESP space: available_bytes={available} budget_bytes=4096\n"
+                              f"{checks}Entries:\n  {entry}\nOptional applications and entries:\n"
+                              "  FAKE_PRIVATE_ACCOUNT\n")
+                result = self.sample("linux", "--adb-serial", SECRET, "--esp")
+                self.assertEqual(result["issues"], [])
+                esp = result["esp"]
+                self.assertEqual(esp["entries"], [entry])
+                self.assertEqual(esp["available_bytes"], available)
+                self.assertEqual(esp["budget_bytes"], 4096)
+                self.assertEqual(esp["orphan_stages"], orphans)
+                self.assertEqual(esp["skipped_stages"], skipped)
+                warnings = " ".join(esp["warnings"])
+                self.assertEqual("low free space" in warnings, available < 4096)
+                self.assertEqual("orphan staging" in warnings, bool(orphans))
+                self.assertEqual("unverified staging" in warnings, bool(skipped))
+
+    def test_esp_rejects_incomplete_or_ambiguous_diagnostics(self):
+        self.linux_fixture()
+        original = self.responses["adb sheng-efi status"][0]
+        space = "ESP space: available_bytes=1 budget_bytes=1\n"
+        stages = "ESP staging: orphans=0 skipped=0\n"
+        for extra in (space, stages, space * 2 + stages, space + stages * 2,
+                      space + stages.replace("0", "-1"), space.replace("=1", "=FAKE_PRIVATE_ACCOUNT") + stages,
+                      "Default: nixos-sheng-generation-42.conf\n"):
+            with self.subTest(extra=extra):
+                self.response("adb sheng-efi status", original + extra)
+                result = self.sample("linux", "--adb-serial", SECRET, "--esp", status=1)
+                self.assertRegex(result["issues"][0], "ESP: .*repeated")
+                self.assertNotIn("esp", result)
 
     def test_linux_reports_mismatch_and_never_triggers_esp_automount(self):
         image = self.linux_fixture()

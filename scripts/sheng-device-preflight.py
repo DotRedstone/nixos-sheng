@@ -302,6 +302,29 @@ head -c "$1" -- "$dev" | sha256sum
         raise ProbeError("boot_b prefix: SHA-256 mismatch")
 
 
+def esp_diagnostics(lines):
+    # 只接受锁内 status 的数值，避免将目录名或其他设备输出抄入报告。
+    space = [line for line in lines if line.startswith("ESP space:")]
+    stages = [line for line in lines if line.startswith("ESP staging:")]
+    if not space and not stages:
+        return {"warnings": ["ESP: installed sheng-efi has no space or staging diagnostics"]}
+    size = re.fullmatch(r"ESP space: available_bytes=([0-9]+) budget_bytes=([1-9][0-9]*)", space[0]) if space else None
+    count = re.fullmatch(r"ESP staging: orphans=([0-9]+) skipped=([0-9]+)", stages[0]) if stages else None
+    if len(space) != 1 or len(stages) != 1 or not size or not count:
+        raise ProbeError("ESP: malformed or repeated space/staging diagnostics")
+    available, budget = map(int, size.groups())
+    orphans, skipped = map(int, count.groups())
+    warnings = []
+    if available < budget:
+        warnings.append("ESP: low free space for another payload of the current size")
+    if orphans:
+        warnings.append("ESP: orphan staging directories detected")
+    if skipped:
+        warnings.append("ESP: unverified staging paths preserved")
+    return {"available_bytes": available, "budget_bytes": budget, "orphan_stages": orphans,
+            "skipped_stages": skipped, "warnings": warnings}
+
+
 def esp_status(shell, evidence):
     # 通过内核挂载表确认 FAT 层已存在，避免为预检触发 /boot automount。
     mounts = shell("findmnt", "-knro", "TARGET,FSTYPE", label="ESP mount table")
@@ -318,19 +341,28 @@ def esp_status(shell, evidence):
         raise ProbeError("ESP: sheng-efi status failed (check availability, root privileges and manifest)")
     lines = result.stdout.splitlines()
     checked_files = sum(line.endswith(": OK") for line in lines)
-    if not checked_files or "Entries:" not in lines or "Default:" not in lines:
+    if not checked_files or lines.count("Entries:") != 1:
         raise ProbeError("ESP: sheng-efi status output missing manifest or entry information")
-    start, end = lines.index("Entries:"), lines.index("Default:")
-    entries = [line.strip() for line in lines[start + 1:end] if re.fullmatch(ENTRY, line.strip())]
-    defaults = []
-    for line in lines[end + 1:]:
-        if not line.startswith("  "):
-            break
-        defaults.append(line.strip())
+
+    def indented(header):
+        values = []
+        for line in lines[lines.index(header) + 1:]:
+            if not line.startswith("  "):
+                break
+            values.append(line.strip())
+        return values
+
+    entries = [name for name in indented("Entries:") if re.fullmatch(ENTRY, name)]
+    # 旧版在 Entries 后分行打印 default，新版在清单校验前打印单行。
+    headers = [line for line in lines if line.startswith("Default:")]
+    if len(headers) != 1:
+        raise ProbeError("ESP: missing or repeated default entry")
+    defaults = indented("Default:") if headers[0] == "Default:" else [headers[0].removeprefix("Default: ")]
     if len(defaults) != 1 or defaults[0] not in entries:
         raise ProbeError("ESP: invalid Sheng default entry")
     default = defaults[0]
-    esp = {"manifest_files_checked": checked_files, "entries": entries, "default": default}
+    esp = {"manifest_files_checked": checked_files, "entries": entries, "default": default,
+           **esp_diagnostics(lines)}
     evidence["esp"] = esp
     default_file = f"loader/entries/{default}"
     fields = shell("awk", '$1 == "linux" || $1 == "initrd" || $1 == "devicetree" { print $1, $2 }',

@@ -250,6 +250,7 @@
           cp ${../scripts/test-sheng-efi.sh} fixture/scripts/test-sheng-efi.sh
           cp ${./scripts/sheng-efi.sh} fixture/nixos/scripts/sheng-efi.sh
           cp ${./scripts/sheng-efi-generations.sh} fixture/nixos/scripts/sheng-efi-generations.sh
+          cp ${./scripts/sheng-efi-stage.py} fixture/nixos/scripts/sheng-efi-stage.py
           cp ${./scripts/sheng-efi-optional.py} fixture/nixos/scripts/sheng-efi-optional.py
           ln -s ${shengBootUiFor buildSystem} packages/sheng-boot-ui
           ln -s ${shengAndroidAEfiFor buildSystem} packages/sheng-android-a

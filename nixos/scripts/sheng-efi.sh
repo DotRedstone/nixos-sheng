@@ -15,6 +15,29 @@ USAGE
   exit 2
 }
 
+# install 在同一 FAT 上移动载荷，暂存时仍要为旧管理器备份、两份世代条目和清单留空间。
+esp_budget() {
+  local mode=$1 blocks unit available budget path bytes
+  shift
+  read -r blocks unit < <(stat -f -c '%a %S' -- "$esp")
+  [[ $blocks =~ ^[0-9]+$ && $unit =~ ^[1-9][0-9]*$ ]] || efi_error 'Cannot read ESP free space.'
+  available=$((blocks * unit))
+  budget=$((1024 * 1024)) # 目录、临时配置及清单增长的余量。
+  for path in "$@" "$esp/manifest.sha256" "$loader_conf" "$esp/EFI/BOOT/BOOTAA64.EFI"; do
+    [[ -f $path ]] || continue
+    bytes=$(stat -c '%s' -- "$path")
+    budget=$((budget + (bytes + unit - 1) / unit * unit))
+  done
+  for path in "$profiles"/system-*-link; do
+    if [[ -L $path ]]; then budget=$((budget + 2 * unit)); fi
+  done
+  echo "ESP space: available_bytes=$available budget_bytes=$budget"
+  if (( available < budget )); then
+    [[ $mode == status ]] || efi_error 'Insufficient ESP space for EFI installation.'
+    echo 'Warning: low ESP space for another payload of the current size.' >&2
+  fi
+}
+
 status() {
   local backup base
   backup=$(backup_directory)
@@ -38,6 +61,10 @@ status() {
   fi
   base=$(resolve_base "$(field default "$loader_conf")")
   read_payload "$entries/$base" "$esp"
+  inspect_staging status
+  esp_budget status "$esp$linux_path" "$esp$initrd_path" "$esp$dtb_path" \
+    "${esp}${linux_path%/*}/kernel.store-path" "$entries/$base" "$esp/loader/entries.srel" \
+    "$loader_conf" "$esp/EFI/BOOT/BOOTAA64.EFI"
   # 完整比对也能发现清单中遗漏的应用。保留原有逐文件校验输出。
   verify_esp_manifest
   (cd "$esp" && sha256sum --strict -c manifest.sha256)
@@ -154,10 +181,11 @@ require_matching_kernel() {
 }
 
 install_payload() {
-  local source entry version payload required backup config
-  local -a source_entries
+  local source entry version payload required backup config root
+  local -a source_entries files inputs=()
   source=$(readlink -e -- "$1")
-  [[ -d $source && $source != "$(readlink -e -- "$esp")" ]] ||
+  root=$(readlink -e -- "$esp")
+  [[ -d $source && $source != "$root" && $source != "$root/"* ]] ||
     efi_error 'Install source must be a separate ESP directory.'
   [[ -z $(find "$source" -type l -print -quit) ]] ||
     efi_error 'EFI payload must not contain symbolic links.'
@@ -175,12 +203,18 @@ install_payload() {
     efi_error 'Another EFI installation was interrupted. Retry that install or roll it back first.'
   fi
 
-  start_staging
   payload="EFI/NixOS/sheng-$version"
+  files=("$payload"/{linux,initrd,sm8550-xiaomi-sheng.dtb,kernel.store-path}
+         "loader/entries/$entry" loader/entries.srel loader/loader.conf EFI/BOOT/BOOTAA64.EFI)
+  for required in "${files[@]}" manifest.sha256; do
+    [[ -f $source/$required && -s $source/$required ]] || efi_error "EFI payload is missing $required."
+    inputs+=("$source/$required")
+  done
+  inspect_staging clean
+  esp_budget install "${inputs[@]}" "$source/manifest.sha256"
+  start_staging
   mkdir -p -- "$staging/esp/$payload" "$staging/esp/loader/entries" "$staging/esp/EFI/BOOT"
-  for required in "$payload"/{linux,initrd,sm8550-xiaomi-sheng.dtb,kernel.store-path} \
-    "loader/entries/$entry" loader/entries.srel loader/loader.conf EFI/BOOT/BOOTAA64.EFI; do
-    [[ -s $source/$required ]] || efi_error "EFI payload is missing $required."
+  for required in "${files[@]}"; do
     install -m 0644 -- "$source/$required" "$staging/esp/$required"
   done
   # 校验暂存的预期文件集合和内容，清单缺项也应拒绝。
