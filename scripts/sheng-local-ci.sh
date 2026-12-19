@@ -183,6 +183,7 @@ for test_file in scripts/test-* nixos/tests/test-*; do
     test-sheng-console-vt.sh) needs=(nix jq "${SYSTEMD_ANALYZE:-systemd-analyze}") ;;
     test-sheng-suspend-diag.sh) needs=(flock) ;;
     test-sheng-device-preflight.py) needs=(bash cmp sha256sum xargs) ;;
+    test-sheng-unixnu-preflight.py) needs=(dtc fdtget mformat mmd mcopy mtype mdel fsck.fat sha256sum) ;;
     test-sheng-efi.sh) needs=(python3 flock sha256sum) ;;
     test-sheng-release.py) needs=(bash git awk) ;;
     test-sheng-reboot-bootloader-marker.pl) args=(nixos/scripts/sheng-reboot-bootloader.pl) ;;
