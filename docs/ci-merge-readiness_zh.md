@@ -1,24 +1,24 @@
 # CI 加固与主线候选合并就绪核对
 
-2026-12-19 核对的 `ff214ee` 与 `3c61b05` 可自动合并，但旧入口缺少双模式测试参数。
-**集成时应使用包含下述修复的 CI 后继提交**。以下保留原快照的冲突分析，实际合入前按选定的提交重新核对。
+**先合入 `6e8bba3`，再合入 `3c61b05`**。两端没有 workflow 或脚本冲突。
+CI 侧已修复旧版 `ff214ee` 缺少双模式参数的问题，并要求正式发布核对三组签收记录。
 
 ## 合并顺序与证据
 
 | 顺序 | 引用 | 固定提交 | 相对共同基线 |
 | --- | --- | --- | --- |
 | 0 | `sheng` | `15c3d7b0010c5cbda6eb71a53fe14e6b779bef69` | 两侧唯一 merge base |
-| 1 | `exp/ci-release-hardening` | `ff214ee0a3fd1a6c17aa751bf0b63f926e1a9934` | 6 个提交，21 个文件 |
+| 1 | `exp/ci-release-hardening` | `6e8bba346ea679ca78bb5c081b7cd24c60a34081` | 8 个提交，25 个文件 |
 | 2 | `exp/overnight-verify` | `3c61b056b4098581b11fbda91514776d7361f35f` | 45 个提交，46 个文件 |
 
-1. 从 `sheng@15c3d7b` 开始，在集成分支上先核准并固定包含发布签收与双模式分派的 CI 提交为 `CI_SHA`，用 `git merge --ff-only "$CI_SHA"` 纳入 CI。
+1. 从 `sheng@15c3d7b` 开始，在集成分支用 `git merge --ff-only 6e8bba3` 纳入 CI。
 2. 以 CI 侧为第一父，在同一集成分支上执行 `git merge --no-ff -m 'merge(efi): 合入已核对的 U-Boot 与 EFI 集成候选' 3c61b05`。保留两侧自动合并结果，避免按整文件选边。任一端点变化时重新核对。
 3. 在集成分支执行下述门禁。门禁通过后将 `sheng` 快进到已验收的集成提交。未通过时保留原主线和两侧分支。整合阶段不打发布 tag。
 
-Git 2.56.1 在临时对象目录执行 `git merge-tree --write-tree --messages --name-only ff214ee 3c61b05`，
-退出 0。固定两端的模拟结果树为 `5f9dded064d8ff9ce8b545747b45e18aebe83a08`，相对基线共 64 个文件变化，不含本文档。
+Git 2.56.1 在临时对象目录执行 `git merge-tree --write-tree --messages --name-only 6e8bba3 3c61b05`，
+退出 0。模拟结果树为 `bc6010174a81bb59a9b78c76e4863486fc93620a`，相对基线共 68 个文件变化。
 
-- 交集只有 `README.md`、`README_zh.md`、`docs/uboot-dualboot-rc_zh.md`。三者均自动合并，保留图形入口指南和 `upload_artifact`，旧 `skip_release` 说明未恢复。
+- 交集只有 `README.md`、`README_zh.md`、`docs/uboot-dualboot-rc_zh.md`。三者均自动合并，保留图形入口指南、`upload_artifact` 和 `SHENG_RELEASE_APPROVAL`，旧 `skip_release` 说明未恢复。
 - 8 个 workflow 的目录树与 CI 侧完全一致。`scripts/`、`nixos/scripts/` 均无同路径双改。相对 CI 侧，候选在顶层 `scripts/` 仅扩展 `test-sheng-efi.sh` 并新增 `test-sheng-uboot-ui-entry.py`。
 - 基线、两端和模拟结果的 `nixos/flake.lock` 均为同一 Git blob `11ac405de03e58aecf258f220e244ffcab82d167`。候选的 `git diff --check` 空白告警集中于 5 个 U-Boot 补丁文件，workflow 和脚本路径检查通过。不要直接格式化补丁上下文。
 
@@ -31,8 +31,25 @@ Git 2.56.1 在临时对象目录执行 `git merge-tree --write-tree --messages -
 记为 `SKIP` 并在无其他失败时返回 3。镜像构建或测试失败返回 1。
 `test-sheng-efi.sh` 也已补充 Python 3 依赖检测。
 
-将修复后的分派用于 `3c61b05` 的测试树，在锁定源码构建的 sandbox64 上，
-DirectV4 和 Preview 均通过。此项只验证候选树上的调用和启动路由，未合入主线或操作真机。
+## 离线复验
+
+将模拟结果导出到临时目录，以 `git write-tree` 确认树哈希一致后运行原始入口。
+使用锁定源码构建的 sandbox64，DirectV4 和 Preview 均通过。
+另行移除测试目录中的 `helloworld.efi` 时，完整入口指出缺项并返回 3。
+
+下表列出 `sheng-local-ci.sh` 的通过项数与独立全系统求值的覆盖范围。
+两种模式均无失败和依赖跳过，各排除 2 个真机脚本。完整模式包含本机 flake 检查。
+
+| 源码 | 快速模式 | 完整模式 | 全系统离线求值 |
+| --- | --- | --- | --- |
+| CI 修复提交 `6e8bba3` | 15 | 16 | 27 个 package、20 个 check |
+| 模拟合并树 `bc60101` | 15 | 18 | 35 个 package、29 个 check |
+
+CI 修复提交和模拟合并树的 8 个 workflow 均通过 actionlint 和 YAML 重复键检查，34 个运行步骤通过
+`bash -n`，19 个 Shell 脚本通过 ShellCheck。发布测试使用临时 Git 仓库与本地
+`gh` 替身，覆盖撤销、移指、附注 tag、同 SHA 再构建、重跑和配置混配。
+合成的两份 32 MiB ext4 镜像通过缩容、7-Zip 解包比对和发布清单复核。
+未合入主线、触发远端 Actions、发布或操作真机。
 
 ## 集成后预期门禁
 
