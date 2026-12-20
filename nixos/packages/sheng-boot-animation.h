@@ -316,10 +316,9 @@ static int boot_animate(int argc, char **argv) {
     unsigned frame_index = testing && (strcmp(argv[7], "-") || max_frames == 1) ? tick % BOOT_FRAME_COUNT :
       ((uint64_t)started_at.tv_sec * 20 + started_at.tv_nsec / 50000000) % BOOT_FRAME_COUNT;
     struct boot_frame *frame = &frames[frame_index];
-    unsigned brightness = !strcmp(phase, "prepare") && tick < 10 ? tick + 1 : 10;
+    unsigned brightness = 10;
     if (boot_paint_frame(&target, frame, &started_at, brightness) < 0 ||
-        ((!tick || (!strcmp(phase, "prepare") && tick < 10)) &&
-         boot_paint_frame(&target, &credit, &started_at, brightness) < 0)) goto out;
+        (!tick && boot_paint_frame(&target, &credit, &started_at, brightness) < 0)) goto out;
     if (!tick) {
       if (!testing) (void)ioctl(target.fd, FBIOBLANK, FB_BLANK_UNBLANK);
       char pid[32]; snprintf(pid, sizeof(pid), "%ld\n", (long)getpid());

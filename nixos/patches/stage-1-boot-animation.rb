@@ -18,6 +18,7 @@ module ShengBootAnimation
   def self.start(phase)
     return unless enabled?
     if phase == "prepare"
+      return if File.exist?("#{CONTROL}.normal") && File.exist?("#{CONTROL}.lock")
       # /mnt may not exist yet. Do not call charger_mode? here: its reboot
       # marker probe is cached and would misclassify a normal USB reboot.
       reason = ShengEarlyChargeGuard.boot_value("bootinfo.pureason")
@@ -72,6 +73,19 @@ module ShengBootAnimation
     System.run(PAINTER, "--details", CONTROL)
   rescue => error
     $logger.warn("Could not switch to Sheng diagnostic console: #{error}")
+  end
+end
+
+class Tasks::Mount
+  if method_defined?(:run) && !method_defined?(:sheng_run_without_existing_run_mount)
+    alias_method :sheng_run_without_existing_run_mount, :run
+
+    def run()
+      # earlyInitScripts mounts /run before bootlogd so the early animation can
+      # start immediately; do not stack a second empty tmpfs over its control files.
+      return if mount_point == "/run" && Object.const_defined?(:Mounting) && Mounting.mountpoint?("/run")
+      sheng_run_without_existing_run_mount
+    end
   end
 end
 

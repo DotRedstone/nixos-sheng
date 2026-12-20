@@ -176,6 +176,70 @@ in
     compression = "gzip";
     crashToBootloader = false;
 
+    # Start the native boot animation immediately after the kernel hands off
+    # /dev/fb0, ahead of bootlogd's 0.5s wait and mruby's early task loop.
+    earlyInitScripts = lib.mkBefore ''
+      (
+        export LD_LIBRARY_PATH="${config.mobile.outputs.extraUtils}/lib"
+        export PATH="${config.mobile.outputs.extraUtils}/bin"
+        mkdir -p /dev /proc /sys /run
+        mount -t devtmpfs devtmpfs /dev 2>/dev/null || true
+        mount -t proc proc /proc 2>/dev/null || true
+        mount -t sysfs sysfs /sys 2>/dev/null || true
+        if ! grep -q ' /run ' /proc/mounts 2>/dev/null; then
+          mount -t tmpfs -o nosuid,nodev,strictatime,mode=755,size=25% tmpfs /run 2>/dev/null || true
+        fi
+        if [ -d /sys/firmware/efi ] && ! grep -q ' /sys/firmware/efi/efivars ' /proc/mounts 2>/dev/null; then
+          mkdir -p /sys/firmware/efi/efivars
+          mount -t efivarfs efivarfs /sys/firmware/efi/efivars 2>/dev/null || true
+        fi
+        cmdline=""
+        [ -r /proc/cmdline ] && cmdline=" $(cat /proc/cmdline 2>/dev/null) "
+        case "$cmdline" in
+          *" sheng.boot-ui=0 "*) exit 0 ;;
+        esac
+        efireason=""
+        efipath="/sys/firmware/efi/efivars/ShengBootReason-f14997e2-2327-432f-9f1c-115399fbe7a7"
+        if [ -r "$efipath" ]; then
+          efireason="$(dd if="$efipath" bs=1 skip=4 count=128 2>/dev/null | tr -d '\0')"
+        fi
+        bootcfg=""
+        [ -r /proc/bootconfig ] && bootcfg="$(cat /proc/bootconfig 2>/dev/null)"
+        sources="$cmdline $efireason $bootcfg"
+        force_normal=0
+        case "$sources" in
+          *androidboot.force_normal_boot=1*|*androidboot.force_normal_boot=\"1\"*) force_normal=1 ;;
+        esac
+        charger=0
+        power_key=0
+        case "$sources" in
+          *androidboot.mode=charger*|*androidboot.mode=\"charger\"*) charger=1 ;;
+        esac
+        for token in $sources; do
+          case "$token" in
+            bootinfo.pureason=*)
+              raw="''${token#bootinfo.pureason=}"
+              raw="''${raw#\"}"
+              raw="''${raw%\"}"
+              case "$raw" in
+                0x[0-9a-fA-F]*|0X[0-9a-fA-F]*|[0-9]*)
+                  val=$((raw & 0xff))
+                  [ $((val & 0x80)) -ne 0 ] && power_key=1
+                  [ $((val & 0x10)) -ne 0 ] && [ $((val & 0x80)) -eq 0 ] && charger=1
+                  ;;
+              esac
+              ;;
+          esac
+        done
+        if [ "$charger" -eq 0 ] || [ "$force_normal" -eq 1 ] || [ "$power_key" -eq 1 ]; then
+          if [ -x "${config.mobile.outputs.extraUtils}/bin/sheng-fb-painter" ] && [ -d /etc/sheng-boot-animation ]; then
+            printf 'normal\n' > /run/sheng-boot-ui.normal 2>/dev/null || true
+            "${config.mobile.outputs.extraUtils}/bin/sheng-fb-painter" --animate /etc/sheng-boot-animation prepare /run/sheng-boot-ui >/dev/null 2>&1 &
+          fi
+        fi
+      ) || true
+    '';
+
     bootConfig = {
       # Keep normal boot output concise while retaining filesystem progress,
       # warnings, and errors. Kernel and systemd logs remain available later.
