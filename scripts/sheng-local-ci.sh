@@ -109,6 +109,25 @@ for test_file in scripts/test-* nixos/tests/test-*; do
       echo "EXCLUDE $test_file (device only)"
       excluded=$((excluded + 1))
       continue ;;
+    test-sheng-*.c|test-sheng-*.h)
+      echo "EXCLUDE $test_file (compiled by parent harness)"
+      excluded=$((excluded + 1))
+      continue ;;
+    test-sheng-fpc1553-patch.sh)
+      if [[ -z ${SHENG_FPC_KERNEL_REPO:-} ]]; then
+        echo "EXCLUDE $test_file (optional SHENG_FPC_KERNEL_REPO)"
+        excluded=$((excluded + 1))
+        continue
+      fi
+      args=("$SHENG_FPC_KERNEL_REPO" ${SHENG_FPC_CLIENT_REPO:+"$SHENG_FPC_CLIENT_REPO"})
+      ;;
+    test-sheng-live-pr63.sh)
+      if [[ ${SHENG_AUDIT_PR63:-0} != 1 ]]; then
+        echo "EXCLUDE $test_file (optional PR #63 snapshot audit)"
+        excluded=$((excluded + 1))
+        continue
+      fi
+      ;;
     test-unixnu-root-layout.py)
       if [[ -z ${SHENG_UNIXNU_UFS:-} ]]; then
         echo "EXCLUDE $test_file (optional SHENG_UNIXNU_UFS)"
