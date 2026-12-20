@@ -1,0 +1,548 @@
+Subject: [RFC] backend: bound sensor waits and preserve system wake policy
+
+Base: xiaomi-sheng-fingerprint 76e7301163b0e708f609c9864b3e5833e9f57402
+Apply after the two Nix package patches, only with the matching new ABI.
+Use one monotonic deadline per operation and paired device_prepare readback.
+
+diff --git a/backend/src/fpc_qtee_client.c b/backend/src/fpc_qtee_client.c
+--- a/backend/src/fpc_qtee_client.c
++++ b/backend/src/fpc_qtee_client.c
+@@ -49,6 +49,7 @@
+ 	pthread_mutex_t lock;
+ 	bool lock_initialized;
+ 	bool prepared;
++	char prepared_node[PATH_MAX];
+ 	atomic_bool cancelled;
+ };
+ 
+@@ -313,66 +314,113 @@
+ 	return value - '0';
+ }
+ 
+-static int wait_irq_high(struct fpc_qtee_client *client,
+-			 const char *sysfs_node, int timeout_ms)
++struct sensor_wait {
++	struct fpc_qtee_client *client;
++	const char *node;
++	int64_t deadline_ms;
++};
++
++static int64_t monotonic_ms(void)
++{
++	struct timespec ts;
++
++	if (clock_gettime(CLOCK_MONOTONIC, &ts))
++		return -errno;
++	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++}
++
++/* Return the remaining slice, capped for cancellation responsiveness. */
++static int wait_slice(const struct sensor_wait *wait, int cap)
++{
++	int64_t now, left;
++
++	if (atomic_load_explicit(&wait->client->cancelled, memory_order_relaxed))
++		return -ECANCELED;
++	if (wait->deadline_ms < 0)
++		return cap;
++	now = monotonic_ms();
++	if (now < 0)
++		return (int)now;
++	left = wait->deadline_ms - now;
++	if (left <= 0)
++		return -ETIMEDOUT;
++	return left < cap ? (int)left : cap;
++}
++
++static int sensor_ready(struct fpc_qtee_client *client, const char *node)
+ {
+ 	char path[PATH_MAX];
+-	int elapsed = 0;
+-	int ret;
+-
+-	ret = sysfs_path(sysfs_node, "irq", path, sizeof(path));
++	int fd, ret;
++
++	if (!client->prepared)
++		return -EHOSTDOWN;
++	if (node && strcmp(node, client->prepared_node))
++		return -EINVAL;
++	ret = sysfs_path(client->prepared_node, "device_prepare", path, sizeof(path));
++	if (ret)
++		return ret;
++	fd = open(path, O_RDONLY | O_CLOEXEC);
++	if (fd < 0)
++		return -errno;
++	ret = read_irq_value(fd);
++	close(fd);
++	return ret < 0 ? ret : (ret == 1 ? 0 : -EHOSTDOWN);
++}
++
++static int start_wait(struct sensor_wait *wait, struct fpc_qtee_client *client,
++		      const char *node, int timeout_ms)
++{
++	int64_t now;
++
++	if (!client || !node)
++		return -EINVAL;
++	wait->client = client;
++	wait->node = node;
++	wait->deadline_ms = -1;
++	if (timeout_ms >= 0) {
++		now = monotonic_ms();
++		if (now < 0)
++			return (int)now;
++		wait->deadline_ms = now + timeout_ms;
++	}
++	return sensor_ready(client, node);
++}
++
++static int wait_irq_high(const struct sensor_wait *wait)
++{
++	char path[PATH_MAX];
++	int ret;
++
++	ret = sysfs_path(wait->node, "irq", path, sizeof(path));
+ 	if (ret)
+ 		return ret;
+ 	for (;;) {
+-		struct pollfd pollfd = { .fd = -1, .events = POLLPRI | POLLERR };
+-		int value;
+-		int slice;
+-
+-		if (atomic_load_explicit(&client->cancelled,
+-					memory_order_relaxed))
+-			return -ECANCELED;
+-		pollfd.fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+-		if (pollfd.fd < 0)
++		struct pollfd pfd = { .events = POLLPRI | POLLERR };
++		int slice = wait_slice(wait, 100);
++
++		if (slice < 0)
++			return slice;
++		pfd.fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
++		if (pfd.fd < 0)
+ 			return -errno;
+-		value = read_irq_value(pollfd.fd);
+-		if (value == 1) {
+-			close(pollfd.fd);
+-			return 0;
++		ret = read_irq_value(pfd.fd);
++		if (ret) {
++			close(pfd.fd);
++			return ret == 1 ? 0 : (ret < 0 ? ret : -EIO);
+ 		}
+-		if (value < 0) {
+-			close(pollfd.fd);
+-			return value;
++		slice = wait_slice(wait, 100);
++		if (slice < 0) {
++			close(pfd.fd);
++			return slice;
+ 		}
+-		if (timeout_ms < 0)
+-			slice = 100;
+-		else {
+-			slice = timeout_ms - elapsed;
+-			if (slice <= 0) {
+-				close(pollfd.fd);
+-				return -ETIMEDOUT;
+-			}
+-			if (slice > 100)
+-				slice = 100;
+-		}
+-		ret = poll(&pollfd, 1, slice);
+-		if (ret < 0 && errno == EINTR) {
+-			close(pollfd.fd);
+-			continue;
+-		}
+-		if (ret < 0) {
+-			ret = -errno;
+-			close(pollfd.fd);
+-			return ret;
+-		}
+-		if (ret > 0)
+-			ret = sysfs_write(sysfs_node, "irq", "ack");
+-		else
+-			ret = 0;
+-		close(pollfd.fd);
++		ret = poll(&pfd, 1, slice);
++		if (ret < 0)
++			ret = errno == EINTR ? 0 : -errno;
++		else if (ret > 0)
++			ret = sysfs_write(wait->node, "irq", "ack");
++		close(pfd.fd);
+ 		if (ret)
+ 			return ret;
+-		if (timeout_ms >= 0)
+-			elapsed += slice;
+ 	}
+ }
+ 
+@@ -467,9 +515,12 @@
+ 
+ 	if (!client || !sysfs_node)
+ 		return -EINVAL;
++	if (client->prepared && strcmp(sysfs_node, client->prepared_node))
++		return -EBUSY;
+ 	ret = sysfs_write(sysfs_node, "device_prepare", "enable");
+-	if (!ret)
+-		client->prepared = true;
++	client->prepared = !ret;
++	if (!ret)
++		snprintf(client->prepared_node, sizeof(client->prepared_node), "%s", sysfs_node);
+ 	return ret;
+ }
+ 
+@@ -480,10 +531,11 @@
+ 
+ 	if (!client || !sysfs_node)
+ 		return -EINVAL;
++	if (client->prepared && strcmp(sysfs_node, client->prepared_node))
++		return -EINVAL;
+ 	if (client->prepared)
+ 		ret = sysfs_write(sysfs_node, "device_prepare", "disable");
+-	if (!ret)
+-		client->prepared = false;
++	client->prepared = false;
+ 	return ret;
+ }
+ 
+@@ -508,6 +560,9 @@
+ 
+ 	if (!client)
+ 		return -EINVAL;
++	ret = sensor_ready(client, NULL);
++	if (ret)
++		return ret;
+ 	pthread_mutex_lock(&client->lock);
+ 	ret = fpc_packet_init(client->small_shared, client->small_shared_size,
+ 			      FPC_ROUTE_SENSOR, operation);
+@@ -547,118 +602,134 @@
+ 			   enabled ? "enable" : "disable");
+ }
+ 
++static int wait_command(const struct sensor_wait *wait, uint32_t op,
++			uint32_t *detail)
++{
++	int ret = wait_slice(wait, 1);
++	int status;
++
++	if (ret < 0)
++		return ret;
++	ret = sensor_ready(wait->client, wait->node);
++	if (ret)
++		return ret;
++	ret = wait_slice(wait, 1);
++	if (ret < 0)
++		return ret;
++	status = fpc_qtee_sensor_command(wait->client, op, detail);
++	ret = wait_slice(wait, 1);
++	return ret < 0 ? ret : status;
++}
++
++static int backoff(const struct sensor_wait *wait)
++{
++	int ms = wait_slice(wait, 20);
++
++	if (ms < 0)
++		return ms;
++	if (poll(NULL, 0, ms) < 0 && errno != EINTR)
++		return -errno;
++	return 0;
++}
++
++static int qualify_irq(const struct sensor_wait *wait)
++{
++	int ret;
++
++	for (;;) {
++		ret = wait_command(wait, FPC_SENSOR_IRQ_QUALIFICATION, NULL);
++		if (ret)
++			return ret < 0 ? ret : 0;
++		ret = backoff(wait);
++		if (ret)
++			return ret;
++	}
++}
++
++static int wait_down(const struct sensor_wait *wait, int qualify)
++{
++	int ret = wait_command(wait, FPC_SENSOR_FINGER_DOWN_SETUP, NULL);
++
++	if (!ret)
++		ret = wait_irq_high(wait);
++	if (!ret && qualify)
++		ret = qualify_irq(wait);
++	if (!ret) {
++		int remaining = wait_slice(wait, 1);
++
++		if (remaining < 0)
++			return remaining;
++	}
++	return ret;
++}
++
+ int fpc_qtee_sensor_wait_finger_down(struct fpc_qtee_client *client,
+ 				     const char *sysfs_node, int qualify,
+ 				     int timeout_ms)
+ {
+-	int ret;
+-
+-	if (!client || !sysfs_node)
+-		return -EINVAL;
+-	ret = sysfs_write(sysfs_node, "fingerdown_wait", "enable");
+-	if (ret)
+-		return ret;
+-	ret = fpc_qtee_sensor_command(client, FPC_SENSOR_FINGER_DOWN_SETUP,
+-				      NULL);
+-	if (!ret)
+-		ret = wait_irq_high(client, sysfs_node, timeout_ms);
+-	if (!ret && qualify) {
+-		int qualification;
+-
+-		do {
+-			if (atomic_load_explicit(&client->cancelled,
+-						 memory_order_relaxed)) {
+-				ret = -ECANCELED;
+-				break;
+-			}
+-			qualification = fpc_qtee_sensor_command(
+-				client, FPC_SENSOR_IRQ_QUALIFICATION, NULL);
+-			if (qualification < 0) {
+-				ret = qualification;
+-				break;
+-			}
+-			if (qualification == 0)
+-				usleep(20000);
+-		} while (qualification == 0);
+-	}
+-	{
+-		int disable_ret = sysfs_write(sysfs_node, "fingerdown_wait",
+-					      "disable");
++	struct sensor_wait wait;
++	int ret = start_wait(&wait, client, sysfs_node, timeout_ms);
++
++	return ret ? ret : wait_down(&wait, qualify);
++}
++
++static int wait_lost_wet(const struct sensor_wait *wait)
++{
++	for (;;) {
++		uint32_t zones = 0;
++		int ret = wait_command(wait, FPC_SENSOR_FINGER_LOST_SETUP, NULL);
++
+ 		if (!ret)
+-			ret = disable_ret;
+-	}
+-	return ret;
+-}
+-
+-int fpc_qtee_sensor_wait_finger_lost_wet(struct fpc_qtee_client *client,
+-						const char *sysfs_node,
+-						int timeout_ms)
+-{
+-	int ret;
+-
+-	if (!client || !sysfs_node)
+-		return -EINVAL;
+-	for (;;) {
+-		int qualification;
+-		uint32_t zones = 0;
+-
+-		ret = fpc_qtee_sensor_command(client,
+-					      FPC_SENSOR_FINGER_LOST_SETUP, NULL);
+-		if (ret)
+-			return ret;
+-		ret = wait_irq_high(client, sysfs_node, timeout_ms);
+-		if (ret)
+-			return ret;
+-		do {
+-			qualification = fpc_qtee_sensor_command(
+-				client, FPC_SENSOR_IRQ_QUALIFICATION, NULL);
+-			if (qualification < 0)
+-				return qualification;
+-		} while (qualification == 0);
+-		ret = fpc_qtee_sensor_command(client, FPC_SENSOR_ZONE_COUNT,
+-					       &zones);
++			ret = wait_irq_high(wait);
++		if (!ret)
++			ret = qualify_irq(wait);
++		if (!ret)
++			ret = wait_command(wait, FPC_SENSOR_ZONE_COUNT, &zones);
+ 		if (ret)
+ 			return ret;
+ 		if (zones > 12)
+ 			return -ERANGE;
+ 		if (zones < 5)
+ 			return 0;
+-	}
++		ret = backoff(wait);
++		if (ret)
++			return ret;
++	}
++}
++
++int fpc_qtee_sensor_wait_finger_lost_wet(struct fpc_qtee_client *client,
++						const char *sysfs_node,
++						int timeout_ms)
++{
++	struct sensor_wait wait;
++	int ret = start_wait(&wait, client, sysfs_node, timeout_ms);
++
++	return ret ? ret : wait_lost_wet(&wait);
+ }
+ 
+ int fpc_qtee_sensor_wait_finger_lost(struct fpc_qtee_client *client,
+ 					 const char *sysfs_node, int timeout_ms)
+ {
+-	int ret;
+-
+-	if (!client || !sysfs_node)
+-		return -EINVAL;
+-	ret = fpc_qtee_sensor_command(client, FPC_SENSOR_FINGER_LOST_SETUP,
+-				      NULL);
++	struct sensor_wait wait;
++	int ret = start_wait(&wait, client, sysfs_node, timeout_ms);
++
+ 	while (!ret) {
+-		int qualification;
+-
+-		ret = wait_irq_high(client, sysfs_node, timeout_ms);
++		ret = wait_command(&wait, FPC_SENSOR_FINGER_LOST_SETUP, NULL);
++		if (!ret)
++			ret = wait_irq_high(&wait);
+ 		if (ret)
+ 			break;
+-		qualification = fpc_qtee_sensor_command(
+-			client, FPC_SENSOR_IRQ_QUALIFICATION, NULL);
+-		if (qualification < 0) {
+-			ret = qualification;
++		ret = wait_command(&wait, FPC_SENSOR_IRQ_QUALIFICATION, NULL);
++		if (ret < 0)
+ 			break;
+-		}
+-		if (qualification) {
+-			ret = fpc_qtee_sensor_command(client, FPC_SENSOR_CHECK_FINGER_LOST,
+-						      NULL);
++		if (ret) {
++			ret = wait_command(&wait, FPC_SENSOR_CHECK_FINGER_LOST, NULL);
+ 			if (ret < 0)
+ 				break;
+-			if (ret) {
+-				ret = 0;
+-				break;
+-			}
++			if (ret)
++				return 0;
+ 		}
+-		ret = fpc_qtee_sensor_command(client, FPC_SENSOR_FINGER_LOST_SETUP,
+-					      NULL);
++		ret = backoff(&wait);
+ 	}
+ 	return ret;
+ }
+@@ -699,6 +770,9 @@
+ 
+ 	if (!client || !capture_detail)
+ 		return -EINVAL;
++	ret = sensor_ready(client, NULL);
++	if (ret)
++		return ret;
+ 	pthread_mutex_lock(&client->lock);
+ 	ret = fpc_packet_init(client->small_shared, client->small_shared_size,
+ 			      FPC_ROUTE_SENSOR, FPC_SENSOR_CAPTURE);
+@@ -729,48 +803,57 @@
+ 				     int wait_for_finger, int timeout_ms,
+ 				     uint32_t *capture_detail)
+ {
+-	int wakeup_enabled = 0;
+-	int ret;
++	struct sensor_wait wait;
++	int ret, cleanup;
+ 
+ 	if (!client || !capture_detail || (wait_for_finger && !sysfs_node))
+ 		return -EINVAL;
+ 	*capture_detail = 0;
++	/* Wake policy belongs to the system, including during cancellation. */
+ 	if (!wait_for_finger) {
+-		ret = fpc_qtee_sensor_capture(client, 0, capture_detail);
+-		(void)fpc_qtee_sensor_deep_sleep(client);
+-		return ret;
+-	}
+-
+-	ret = fpc_qtee_sensor_set_wakeup(client, sysfs_node, 1);
+-	debug_log("capture wakeup enable: %d\n", ret);
+-	if (ret)
+-		goto restore;
+-	wakeup_enabled = 1;
+-	ret = fpc_qtee_sensor_wait_finger_lost_wet(client, sysfs_node,
+-						   timeout_ms);
+-	debug_log("capture initial finger-lost: %d\n", ret);
+-	if (ret)
+-		goto restore;
+-	for (unsigned int attempt = 0; attempt < 4; attempt++) {
+-		ret = fpc_qtee_sensor_wait_finger_down(
+-			client, sysfs_node, 1, timeout_ms);
+-		debug_log("capture finger-down attempt %u: %d\n", attempt, ret);
++		ret = sensor_ready(client, sysfs_node);
+ 		if (ret)
+-			break;
+-		ret = fpc_qtee_sensor_capture(client, 0, capture_detail);
+-		debug_log("capture image attempt %u: ret=%d detail=%u\n",
+-			  attempt, ret, *capture_detail);
+-		if (ret != 1)
+-			break;
+-	}
+-
+-restore:
+-	(void)fpc_qtee_sensor_deep_sleep(client);
+-	if (wakeup_enabled)
+-		(void)fpc_qtee_sensor_set_wakeup(client, sysfs_node, 0);
+-	debug_log("capture sequence result: %d detail=%u\n", ret,
+-		  *capture_detail);
+-	return ret;
++			return ret;
++		if (atomic_load_explicit(&client->cancelled, memory_order_relaxed))
++			ret = -ECANCELED;
++		else
++			ret = fpc_qtee_sensor_capture(client, 0, capture_detail);
++	} else {
++		ret = start_wait(&wait, client, sysfs_node, timeout_ms);
++		if (ret)
++			return ret;
++		ret = wait_lost_wet(&wait);
++		if (!ret) {
++			for (unsigned int attempt = 0; attempt < 4; attempt++) {
++				ret = wait_down(&wait, 1);
++				if (ret)
++					break;
++				ret = sensor_ready(client, sysfs_node);
++				if (ret)
++					break;
++				ret = wait_slice(&wait, 1);
++				if (ret < 0)
++					break;
++				ret = fpc_qtee_sensor_capture(client, 0, capture_detail);
++				if (ret >= 0) {
++					int remaining = wait_slice(&wait, 1);
++
++					if (remaining < 0)
++						ret = remaining;
++				}
++				if (ret != 1)
++					break;
++			}
++		}
++	}
++
++	/* Cancellation must not suppress cleanup or hide the first error. */
++	cleanup = sensor_ready(client, sysfs_node);
++	if (!cleanup)
++		cleanup = fpc_qtee_sensor_deep_sleep(client);
++	if (cleanup)
++		debug_log("capture sleep failed: %d\n", cleanup);
++	return ret ? ret : cleanup;
+ }
+ 
+ int fpc_qtee_bio_init(struct fpc_qtee_client *client)

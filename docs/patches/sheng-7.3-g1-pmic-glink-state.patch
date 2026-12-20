@@ -1,0 +1,162 @@
+Subject: [RFC] soc: qcom: pmic_glink: reject requests while the service is down
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/soc/qcom/pmic_glink.c b/drivers/soc/qcom/pmic_glink.c
+--- a/drivers/soc/qcom/pmic_glink.c
++++ b/drivers/soc/qcom/pmic_glink.c
+@@ -126,9 +126,8 @@
+ 	int ret;
+ 
+ 	guard(mutex)(&pg->state_lock);
+-	if (!pg->ept) {
++	if (!pg->ept || pg->client_state != SERVREG_SERVICE_STATE_UP)
+ 		return -ECONNRESET;
+-	}
+ 
+ 	start = jiffies;
+ 	for (;;) {
+diff --git a/drivers/usb/typec/ucsi/ucsi_glink.c b/drivers/usb/typec/ucsi/ucsi_glink.c
+--- a/drivers/usb/typec/ucsi/ucsi_glink.c
++++ b/drivers/usb/typec/ucsi/ucsi_glink.c
+@@ -77,6 +77,9 @@
+ 	spinlock_t state_lock;
+ 	bool ucsi_registered;
+ 	bool pd_running;
++	unsigned int pd_generation;
++	unsigned int registered_generation;
++	bool retried;
+ 
+ 	u8 read_buf[UCSI_BUF_V2_SIZE];
+ };
+@@ -251,7 +254,7 @@
+ 			buf = ((struct ucsi_read_buf_resp_msg *)data)->buf.v1_buf;
+ 			buf_len = UCSI_BUF_V1_SIZE;
+ 		}
+-	} else if (!ucsi->ucsi_registered) {
++	} else if (!READ_ONCE(ucsi->ucsi_registered)) {
+ 		/*
+ 		 * If UCSI version is not known yet because device is not registered, choose buffer
+ 		 * size which best fits incoming data
+@@ -310,23 +313,61 @@
+ 	ucsi_notify_common(ucsi->ucsi, cci);
+ }
+ 
++static void pmic_glink_ucsi_unregister(struct pmic_glink_ucsi *ucsi)
++{
++	/* No notification may walk the old connector array during teardown. */
++	disable_work_sync(&ucsi->notify_work);
++	ucsi_unregister(ucsi->ucsi);
++	WRITE_ONCE(ucsi->ucsi_registered, false);
++	enable_work(&ucsi->notify_work);
++}
++
+ static void pmic_glink_ucsi_register(struct work_struct *work)
+ {
+ 	struct pmic_glink_ucsi *ucsi = container_of(work, struct pmic_glink_ucsi, register_work);
+ 	unsigned long flags;
+-	bool pd_running;
++	unsigned int generation;
++	bool running, changed, retry = false;
++	int ret;
+ 
+ 	spin_lock_irqsave(&ucsi->state_lock, flags);
+-	pd_running = ucsi->pd_running;
++	generation = ucsi->pd_generation;
++	running = ucsi->pd_running;
+ 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+ 
+-	if (!ucsi->ucsi_registered && pd_running) {
+-		ucsi_register(ucsi->ucsi);
+-		ucsi->ucsi_registered = true;
+-	} else if (ucsi->ucsi_registered && !pd_running) {
+-		ucsi_unregister(ucsi->ucsi);
+-		ucsi->ucsi_registered = false;
++	if (ucsi->ucsi_registered) {
++		if (running && generation == ucsi->registered_generation)
++			return;
++
++		pmic_glink_ucsi_unregister(ucsi);
++		/* DOWN and UP may have collapsed into a single work item. */
++		if (running)
++			schedule_work(&ucsi->register_work);
++		return;
+ 	}
++	if (!running)
++		return;
++
++	ret = ucsi_register(ucsi->ucsi);
++	spin_lock_irqsave(&ucsi->state_lock, flags);
++	changed = generation != ucsi->pd_generation || !ucsi->pd_running;
++	if (!ret && !changed) {
++		ucsi->registered_generation = generation;
++		WRITE_ONCE(ucsi->ucsi_registered, true);
++	} else if (!changed && !ucsi->retried) {
++		/* One extra attempt per uninterrupted UP, never a timed loop. */
++		ucsi->retried = true;
++		retry = true;
++	}
++	running = ucsi->pd_running;
++	spin_unlock_irqrestore(&ucsi->state_lock, flags);
++
++	if (!ret && changed)
++		pmic_glink_ucsi_unregister(ucsi);
++	if (ret)
++		dev_err(ucsi->dev, "UCSI registration failed: %d\n", ret);
++	if (retry || (changed && running))
++		schedule_work(&ucsi->register_work);
+ }
+ 
+ static void pmic_glink_ucsi_callback(const void *data, size_t len, void *priv)
+@@ -353,9 +394,13 @@
+ 	unsigned long flags;
+ 
+ 	spin_lock_irqsave(&ucsi->state_lock, flags);
+-	ucsi->pd_running = (state == SERVREG_SERVICE_STATE_UP);
++	if (ucsi->pd_running != (state == SERVREG_SERVICE_STATE_UP)) {
++		ucsi->pd_running = state == SERVREG_SERVICE_STATE_UP;
++		ucsi->pd_generation++;
++		ucsi->retried = false;
++		schedule_work(&ucsi->register_work);
++	}
+ 	spin_unlock_irqrestore(&ucsi->state_lock, flags);
+-	schedule_work(&ucsi->register_work);
+ }
+ 
+ static void pmic_glink_ucsi_destroy(void *data)
+@@ -476,10 +521,8 @@
+ 	disable_work_sync(&ucsi->register_work);
+ 
+ 	/* register_work may have unregistered the instance already */
+-	if (ucsi->ucsi_registered) {
+-		ucsi->ucsi_registered = false;
+-		ucsi_unregister(ucsi->ucsi);
+-	}
++	if (ucsi->ucsi_registered)
++		pmic_glink_ucsi_unregister(ucsi);
+ }
+ 
+ static const struct auxiliary_device_id pmic_glink_ucsi_id_table[] = {
+diff --git a/drivers/usb/typec/ucsi/ucsi.c b/drivers/usb/typec/ucsi/ucsi.c
+--- a/drivers/usb/typec/ucsi/ucsi.c
++++ b/drivers/usb/typec/ucsi/ucsi.c
+@@ -2383,6 +2383,9 @@
+ 	/* Disable notifications */
+ 	ucsi->ops->async_control(ucsi, cmd);
+ 
++	/* A subsequent register may fail or be cancelled before ucsi_init. */
++	ucsi->ntfy = 0;
++	ucsi->work_count = 0;
+ 	if (!ucsi->connector)
+ 		return;
+ 
+@@ -2393,6 +2396,8 @@
+ 	}
+ 
+ 	kfree(ucsi->connector);
++	ucsi->connector = NULL;
++	clear_bit(EVENT_PENDING, &ucsi->flags);
+ }
+ EXPORT_SYMBOL_GPL(ucsi_unregister);
+ 

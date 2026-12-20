@@ -1,0 +1,62 @@
+Subject: [RFC] arm64: dts: qcom: sheng: use booleans for all six VPBR enables
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+--- a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
++++ b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+@@ -1139,7 +1139,7 @@
+ 		cirrus,vpbr-atk-rate = <0>;
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+-		cirrus,vpbr-enable = <1>;
++		cirrus,vpbr-enable;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1159,7 +1159,7 @@
+ 		cirrus,vpbr-atk-rate = <0>;
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+-		cirrus,vpbr-enable = <1>;
++		cirrus,vpbr-enable;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1179,7 +1179,7 @@
+ 		cirrus,vpbr-atk-rate = <0>;
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+-		cirrus,vpbr-enable = <1>;
++		cirrus,vpbr-enable;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1204,7 +1204,7 @@
+ 		cirrus,vpbr-atk-rate = <0>;
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+-		cirrus,vpbr-enable = <1>;
++		cirrus,vpbr-enable;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1224,7 +1224,7 @@
+ 		cirrus,vpbr-atk-rate = <0>;
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+-		cirrus,vpbr-enable = <1>;
++		cirrus,vpbr-enable;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;
+@@ -1244,7 +1244,7 @@
+ 		cirrus,vpbr-atk-rate = <0>;
+ 		cirrus,vpbr-wait = <0>;
+ 		cirrus,vpbr-rel-rate = <0>;
+-		cirrus,vpbr-enable = <1>;
++		cirrus,vpbr-enable;
+ 		cirrus,gpio2-src-sel = <4>;
+ 		cirrus,asp-sdout-hiz = <3>;
+ 		cirrus,bst-ipk-ma = <4000>;

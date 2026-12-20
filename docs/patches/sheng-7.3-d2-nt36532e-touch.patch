@@ -1,0 +1,169 @@
+Subject: [RFC] Input: nt36532e: keep IRQ disabled if firmware or REK fails
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/input/touchscreen/nt36532e/nt36xxx.c b/drivers/input/touchscreen/nt36532e/nt36xxx.c
+--- a/drivers/input/touchscreen/nt36532e/nt36xxx.c
++++ b/drivers/input/touchscreen/nt36532e/nt36xxx.c
+@@ -610,13 +610,17 @@
+ 	int32_t retry_max = (check_reset_state == RESET_STATE_INIT) ? 10 : 50;
+ 
+ 	//---set xdata index to EVENT BUF ADDR---
+-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
++	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
++	if (ret < 0)
++		return ret;
+ 
+ 	while (1) {
+ 		//---read reset state---
+ 		buf[0] = EVENT_MAP_RESET_COMPLETE;
+ 		buf[1] = 0x00;
+-		CTP_SPI_READ(ts->client, buf, 6);
++		ret = CTP_SPI_READ(ts->client, buf, 6);
++		if (ret < 0)
++			return ret;
+ 
+ 		if ((buf[1] >= check_reset_state) && (buf[1] <= RESET_STATE_MAX)) {
+ 			ret = 0;
+@@ -627,7 +631,7 @@
+ 		if(unlikely(retry > retry_max)) {
+ 			NVT_ERR("error, retry=%d, buf[1]=0x%02X, 0x%02X, 0x%02X, 0x%02X, 0x%02X\n",
+ 				retry, buf[1], buf[2], buf[3], buf[4], buf[5]);
+-			ret = -1;
++			ret = -ETIMEDOUT;
+ 			break;
+ 		}
+ 
+@@ -653,11 +657,15 @@
+ 
+ info_retry:
+ 	//---set xdata index to EVENT BUF ADDR---
+-	nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
++	ret = nvt_set_page(ts->mmap->EVENT_BUF_ADDR);
++	if (ret < 0)
++		return ret;
+ 
+ 	//---read fw info---
+ 	buf[0] = EVENT_MAP_FWINFO;
+-	CTP_SPI_READ(ts->client, buf, 39);
++	ret = CTP_SPI_READ(ts->client, buf, 39);
++	if (ret < 0)
++		return ret;
+ 	if ((buf[1] + buf[2]) != 0xFF) {
+ 		NVT_ERR("FW info is broken! fw_ver=0x%02X, ~fw_ver=0x%02X\n", buf[1], buf[2]);
+ 		if (retry_count < 3) {
+@@ -672,7 +680,7 @@
+ 			ts->abs_y_max = TOUCH_DEFAULT_MAX_HEIGHT;
+ 			NVT_ERR("Set default fw_ver=%d, abs_x_max=%d, abs_y_max=%d!\n",
+ 					ts->fw_ver, ts->abs_x_max, ts->abs_y_max);
+-			ret = -1;
++			ret = -EBADMSG;
+ 			goto out;
+ 		}
+ 	}
+@@ -977,7 +985,7 @@
+ 
+ 	mutex_lock(&ts->lock);
+ 
+-	if (ts->dev_pm_suspend) {
++	if (READ_ONCE(ts->dev_pm_suspend)) {
+ 		ret = wait_for_completion_timeout(&ts->dev_pm_suspend_completion, msecs_to_jiffies(500));
+ 		if (!ret) {
+ 			NVT_ERR("system(spi) can't finished resuming procedure, skip it\n");
+@@ -1293,7 +1301,11 @@
+ static void nvt_resume_work(struct work_struct *work)
+ {
+ 	struct nvt_ts_data *ts_core = container_of(work, struct nvt_ts_data, resume_work);
+-	nvt_ts_resume(&ts_core->client->dev);
++	int ret;
++
++	ret = nvt_ts_resume(&ts_core->client->dev);
++	if (ret)
++		NVT_ERR("resume failed (%d), waiting for next panel prepare\n", ret);
+ }
+ 
+ /*******************************************************
+@@ -1756,6 +1768,9 @@
+ *******************************************************/
+ static int32_t nvt_ts_resume(struct device *dev)
+ {
++	bool hold_awake;
++	int ret = 0;
++
+ 	if (bTouchIsAwake) {
+ 		NVT_LOG("Touch is already resume\n");
+ 		return 0;
+@@ -1763,10 +1778,11 @@
+ 
+ 	if (ts->fw_name == NULL) {
+ 		NVT_ERR("fw has not been loaded and cannot be resume!\n");
+-		return 0;
++		return -ENOENT;
+ 	}
+ 
+-	if (ts->dev_pm_suspend)
++	hold_awake = READ_ONCE(ts->dev_pm_suspend);
++	if (hold_awake)
+ 		pm_stay_awake(dev);
+ 
+ 	mutex_lock(&ts->lock);
+@@ -1776,10 +1792,15 @@
+ 	ts->ic_state = NVT_IC_RESUME_IN;
+ 
+ 	// please make sure display reset(RESX) sequence and mipi dsi cmds sent before this
+-	if (nvt_update_firmware(ts->fw_name)) {
+-		NVT_ERR("download firmware failed, ignore check fw state\n");
+-	} else {
+-		nvt_check_fw_reset_state(RESET_STATE_REK);
++	ret = nvt_update_firmware(ts->fw_name);
++	if (!ret) {
++		ret = nvt_check_fw_reset_state(RESET_STATE_REK);
++		if (ret)
++			NVT_ERR("REK check failed: %d\n", ret);
++	}
++	if (ret) {
++		ts->ic_state = NVT_IC_SUSPEND_OUT;
++		goto out;
+ 	}
+ 
+ 	nvt_irq_enable(true);
+@@ -1798,13 +1819,14 @@
+ 	//enter doze mode
+ 	nvt_set_custom_cmd(0x01, 0x02);
+ 
++out:
+ 	mutex_unlock(&ts->lock);
+ 
+ 	NVT_LOG("end\n");
+ 
+-	if (ts->dev_pm_suspend)
++	if (hold_awake)
+ 		pm_relax(dev);
+-	return 0;
++	return ret;
+ }
+ 
+ 
+@@ -1860,8 +1882,11 @@
+ static int nvt_pm_suspend(struct device *dev)
+ {
+ 	NVT_LOG("system enters into pm_suspend");
+-	ts->dev_pm_suspend = true;
++	/* IRQ waits with this mutex held. Resume must complete without it. */
++	mutex_lock(&ts->lock);
+ 	reinit_completion(&ts->dev_pm_suspend_completion);
++	WRITE_ONCE(ts->dev_pm_suspend, true);
++	mutex_unlock(&ts->lock);
+ 	NVT_LOG("system enters into pm_suspend2");
+ 	return 0;
+ }
+@@ -1869,7 +1894,7 @@
+ static int nvt_pm_resume(struct device *dev)
+ {
+ 	NVT_LOG("system resume from pm_suspend");
+-	ts->dev_pm_suspend = false;
++	WRITE_ONCE(ts->dev_pm_suspend, false);
+ 	complete(&ts->dev_pm_suspend_completion);
+ 	NVT_LOG("system resume from pm_suspend2");
+ 	return 0;

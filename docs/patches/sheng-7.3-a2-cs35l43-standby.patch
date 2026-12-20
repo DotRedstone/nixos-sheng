@@ -1,0 +1,56 @@
+Subject: [RFC] arm64: dts: qcom: sheng: isolate CS35L43 standby from VPBR
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+--- a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
++++ b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+@@ -1133,6 +1133,7 @@
+ 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "TRL";
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,vpbr-thld = <8>;
+ 		cirrus,vpbr-max-att = <3>;
+ 		cirrus,vpbr-atk-vol = <5>;
+@@ -1153,6 +1154,7 @@
+ 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "TLH";
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,vpbr-thld = <8>;
+ 		cirrus,vpbr-max-att = <3>;
+ 		cirrus,vpbr-atk-vol = <5>;
+@@ -1173,6 +1175,7 @@
+ 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "TLL";
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,vpbr-thld = <8>;
+ 		cirrus,vpbr-max-att = <3>;
+ 		cirrus,vpbr-atk-vol = <5>;
+@@ -1198,6 +1201,7 @@
+ 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "BLH";
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,vpbr-thld = <8>;
+ 		cirrus,vpbr-max-att = <3>;
+ 		cirrus,vpbr-atk-vol = <5>;
+@@ -1218,6 +1222,7 @@
+ 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "BLL";
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,vpbr-thld = <8>;
+ 		cirrus,vpbr-max-att = <3>;
+ 		cirrus,vpbr-atk-vol = <5>;
+@@ -1238,6 +1243,7 @@
+ 		reset-gpios = <&tlmm 90 GPIO_ACTIVE_HIGH>;
+ 		#sound-dai-cells = <0>;
+ 		sound-name-prefix = "BRL";
++		cirrus,low-pwr-mode-standby;
+ 		cirrus,vpbr-thld = <8>;
+ 		cirrus,vpbr-max-att = <3>;
+ 		cirrus,vpbr-atk-vol = <5>;

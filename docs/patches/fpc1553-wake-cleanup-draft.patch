@@ -1,0 +1,537 @@
+Subject: [RFC] Input: add sheng FPC1553 resource control with managed wake IRQ
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+Derived from linux-sheng PR #5 (fpc1552.c blob a0719be389da).
+Both the board description and driver are absent from the base.
+
+Pair with the client patch removing fingerdown_wait writes.
+Let the PM core own wakeup policy,
+drain the threaded interrupt across resets and keep short pulses
+pending until the legacy reader consumes them. No biometric matching
+or unlock policy is implemented here. For review and testing only.
+
+---
+diff --git a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+index 93e794ce49a8..1658285555da 100644
+--- a/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
++++ b/arch/arm64/boot/dts/qcom/sm8550-xiaomi-sheng.dts
+@@ -115,6 +115,18 @@
+ 		};
+ 	};
+ 
++	fingerprint_fpc {
++		compatible = "fpc,fpc1020";
++		fp_vdd_vreg-supply = <&vreg_l9b_3p3>;
++		reset-gpios = <&tlmm 41 GPIO_ACTIVE_HIGH>;
++		irq-gpios = <&tlmm 40 GPIO_ACTIVE_HIGH>;
++		interrupt-parent = <&tlmm>;
++		interrupts = <40 IRQ_TYPE_EDGE_RISING>;
++		pinctrl-0 = <&fpc1552_default>;
++		pinctrl-names = "default";
++		wakeup-source;
++	};
++
+ 	pmic-glink {
+ 		compatible = "xiaomi,sm8550-pmic-glink", "qcom,sm8550-pmic-glink", "qcom,pmic-glink";
+ 		#address-cells = <1>;
+@@ -1847,6 +1859,24 @@
+ 		bias-pull-down;
+ 	};
+ 
++	fpc1552_default: fpc1552-default-state {
++		reset-pins {
++			pins = "gpio41";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-disable;
++			output-low;
++		};
++
++		irq-pins {
++			pins = "gpio40";
++			function = "gpio";
++			drive-strength = <2>;
++			bias-pull-down;
++			input-enable;
++		};
++	};
++
+ 	qup_i2c8_data_clk: qup-i2c8-data-clk-state {
+ 		scl-pins {
+ 			pins = "gpio1";
+diff --git a/drivers/input/misc/Kconfig b/drivers/input/misc/Kconfig
+index 169768e3d5bb..3c1193ac799b 100644
+--- a/drivers/input/misc/Kconfig
++++ b/drivers/input/misc/Kconfig
+@@ -963,6 +963,21 @@ config INPUT_DRV2667_HAPTICS
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called drv2667-haptics.
+ 
++config INPUT_FPC1552
++	tristate "Fingerprint Cards FPC1552 resource controller"
++	depends on OF && GPIOLIB && REGULATOR
++	help
++	  Say Y here to enable the platform resource driver used by the
++	  Fingerprint Cards FPC1552 side-mounted sensor. The driver controls
++	  the sensor regulator and reset GPIO, reports its interrupt through
++	  sysfs, and supports wakeup from suspend.
++
++	  Fingerprint matching and enrollment are performed by secure-world
++	  firmware and userspace and are not implemented by this driver.
++
++	  To compile this driver as a module, choose M here. The module will
++	  be called fpc1552.
++
+ config INPUT_HISI_POWERKEY
+ 	tristate "Hisilicon PMIC ONKEY support"
+ 	depends on ARCH_HISI || COMPILE_TEST
+diff --git a/drivers/input/misc/Makefile b/drivers/input/misc/Makefile
+index 1339619f0769..f2085040c8c6 100644
+--- a/drivers/input/misc/Makefile
++++ b/drivers/input/misc/Makefile
+@@ -40,6 +40,7 @@ obj-$(CONFIG_INPUT_E3X0_BUTTON)		+= e3x0-button.o
+ obj-$(CONFIG_INPUT_DRV260X_HAPTICS)	+= drv260x.o
+ obj-$(CONFIG_INPUT_DRV2665_HAPTICS)	+= drv2665.o
+ obj-$(CONFIG_INPUT_DRV2667_HAPTICS)	+= drv2667.o
++obj-$(CONFIG_INPUT_FPC1552)		+= fpc1552.o
+ obj-$(CONFIG_INPUT_GPIO_BEEPER)		+= gpio-beeper.o
+ obj-$(CONFIG_INPUT_GPIO_DECODER)	+= gpio_decoder.o
+ obj-$(CONFIG_INPUT_GPIO_VIBRA)		+= gpio-vibra.o
+diff --git a/drivers/input/misc/fpc1552.c b/drivers/input/misc/fpc1552.c
+new file mode 100644
+--- /dev/null
++++ b/drivers/input/misc/fpc1552.c
+@@ -0,0 +1,378 @@
++// SPDX-License-Identifier: GPL-2.0-only
++/*
++ * Fingerprint Cards FPC1552 platform resource driver
++ *
++ * The sensor protocol and biometric matching run in Qualcomm secure world.
++ * This driver only owns the Linux-visible regulator, reset and interrupt
++ * resources, matching the role of Xiaomi's downstream fpc1552 driver.
++ */
++
++#include <linux/atomic.h>
++#include <linux/delay.h>
++#include <linux/gpio/consumer.h>
++#include <linux/interrupt.h>
++#include <linux/module.h>
++#include <linux/mutex.h>
++#include <linux/of.h>
++#include <linux/platform_device.h>
++#include <linux/pm_wakeirq.h>
++#include <linux/property.h>
++#include <linux/regulator/consumer.h>
++
++#define FPC1552_WAKEUP_MS	2000
++
++struct fpc1552_data {
++	struct device *dev;
++	struct regulator *vdd;
++	struct gpio_desc *reset_gpio;
++	struct gpio_desc *irq_gpio;
++	struct mutex lock; /* Serializes regulator and reset transitions. */
++	atomic64_t irq_count;
++	atomic_t irq_pending;
++	int irq;
++	bool powered;
++	int power_error; /* A failed parent disable may have dropped our vote. */
++	bool prepared;
++};
++
++static int fpc1552_parse_enable(const char *buf, bool *enable)
++{
++	if (sysfs_streq(buf, "enable")) {
++		*enable = true;
++		return 0;
++	}
++	if (sysfs_streq(buf, "disable")) {
++		*enable = false;
++		return 0;
++	}
++
++	return kstrtobool(buf, enable);
++}
++
++static void fpc1552_stop_irq_locked(struct fpc1552_data *fpc)
++{
++	lockdep_assert_held(&fpc->lock);
++	/* The IRQ thread never acquires this mutex. Drain before reset. */
++	if (fpc->prepared) {
++		disable_irq(fpc->irq);
++		fpc->prepared = false;
++	}
++	atomic_set(&fpc->irq_pending, 0);
++}
++
++static int fpc1552_power_off_locked(struct fpc1552_data *fpc)
++{
++	int ret, err;
++
++	lockdep_assert_held(&fpc->lock);
++	fpc1552_stop_irq_locked(fpc);
++	if (fpc->power_error)
++		return fpc->power_error;
++	if (!fpc->powered)
++		return 0;
++
++	ret = gpiod_set_value_cansleep(fpc->reset_gpio, 0);
++	err = regulator_disable(fpc->vdd);
++	if (err) {
++		fpc->power_error = err;
++		dev_err(fpc->dev, "VDD disable failed: %d, vote unknown\n", err);
++	} else {
++		fpc->powered = false;
++	}
++
++	return ret ?: err;
++}
++
++static int fpc1552_prepare_locked(struct fpc1552_data *fpc)
++{
++	int ret;
++
++	lockdep_assert_held(&fpc->lock);
++	if (fpc->power_error)
++		return fpc->power_error;
++	if (!fpc->powered) {
++		ret = regulator_enable(fpc->vdd);
++		if (ret)
++			return ret;
++		fpc->powered = true;
++		usleep_range(100, 1000);
++	}
++
++	fpc1552_stop_irq_locked(fpc);
++	/* Preserve short completion pulses from the new reset sequence. */
++	enable_irq(fpc->irq);
++	ret = gpiod_set_value_cansleep(fpc->reset_gpio, 1);
++	if (ret)
++		goto fail;
++	usleep_range(100, 200);
++	ret = gpiod_set_value_cansleep(fpc->reset_gpio, 0);
++	if (ret)
++		goto fail;
++	usleep_range(5000, 5100);
++	ret = gpiod_set_value_cansleep(fpc->reset_gpio, 1);
++	if (ret)
++		goto fail;
++	usleep_range(5000, 5100);
++	ret = gpiod_get_value_cansleep(fpc->irq_gpio);
++	if (ret < 0)
++		goto fail;
++	fpc->prepared = true;
++	return 0;
++
++fail:
++	disable_irq(fpc->irq);
++	if (fpc1552_power_off_locked(fpc))
++		dev_err(fpc->dev, "failed to roll back power\n");
++	return ret;
++}
++
++static irqreturn_t fpc1552_irq_thread(int irq, void *data)
++{
++	struct fpc1552_data *fpc = data;
++
++	atomic64_inc(&fpc->irq_count);
++	atomic_set(&fpc->irq_pending, 1);
++	if (device_may_wakeup(fpc->dev))
++		pm_wakeup_event(fpc->dev, FPC1552_WAKEUP_MS);
++
++	sysfs_notify(&fpc->dev->kobj, NULL, "irq");
++	sysfs_notify(&fpc->dev->kobj, NULL, "irq_count");
++
++	return IRQ_HANDLED;
++}
++
++static ssize_t hw_reset_store(struct device *dev,
++			      struct device_attribute *attr,
++			      const char *buf, size_t count)
++{
++	struct fpc1552_data *fpc = dev_get_drvdata(dev);
++	bool reset;
++	int ret;
++
++	if (sysfs_streq(buf, "reset")) {
++		reset = true;
++	} else {
++		ret = kstrtobool(buf, &reset);
++		if (ret)
++			return ret;
++	}
++	if (!reset)
++		return count;
++
++	mutex_lock(&fpc->lock);
++	ret = fpc->prepared ? fpc1552_prepare_locked(fpc) : -EHOSTDOWN;
++	mutex_unlock(&fpc->lock);
++
++	return ret ? ret : count;
++}
++static DEVICE_ATTR_WO(hw_reset);
++
++static ssize_t irq_show(struct device *dev,
++			struct device_attribute *attr, char *buf)
++{
++	struct fpc1552_data *fpc = dev_get_drvdata(dev);
++	int value;
++
++	guard(mutex)(&fpc->lock);
++	if (!fpc->prepared)
++		return -EHOSTDOWN;
++	value = gpiod_get_value_cansleep(fpc->irq_gpio);
++
++	if (value < 0)
++		return value;
++	if (atomic_xchg(&fpc->irq_pending, 0))
++		value = 1;
++
++	return sysfs_emit(buf, "%d\n", value);
++}
++
++static ssize_t irq_store(struct device *dev, struct device_attribute *attr,
++			 const char *buf, size_t count)
++{
++	/* The client acknowledges poll before reopening irq to consume it. */
++	if (!sysfs_streq(buf, "ack"))
++		return -EINVAL;
++
++	return count;
++}
++static DEVICE_ATTR_RW(irq);
++
++static ssize_t irq_count_show(struct device *dev,
++			      struct device_attribute *attr, char *buf)
++{
++	struct fpc1552_data *fpc = dev_get_drvdata(dev);
++
++	return sysfs_emit(buf, "%lld\n", atomic64_read(&fpc->irq_count));
++}
++static DEVICE_ATTR_RO(irq_count);
++
++static ssize_t wakeup_enable_show(struct device *dev,
++				  struct device_attribute *attr, char *buf)
++{
++	return sysfs_emit(buf, "%u\n", device_may_wakeup(dev));
++}
++
++static ssize_t wakeup_enable_store(struct device *dev,
++				   struct device_attribute *attr,
++				   const char *buf, size_t count)
++{
++	bool enable;
++	int ret;
++
++	ret = fpc1552_parse_enable(buf, &enable);
++	if (ret)
++		return ret;
++
++	if (enable != device_may_wakeup(dev)) {
++		ret = device_set_wakeup_enable(dev, enable);
++		if (ret == -EEXIST && enable && device_may_wakeup(dev))
++			return count;
++		if (ret)
++			return ret;
++	}
++
++	return count;
++}
++static DEVICE_ATTR_RW(wakeup_enable);
++
++static ssize_t device_prepare_store(struct device *dev,
++				    struct device_attribute *attr,
++				    const char *buf, size_t count)
++{
++	struct fpc1552_data *fpc = dev_get_drvdata(dev);
++	bool enable;
++	int ret;
++
++	ret = fpc1552_parse_enable(buf, &enable);
++	if (ret)
++		return ret;
++
++	mutex_lock(&fpc->lock);
++	ret = enable ? fpc1552_prepare_locked(fpc) : fpc1552_power_off_locked(fpc);
++	mutex_unlock(&fpc->lock);
++
++	return ret ? ret : count;
++}
++
++static ssize_t device_prepare_show(struct device *dev,
++				   struct device_attribute *attr, char *buf)
++{
++	struct fpc1552_data *fpc = dev_get_drvdata(dev);
++
++	guard(mutex)(&fpc->lock);
++	return sysfs_emit(buf, "%u\n", fpc->prepared);
++}
++static DEVICE_ATTR_RW(device_prepare);
++
++static struct attribute *fpc1552_attrs[] = {
++	&dev_attr_hw_reset.attr,
++	&dev_attr_irq.attr,
++	&dev_attr_irq_count.attr,
++	&dev_attr_wakeup_enable.attr,
++	&dev_attr_device_prepare.attr,
++	NULL,
++};
++ATTRIBUTE_GROUPS(fpc1552);
++
++static void fpc1552_power_off(void *data)
++{
++	struct fpc1552_data *fpc = data;
++	int ret;
++
++	guard(mutex)(&fpc->lock);
++	ret = fpc1552_power_off_locked(fpc);
++	if (ret)
++		dev_warn(fpc->dev, "Final shutdown failed: %d, VDD error: %d\n",
++			 ret, fpc->power_error);
++}
++
++static void fpc1552_disable_wakeup(void *data)
++{
++	device_revoke_wakeup(data);
++}
++
++static int fpc1552_probe(struct platform_device *pdev)
++{
++	struct device *dev = &pdev->dev;
++	struct fpc1552_data *fpc;
++	bool wake = device_property_read_bool(dev, "wakeup-source");
++	int ret;
++
++	/* The downstream compatible alone does not identify this sensor. */
++	if (!of_machine_is_compatible("xiaomi,sheng"))
++		return -ENODEV;
++
++	fpc = devm_kzalloc(dev, sizeof(*fpc), GFP_KERNEL);
++	if (!fpc)
++		return -ENOMEM;
++
++	fpc->dev = dev;
++	mutex_init(&fpc->lock);
++	atomic64_set(&fpc->irq_count, 0);
++	atomic_set(&fpc->irq_pending, 0);
++	platform_set_drvdata(pdev, fpc);
++
++	fpc->vdd = devm_regulator_get(dev, "fp_vdd_vreg");
++	if (IS_ERR(fpc->vdd))
++		return dev_err_probe(dev, PTR_ERR(fpc->vdd),
++				     "failed to get sensor regulator\n");
++
++	fpc->reset_gpio = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
++	if (IS_ERR(fpc->reset_gpio))
++		return dev_err_probe(dev, PTR_ERR(fpc->reset_gpio),
++				     "failed to get reset GPIO\n");
++
++	fpc->irq_gpio = devm_gpiod_get(dev, "irq", GPIOD_IN);
++	if (IS_ERR(fpc->irq_gpio))
++		return dev_err_probe(dev, PTR_ERR(fpc->irq_gpio),
++				     "failed to get interrupt GPIO\n");
++
++	fpc->irq = platform_get_irq(pdev, 0);
++	if (fpc->irq < 0)
++		return fpc->irq;
++
++	if (wake && !device_can_wakeup(dev)) {
++		device_set_wakeup_capable(dev, true);
++		ret = devm_add_action_or_reset(dev, fpc1552_disable_wakeup, dev);
++		if (ret)
++			return ret;
++	}
++
++	ret = devm_request_threaded_irq(dev, fpc->irq, NULL, fpc1552_irq_thread,
++					IRQF_TRIGGER_RISING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
++					dev_name(dev), fpc);
++	if (ret)
++		return dev_err_probe(dev, ret, "failed to request IRQ\n");
++
++	/* Quiesce the IRQ before devres frees it, including on probe failure. */
++	ret = devm_add_action_or_reset(dev, fpc1552_power_off, fpc);
++	if (ret)
++		return ret;
++
++	if (wake) {
++		ret = devm_pm_set_wake_irq(dev, fpc->irq);
++		if (ret)
++			return dev_err_probe(dev, ret, "failed to configure wake IRQ\n");
++	}
++
++	return 0;
++}
++
++static const struct of_device_id fpc1552_of_match[] = {
++	{ .compatible = "fpc,fpc1020" },
++	{ }
++};
++MODULE_DEVICE_TABLE(of, fpc1552_of_match);
++
++static struct platform_driver fpc1552_driver = {
++	.probe = fpc1552_probe,
++	.driver = {
++		.name = "fpc1552",
++		.of_match_table = fpc1552_of_match,
++		.dev_groups = fpc1552_groups,
++	},
++};
++module_platform_driver(fpc1552_driver);
++
++MODULE_DESCRIPTION("Fingerprint Cards FPC1552 platform resource driver");
++MODULE_LICENSE("GPL");
+diff --git a/include/linux/pm_wakeup.h b/include/linux/pm_wakeup.h
+--- a/include/linux/pm_wakeup.h
++++ b/include/linux/pm_wakeup.h
+@@ -114,6 +114,7 @@
+ extern struct wakeup_source *wakeup_sources_walk_next(struct wakeup_source *ws);
+ extern int device_wakeup_enable(struct device *dev);
+ extern void device_wakeup_disable(struct device *dev);
++extern void device_revoke_wakeup(struct device *dev);
+ extern void device_set_wakeup_capable(struct device *dev, bool capable);
+ extern int device_set_wakeup_enable(struct device *dev, bool enable);
+ extern void __pm_stay_awake(struct wakeup_source *ws);
+@@ -154,6 +155,12 @@
+ 	dev->power.should_wakeup = false;
+ }
+ 
++static inline void device_revoke_wakeup(struct device *dev)
++{
++	device_wakeup_disable(dev);
++	device_set_wakeup_capable(dev, false);
++}
++
+ static inline int device_set_wakeup_enable(struct device *dev, bool enable)
+ {
+ 	dev->power.should_wakeup = enable;
+diff --git a/drivers/base/power/wakeup.c b/drivers/base/power/wakeup.c
+--- a/drivers/base/power/wakeup.c
++++ b/drivers/base/power/wakeup.c
+@@ -457,6 +457,27 @@
+ EXPORT_SYMBOL_GPL(device_wakeup_disable);
+ 
+ /**
++ * device_revoke_wakeup - Drain sysfs writers and drop a driver-owned capability
++ * @dev: device whose last wakeup user is going away
++ *
++ * The caller owns the capability and must already have excluded other
++ * in-kernel and private writers. Do not call from a wakeup sysfs callback.
++ * Remove the standard attributes while can_wakeup is still set. kernfs
++ * waits for any enable already past its capability check before detach.
++ */
++void device_revoke_wakeup(struct device *dev)
++{
++	if (!device_can_wakeup(dev))
++		return;
++
++	if (device_is_registered(dev) && !list_empty(&dev->power.entry))
++		wakeup_sysfs_remove(dev);
++	device_wakeup_disable(dev);
++	dev->power.can_wakeup = false;
++}
++EXPORT_SYMBOL_GPL(device_revoke_wakeup);
++
++/**
+  * device_set_wakeup_capable - Set/reset device wakeup capability flag.
+  * @dev: Device to handle.
+  * @capable: Whether or not @dev is capable of waking up the system from sleep.

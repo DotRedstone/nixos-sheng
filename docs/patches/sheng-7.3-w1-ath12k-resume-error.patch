@@ -1,0 +1,46 @@
+Subject: [RFC] wifi: ath12k: propagate early power-up failure without a second wait
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/net/wireless/ath/ath12k/core.h b/drivers/net/wireless/ath/ath12k/core.h
+--- a/drivers/net/wireless/ath/ath12k/core.h
++++ b/drivers/net/wireless/ath/ath12k/core.h
+@@ -1113,6 +1113,7 @@
+ 	} fw;
+ 
+ 	struct completion restart_completed;
++	int pm_power_up_err;
+ 
+ #ifdef CONFIG_ACPI
+ 
+diff --git a/drivers/net/wireless/ath/ath12k/core.c b/drivers/net/wireless/ath/ath12k/core.c
+--- a/drivers/net/wireless/ath/ath12k/core.c
++++ b/drivers/net/wireless/ath/ath12k/core.c
+@@ -124,6 +124,7 @@
+ 	struct ath12k *ar;
+ 	int ret, i;
+ 
++	ab->pm_power_up_err = 0;
+ 	ret = ath12k_core_continue_suspend_resume(ab);
+ 	if (ret <= 0)
+ 		return ret;
+@@ -191,6 +192,7 @@
+ 
+ 	reinit_completion(&ab->restart_completed);
+ 	ret = ath12k_hif_power_up(ab);
++	ab->pm_power_up_err = ret;
+ 	if (ret)
+ 		ath12k_warn(ab, "failed to power up hif during resume: %d\n", ret);
+ 
+@@ -206,6 +208,10 @@
+ 	ret = ath12k_core_continue_suspend_resume(ab);
+ 	if (ret <= 0)
+ 		return ret;
++
++	/* No firmware restart is expected after a failed early power-up. */
++	if (ab->pm_power_up_err)
++		return ab->pm_power_up_err;
+ 
+ 	time_left = wait_for_completion_timeout(&ab->restart_completed,
+ 						ATH12K_RESET_TIMEOUT_HZ);

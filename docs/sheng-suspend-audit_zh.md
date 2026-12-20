@@ -22,9 +22,11 @@
 
 2026-12-20 的 `04-suspend-hw.txt:316` 在启动约 6.7 秒记录 `autovt@tty1.service` 的 `File exists`。当时系统仍在启动，单看这条记录无法确定运行的 profile，也没有挂起入口。锁定的 Nixpkgs 中 `services/ttys/getty.nix:153–170` 与 `kmscon.nix:190–201` 提供模板别名。minimal 抑制 getty 模板，由 kmsconvt 提供 autovt，getty.target 同时 Wants 别名和具体实例。GNOME 关闭 kmscon，由 getty 提供别名，display-manager 与 autovt@tty1 冲突。
 
-`nixos/modules/sheng-boot-animation.nix` 原来只屏蔽 tty1、tty2 上的具体服务，别名仍可经模板解析到同名实例。现在同时屏蔽这两个 autovt 实例，保留 tty3 控制台及其他 VT。运行 `scripts/test-sheng-console-vt.sh` 求值三个配置并在隔离的单元目录执行 `systemd-analyze verify`。指定 `SYSTEMD_ANALYZE` 为 260.1 可执行文件时还会要求 minimal 旧布局复现原错。弱依赖失败可能返回成功，测试检查事务日志和 tty3 作业。
+`nixos/modules/sheng-boot-animation.nix` 原来只屏蔽 tty1、tty2 上的具体服务，别名仍可经模板解析到同名实例。现在同时屏蔽这两个 autovt 实例，保留 tty3 控制台及其他 VT。运行 `scripts/test-sheng-console-vt.sh` 求值三个配置，核对历史内核派生、掩码、模板和启用单元的显式排序图。测试按目标 system-units 派生的清单，在临时目录以锁定 Nixpkgs 的宿主机 systemd 260.1 单元和目标控制台相关 Nix 单元、drop-in、别名重建事务。需要本地缓存相应 systemd 和同版 dbus.socket。先在 minimal 旧布局复现冲突，再验证 getty、图形或多用户目标、rescue 和 emergency。正向检查要求 verify 无 warning 及以上输出、无排序环，另有错误选项和排序环反例。被屏蔽的弱依赖可出现调试信息。
 
-后续只需更新配套 rootfs 或系统世代。冷启动检查 `journalctl -b -g 'autovt|kmsconvt|getty'`、`systemctl show -p LoadState autovt@tty{1,2,3}.service`，期望前两者 masked，第三个 loaded，无上述加载冲突。实测登录界面及切换 tty3，异常时退回上一完整系统世代。
+只有独立测试事务显式 Wants tty3 和 logind。冷启动事务没有这个额外请求。串口由 getty 生成器通过受控 credential 生成，宿主机 PID 1 环境不可读的提示单列。以上均未启动目标系统，不能证明内核控制台枚举、logind 按需创建实例或实际登录成功。
+
+原掩码修复只需更新配套 rootfs 或系统世代。冷启动检查 `journalctl -b -g 'autovt|kmsconvt|getty|ordering cycle'`、`systemctl show -p LoadState autovt@tty{1,2,3}.service`，期望前两者 masked，第三个 loaded，无加载冲突。minimal 分开验收 tty3 诊断文字、首次登录提示、切走切回后登录。GNOME 核对图形登录和 VT 切回。串口分别核对启动输出和登录提示。异常时退回上一完整系统世代。
 
 ## 分阶段取证
 
@@ -166,8 +168,6 @@ Android `V/display-drivers/msm/sde/sde_kms.c:4945–5117,5157–5174` 有 splash
 - `pmk8550.dtsi:48–53`、板级 DTS:1735–1742 为 RTC 配置 alarm IRQ 和 offset。`config.aarch64:6410,6494,6511` 还支持 EFI RTC。`drivers/rtc/rtc-pm8xxx.c:616–659` 在 alarm IRQ 存在时注册 wake IRQ。闹钟写入及回读只能证明接口接受请求。后续真实验收需单独授权，先在有人值守下验证 RTC 短时唤醒，再分开验证电源键、开盖和驻留功耗，不能用 pm_test 自动返回代替。
 
 ## 最小变更和回退
-
-确认首个异常后，再对照[无线、GLINK 与显示的六个候选补丁](patches/sheng-7.3-suspend-candidates-draft.md)选择单项实验。诊断模块不应用这些草案。
 
 **目前没有证据支持直接放开 systemd 睡眠或永久禁用外设。** 原有 logind、GNOME 和 KMSCON 的亮灭屏策略保持不变。以下只在命中相应证据后单独做 A/B，均未应用。
 

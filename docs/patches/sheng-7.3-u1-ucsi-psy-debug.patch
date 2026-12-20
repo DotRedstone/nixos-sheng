@@ -1,0 +1,19 @@
+Subject: [RFC] usb: typec: ucsi: trace cached state at power supply notifications
+
+Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
+For isolated testing only. Not part of the distribution kernel.
+
+diff --git a/drivers/usb/typec/ucsi/psy.c b/drivers/usb/typec/ucsi/psy.c
+--- a/drivers/usb/typec/ucsi/psy.c
++++ b/drivers/usb/typec/ucsi/psy.c
+@@ -351,5 +351,10 @@
+ 	if (IS_ERR_OR_NULL(con->psy))
+ 		return;
+ 
++	dev_dbg(&con->psy->dev, "UCSI change=%#x connected=%u dir=%u mode=%u\n",
++		(unsigned int)UCSI_CONSTAT(con, CHANGE),
++		(unsigned int)UCSI_CONSTAT(con, CONNECTED),
++		(unsigned int)UCSI_CONSTAT(con, PWR_DIR),
++		(unsigned int)UCSI_CONSTAT(con, PWR_OPMODE));
+ 	power_supply_changed(con->psy);
+ }
