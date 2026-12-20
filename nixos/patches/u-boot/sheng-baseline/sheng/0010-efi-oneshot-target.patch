@@ -48,7 +48,7 @@ volatile U-Boot environment variable sheng_oneshot_target.
  
 --- a/arch/arm/mach-snapdragon/board.c
 +++ b/arch/arm/mach-snapdragon/board.c
-@@ -754,3 +754,91 @@
+@@ -754,3 +754,101 @@
  	}
  	dcache_enable();
  }
@@ -123,6 +123,16 @@ volatile U-Boot environment variable sheng_oneshot_target.
 +	if (!len)
 +		return;
 +	target[len] = '\0';
++
++	/* 不发布 ShengResetModes，直到验证 PMK8550 SDAM 位域与 ABL 的消费行为。
++	 * 仅接收一级 UI 的易失请求，禁止降级到普通 reset 或改写 misc。
++	 */
++	if (!strcmp(target, "fastboot") || !strcmp(target, "recovery")) {
++		if (attrs == EFI_VARIABLE_BOOTSERVICE_ACCESS &&
++		    env_get("sheng_boot_ui"))
++			log_warning("Sheng %s reset mode unavailable\n", target);
++		return;
++	}
 +
 +	/* Only the UI preview can stage this volatile request. */
 +	if (!strcmp(target, "unixnu") && env_get("boot_unixnu_uefi") &&
