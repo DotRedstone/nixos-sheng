@@ -40,10 +40,13 @@ in
     serviceConfig = {
       Type = "oneshot";
       RemainAfterExit = true;
-      ExecStart = pkgs.writeShellScript "sheng-minimal-boot-console" (
-        builtins.replaceStrings [ "@painter@" "@control@" ] [ painter control ]
-          (builtins.readFile ../scripts/sheng-minimal-boot-console.sh)
-      );
+      ExecStart = pkgs.writeShellScript "sheng-minimal-boot-console" ''
+        ${builtins.replaceStrings [ "@painter@" "@control@" ] [ painter control ]
+          (builtins.readFile ../scripts/sheng-minimal-boot-console.sh)}
+        if ! { IFS= read -r sheng_boot_mode < ${control}.mode && [ "$sheng_boot_mode" = charger ]; } 2>/dev/null; then
+          ${pkgs.systemd}/bin/systemctl start --no-block autovt@tty3.service || true
+        fi
+      '';
     };
   };
 
