@@ -135,7 +135,7 @@ bash scripts/test-sheng-7.3-candidates.sh
 | 检查项 | 通过范围 |
 | --- | --- |
 | 原版、A1、A2 | Kbuild DTC 三份 DTB，fdtget 核对六路 compatible、reg、前缀、IRQ 线号与极性、VPBR 数据长度及 standby 存在性 |
-| A3、A4、D1、D2 | cs35l43、cs35l43-i2c、cs35l43-tables、panel-novatek-nt36532e、nt36xxx 的 AArch64 对象 |
+| A3、A4、D1、D2 | cs35l43、cs35l43-i2c、cs35l43-tables、wm_adsp、panel-novatek-nt36532e、nt36xxx 的 AArch64 对象 |
 | L1、U1、G1、G2 | drivers/base/core、ucsi/psy、ucsi/ucsi_glink、ucsi/ucsi、pmic_glink、qcom_glink_native 的 AArch64 对象 |
 | W1、W2 | 各编 ath12k/core 与 wifi7/pci。W2 另编 MHI host/pm、ath12k/mhi 和 pci。两者改动共享结构，交付时须重建全部相关模块 |
 | [宿主机原函数测试](../../scripts/test-sheng-7.3-pm.c) | A3 双模式注册失败与 remove 引用计数，W1 上电失败、跳过 early、缺失或收到完成事件，W2 故障与并行 RDDM、复位及下一次启动，G1 快速重连、注册失败及无 PDR |
@@ -148,14 +148,14 @@ bash scripts/test-sheng-7.3-candidates.sh
 
 | 顺序 | AArch64 对象编译次数 | 追加检查 |
 | --- | ---: | --- |
-| A1+A2+A3+A4 | 3 | 六个 VPBR 和 standby 均为空属性，检查 A3 计数与 A4 拆除 |
+| A1+A2+A3+A4 | 4 | 六个 VPBR 和 standby 均为空属性，检查 A3 计数与 A4 拆除 |
 | W1+W2 | 5 | 合并后的 core、MHI host、ath12k PCI/MHI、wifi7 PCI |
 | G1+G2 | 4 | PMIC、UCSI 核心和传输、native GLINK |
 | D1+D2 | 2 | 面板与触控 |
-| A1+A3+A4+W1+L1+U1 | 7 | 保守组合，保留原待机策略，避免修改 MHI 复位、GLINK 状态机和显示顺序 |
-| A1+A2+A3+A4+W1+W2+G1+G2+D1+D2+L1+U1+FPC | 17 | 全量兼容性检查。末项为 [FPC 内核草案](fpc1553-wake-cleanup-draft.patch)，重新生成配置并核验指纹节点。客户端另按[配对流程](../sheng-audio-fingerprint-next_zh.md#离线复核)验证 |
+| A1+A3+A4+W1+L1+U1 | 8 | 保守组合，保留原待机策略，避免修改 MHI 复位、GLINK 状态机和显示顺序 |
+| A1+A2+A3+A4+W1+W2+G1+G2+D1+D2+L1+U1+FPC | 19 | 全量兼容性检查。末项为 [FPC 内核草案](fpc1553-wake-cleanup-draft.patch)，重新生成配置并核验指纹节点。客户端另按[配对流程](../sheng-audio-fingerprint-next_zh.md#离线复核)验证 |
 
-本次矩阵合计 9 份 DTB、59 次对象编译，含单项与重复编译。独立指纹脚本另编 1 份 DTB 和 1 个内核对象。保守组合仍是候选，完整栈只用于验证集成。无需将组合直接部署。先逐项按下节取得证据，再以已验组合为 A，仅增加一个候选作为 B。涉及内核结构、模块和设备树时要重新链接、构建并核对整套启动与 rootfs 载荷。
+本次矩阵合计 9 份 DTB、64 次对象编译，含单项与重复编译。独立指纹脚本另编 1 份 DTB 和 2 个内核对象（驱动及 PM 核心）。保守组合仍是候选，完整栈只用于验证集成。无需将组合直接部署。先逐项按下节取得证据，再以已验组合为 A，仅增加一个候选作为 B。涉及内核结构、模块和设备树时要重新链接、构建并核对整套启动与 rootfs 载荷。
 
 已有配置提示 NETFILTER_NETLINK=m 无效，临时生成值为 y。`cs35l43.c:2192,2206` 两个组件读写函数已有缺少原型警告。宿主机桩覆盖指定控制流和线程交错，不模拟真实 DMA、内核调度、硬件 SSR、物理时序或功耗。没有整核链接、打包、故障注入上机，也没有修改发行内核。
 

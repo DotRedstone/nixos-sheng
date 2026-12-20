@@ -48,7 +48,7 @@
 
 **阻止直接合入的原因。** 主线 `config.aarch64:3138` 虽写 `y`，缺少符号定义时 `olddefconfig` 实际删除了它。`nixos/configuration.nix:111–113` 默认关闭指纹与唤醒解锁，`nixos/modules/sheng-fingerprint.nix:83–105` 依赖用户态匹配结果。当前内核不会因这份未合入的驱动唤醒。候选即使用户态服务关闭也会在 probe 时注册 wake IRQ，供电状态与唤醒许可需分别检查。
 
-**本地草案的收敛结果。** 历史实现 `139–161,231–248` 的 `fingerdown_wait` 仅保存状态。删除属性后必须配套[实验客户端补丁](patches/fpc1553-client-drop-wait-draft.patch)，锁定客户端之前依赖写入成功。保留 `irq=ack` 的非消费语义，短脉冲由成功读取 `irq` 消费。私有唤醒入口复用 `power/wakeup` 的策略。`devm_pm_set_wake_irq` 绑定失败时，驱动核心逆序撤销已登记的动作，仅撤销本驱动创建的能力。测试覆盖动作登记失败、已有平台策略和资源释放顺序。以上仅适用于配套草案，未改变 PR 本身。
+**本地草案的收敛结果。** 历史实现 `139–161,231–248` 的 `fingerdown_wait` 仅保存状态。删除属性后必须配套[实验客户端补丁](patches/fpc1553-client-drop-wait-draft.patch)，锁定客户端之前依赖写入成功。保留 `irq=ack` 的非消费语义，短脉冲由成功读取 `irq` 消费。私有唤醒入口复用 `power/wakeup` 的策略。`devm_pm_set_wake_irq` 绑定失败时，驱动核心逆序撤销已登记的动作，仅撤销本驱动创建的能力。[驱动和客户端](sheng-audio-fingerprint-next_zh.md#草案中的唤醒事件与下电)新增标准唤醒写入排空、上下电失败保护、准备状态读回和有期限的资格查询。采集不接管系统唤醒授权。测试覆盖动作登记失败、已有平台策略、撤销与重绑交错、持续零资格时取消及资源释放顺序。以上仅适用于配套草案，未改变 PR 本身。
 
 **保留待验。** 专用绑定、私有 ABI 文档、完整用户态与镜像配对仍是合入条件。先比较未准备、上电、待机各态下 `irq_count`、中断增量、`wakeup_sources` 与实测唤醒原因，验证禁用唤醒和清理，再独立验收登记、正确和错误指纹匹配、解锁。历史 probe、TEE 枚举与 [fprintd 记录](sheng-7.3-upstream-audit.md)只覆盖探测阶段。出现误唤醒时回退内核、DTB 与客户端。
 
@@ -109,7 +109,9 @@
 
 #### 7.3 复核与合入门槛
 
-运行 `bash scripts/test-sheng-live-pr63.sh`。需要本地提交 `2bcde2e` 和 `b111cf9`、缓存的 flake 输入、jq、fakeroot 与 e2fsprogs。脚本只在当前 HEAD 的临时归档中应用 PR 的 12 个文件，检查两份锁文件和四个配置的求值结果。`d83cef6` 的试贴、Live 配置检查项、系统和镜像 drvPath 求值、合成 ext4 标签与属主回归已通过。Live 和三个普通配置均选择 `125eb0c` 和相同的 7.3.0 内核派生。调优脚本从派生内读取，Live 只出现 `/dev/disk/by-partlabel/linux-live`，其余三个只出现 `linux`。临时求值没有构建或启动完整镜像。
+运行 `bash scripts/test-sheng-live-pr63.sh`。需要本地提交 `2bcde2e` 和 `b111cf9`、缓存的 flake 输入、Python 3、jq、fakeroot 与 e2fsprogs。脚本从同一 HEAD 归档两份，在其中一份试贴 PR 的 12 个文件。按配置比较普通系统的登录开关与账户、用户组、空密码标志、sudo、SSH、ADB、持久分区、启动参数、调优服务及派生路径。用最终拼接的 bootargs 核对唯一根参数，并与 Live EFI 派生中写入 DTB 的命令比较。
+
+调优脚本只读检查固定模板，要求唯一 ExecStart，解释器、可执行文件、参数和目标均与求值一致。Live 目标为 `/dev/disk/by-partlabel/linux-live`，普通系统为 `/dev/disk/by-partlabel/linux`。负例包含普通登录或用户变化、追加根参数、注释伪装、替换目标和额外写命令。模板变化需重新评审。基于 `5128565` 的四配置、Live 系统和镜像 drvPath 求值及合成 ext4 标签与属主回归通过。四者均选择 `125eb0c` 和同一 7.3.0 内核派生，未构建完整镜像或运行调优命令。
 
 **仍保留待验。** `sheng-u-boot@15e0692` 的 `flake.nix:54` 与 `packages/sheng-uboot-live.env:5–35` 提供 `liveBootImage`，按 GPT 名称查找分区，加载 `/boot/sheng-live/{linux.efi,initrd,sheng.dtb}` 并取 DTB 中的 bootargs。对应大小上限为 128、128、2 MiB。`38f85ee` 的 flake 和环境脚本没有此入口。仅有 Live rootfs 不足以从普通预览版启动。上机前需另行授权，先核对配对入口及救援回程。
 

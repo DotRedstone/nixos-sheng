@@ -30,9 +30,13 @@ B 槽 Linux 7.3.0 的 `04-suspend-hw.txt:33–41,106–107,126–129,181,345–3
 | [A3 驱动清理](patches/sheng-7.3-a3-cs35l43-runtime-pm.patch) | 只修 `cs35l43.c:2792–2818,2821–2843` 的 PM 计数。standby 注册失败不再无对应 get 就 put，移除不再重复 disable。hibernate 保持原有配对，包括 get_sync 返回负值仍须 put 的路径。不改变正常播放期间的电源策略。 |
 | [A4 拆除顺序](patches/sheng-7.3-a4-cs35l43-teardown-order.patch) | 在 `cs35l43.c:2745–2818,2821–2832` 检查两次队列分配和 DSP 初始化，先初始化 DSP 再申请共享线程 IRQ。申请失败保留原错，不再注册组件，也不释放未取得的 IRQ。独立验证时仍有原版 standby 的 PM 计数问题，两者合用须先 A3 后 A4。 |
 
-**A4 的顺序约束。** IRQ、DAPM 都可能提交工作，见 `cs35l43.c:939–948,1043–1064,1264–1271,1885–1934`。组件注册失败及移除时，先屏蔽本芯片的三组事件，用 `devm_free_irq(dev, irq, cs35l43)` 只撤下并同步本实例。`disable_work_sync` 取消待执行的邮箱、错误恢复和 DSP 启动工作，等待正在执行的回调并阻止重新入队。保留队列到组件注销结束，再次请求屏蔽本芯片事件、移除 DSP、销毁两条队列和两把锁，最后撤电。仅对初始化成功的资源执行对应清理。DSP reset 在进入时快照 PM 是否启用，避免拆除过程中 get 和 put 采用不同条件。
+**A4 的总线拆除顺序。** 在 `cs35l43.c:939–948,1010–1035,1355–1499,1530–1576,2192–2203` 可追到错误恢复、DAPM 上电和 runtime resume 对寄存器的写入。组件注册失败和总线移除均在 `hb_lock` 下等待在途写者并设置不可逆的 `stopping`。后续上电、解屏蔽、PLAY 和通用组件对三组 mask 的写入被拦截，允许下电事件。释放锁后依次同步停用错误恢复、邮箱和 DSP 启动工作，最终屏蔽本芯片三组事件，再用 `devm_free_irq(dev, irq, cs35l43)` 撤下本实例。此时 IRQ 线程的末次投递也会被拒绝。保持两条队列到组件注销结束，随后清理 DSP、队列和锁，最后请求撤电。不关闭共享 IRQ 线。
 
-[宿主机回归](../scripts/test-sheng-7.3-amp.c) 从各版本抽取实际 probe、remove 和清理函数，用 ASan/UBSan 检查两种模式下分配失败、DSP/IRQ/组件失败、最后一次 IRQ 投递、待执行工作、注销时再次提交、屏蔽写失败和 PM 恢复失败。仅在包含 A3 时要求 standby 的 PM 计数也配平。替身不执行实际回调体。IRQ 屏蔽写失败时记录警告并继续同步撤销，无法保证芯片中断线已静默。PM 恢复失败后也不能保证寄存器可访问。
+**声卡先解绑。** `sound/soc/soc-core.c:1425–1439,1944–1980` 允许声卡断开时 I²C 设备仍在。首次注册前暂时禁用三项工作，组件绑定后才启用。组件 remove 独立停用这三项，再由新增的 `wm_adsp_sync_controls` 同步取消仍排队或在途的默认系数控件工作，覆盖 `wm_adsp.c:540–650` 在固件加载期间派发的工作。此时组件仍指向声卡，ALSA 持有的私有数据保留到总线最终移除。重绑时为缓存控件重新排队，再恢复组件对应的工作。总线停机和声卡解绑分别持有停用计数。这个辅助函数要求调用者排除固件加载和并发绑定，只供使用默认控件回调的 CS35L43 调用。
+
+**DSP 停机。** 普通 PRE_PMD 保留预加载策略。组件解绑则无条件完成最终检查。启动工作同步后，仅对 running 的 DSP 调用 stop，再对 booted 或仍有算法区域的 DSP 调用 power_down。普通停播已处理的实例不会重复停机。清除 preload、组件指针并配对 `wm_adsp2_component_remove` 清理 debugfs。依据为 `wm_adsp.c:1038–1066,1113–1175` 和 `drivers/firmware/cirrus/cs_dsp.c:2854–2885,2980–3007,3096–3109`。错误恢复取得 PM 引用失败时停止 reset，最终清理遇到恢复失败仍须回收软件资源。
+
+[宿主机回归](../scripts/test-sheng-7.3-amp.c) 抽取实际 reset、DAPM、恢复、probe、remove 和 WM 控件同步函数。用 pthread 在解屏蔽写入中暂停，另测停机后重入 POST_PMU、恢复失败、mask 写失败、分配和 IRQ 失败。验证预加载未播放、普通停播、恢复后移除、控件迟到、声卡先解绑再绑定及 bulk disable 失败。锁、固件、队列、ALSA 和 PM 使用替身，不能证明真实设备静默。mask 写或恢复失败可能留下活动的中断线，bulk disable 失败可能回滚部分供电，I²C 移除不传递错误。检查告警并停止测试，不据软件计数认定电源状态。
 
 **禁止实机强制解绑。** 先在隔离环境用带内核内存和锁检查的构建验证处理函数在途、组件注销与 DSP 启动交错、共享线上其他设备仍可工作。再做 A3 与 A3+A4 的配对冷启动，保持 A2 状态相同。先确认六路驱动、IRQ、低音量首播与再播，检查停播、正常关机和下一次启动。IRQ 风暴、屏蔽写失败、资源警告、声道异常或关机卡住均停止并回退完整配对。正常启动不能证明已走到 remove，拆除路径须有独立证据。
 
@@ -115,7 +119,7 @@ logs=$(mktemp -d "$HOME/sheng-audio.XXXXXXXX")
 | 真实调用顺序 | 内核约束 |
 | --- | --- |
 | 463–488 写 `device_prepare=enable/disable` | 上电、复位、退出和失败回滚须串行，返回真实错误 |
-| 541–548、737–763 在采集前开启 `wakeup_enable`，退出时关闭 | 保留 enable/disable 写法，和标准 `power/wakeup` 共享策略，不能靠另一个布尔值决定 |
+| 541–548、737–763 在采集前开启 `wakeup_enable`，退出时关闭 | 保留显式策略接口，配套客户端取消采集前后的两次策略写入 |
 | 550–583 先写 `fingerdown_wait=enable`，再发 TEE 命令、等 IRQ、资格检查，结束写 disable | 现有客户端依赖写入成功。失指操作 591–634 也等待 IRQ，不能以该标志过滤所有 IRQ |
 | 301–376 先读一字节，低电平才 poll，收到事件写 `irq=ack`，关 FD 后重新打开再读 | 短脉冲可能在下一次读取前已消失。读操作消费 pending，旧 ack 必须兼容，不能清除未读事件 |
 
@@ -125,11 +129,17 @@ logs=$(mktemp -d "$HOME/sheng-audio.XXXXXXXX")
 
 - **资源所有权。** 原 268–332 行在 probe 失败时不会运行 remove。草案限制在 `xiaomi,sheng`，只对带 `wakeup-source` 的节点注册 `devm_pm_set_wake_irq`。若平台没有预设 capability，驱动用 `device_set_wakeup_capable(dev, true)` 创建可选能力，**默认不开启唤醒**，紧接着用 `devm_add_action_or_reset` 登记撤销。保留平台已有能力和策略。详见 `include/linux/pm_wakeup.h:224–260`、`drivers/base/power/wakeirq.c:84–133`。避免依赖不传播内部错误的 `devm_device_init_wakeup`，不叠加手工 IRQ wake 操作。
 - **回收顺序。** 线程 IRQ 从 `IRQF_NO_AUTOEN` 开始，申请成功后才登记关闭电源的动作，最后登记 wake IRQ。probe 失败与解绑均由 devres 按已取得的资源逆序执行，先解绑 wake IRQ，再同步停用已准备的 IRQ、下电，随后释放线程 IRQ，最后只撤销本驱动创建的能力。下电动作必须早于释放 IRQ。
+- **标准写入的撤销。** 原版 `device_init_wakeup(false)` 先 detach 再撤属性，标准 enable 可在间隙重新挂接。草案另加仅显式调用的 PM 核心接口 `device_revoke_wakeup`。私有组已移除，IRQ 已同步释放，在能力仍有效时先由 `wakeup_sysfs_remove` 撤下标准属性并等待在途写入，最后 disable、注销唤醒源并清能力。见 `drivers/base/power/{sysfs.c:331–344,784–786,wakeup.c:305–345,429–487}`、`fs/sysfs/group.c` 的 `sysfs_unmerge_group`。前提是设备绑定串行，调用者独占能力且已排除其他内核写者。不能从该组回调内调用，也不改变平台已有授权或其他设备的通用撤销逻辑。
 - **统一开关。** 删除私有 `wakeup_enabled`，`wakeup_enable` 和 `power/wakeup` 读同一 PM 状态。私有写入支持旧参数、幂等和错误传播。线程仅在 `device_may_wakeup` 为真时提交 2 秒事件。预先授权、传感器上电与物理 IRQ 是不同状态，仍需验证用户态异常退出后的唤醒策略。
 - **保留单读者语义。** 线程累计 `irq_count`、置 pending 再通知。`irq` 先成功读 GPIO，再以 `atomic_xchg` 消费未读边沿。多个脉冲可合并，`ack` 不清 pending，其他写入报 `-EINVAL`。观察者只能读 `irq_count`。移除无内核消费者的 `fingerdown_wait`，不以指尖状态过滤 IRQ。
-- **串行化。** 同一 mutex 覆盖 prepare、reset、读 IRQ 和清理。IRQ 线程不取该锁。旧会话同步禁用后清 pending，复位前重新开 IRQ 以保留新的短脉冲。复位与电平读取成功才提交 prepared，失败返回首错并回滚。仅在 regulator_disable 成功时清 powered，失败时保留电源引用供后续清理。软件 pending 清理不能保证控制器没有锁存的旧边沿。
+- **串行化。** 同一 mutex 覆盖 prepare、reset、读 IRQ 和清理。IRQ 线程不取该锁。旧会话同步禁用后清 pending，复位前重新开 IRQ 以保留新的短脉冲。复位与电平读取成功才提交 prepared，失败返回首错并回滚。软件 pending 清理不能保证控制器没有锁存的旧边沿。
+- **供电状态未知。** `drivers/regulator/core.c:3115–3130,3272–3307` 允许本级失败保留引用，也允许本级计数已减而父级失败。记录首次 disable 错误，同一实例拒绝新的上电和重复 disable，最终清理输出 VDD 错误。仍可能有未释放引用或 regulator put 告警。停止实验，核查 L9B、BOB1 和消费者计数，按已验证的冷启动回程恢复并复核，不能靠解绑再绑定掩盖未确认状态。
 
-**内核与客户端必须配套。** 旧客户端首次写 `fingerdown_wait` 遇到 `ENOENT` 就会在发送命令前退出。在实验包的 `patches` 列表中，紧接现有 0001、0002 追加[客户端草案](patches/fpc1553-client-drop-wait-draft.patch)。它删除进入和退出的两次写入，保留命令、IRQ 等待、资格检查与取消。新驱动的五个私有属性为 `device_prepare`、`hw_reset`、`irq`、`irq_count`、`wakeup_enable`。未改默认包，不应单独部署任一端。
+**内核与客户端必须配套。** 旧客户端首次写 `fingerdown_wait` 遇到 `ENOENT` 就会在发送命令前退出。在实验包的 `patches` 列表中，紧接现有 0001、0002 追加[客户端草案](patches/fpc1553-client-drop-wait-draft.patch)。它移除旧属性写入，配合驱动新增的 `device_prepare` 读回检查。新驱动的五个私有属性为 `device_prepare`、`hw_reset`、`irq`、`irq_count`、`wakeup_enable`。未改默认包，不应单独部署任一端。
+
+**客户端会话。** 由系统管理唤醒策略。采集成功、取消或清理失败时均不写唤醒开关。准备成功才缓存节点，命令前检查本地状态及驱动读回，未准备、复位失败和退出后均拒绝等待，驱动的 `irq` 在未准备时返回 `-EHOSTDOWN`。prepare、reset 和 unprepare 由单个所有者串行执行，读回不能跨越并发外部复位保证原子性。
+
+按下、普通失指和湿指失指都检查取消。一次等待或带等待的完整采集仅建立一个 `CLOCK_MONOTONIC` 截止时间，覆盖重新布防、IRQ、资格、区域检查和采集重试。负超时允许持续等待，零超时立即到期。IRQ 轮询每段最多 100 ms，资格为零等情况退避最多 20 ms，按剩余预算缩短。取消返回 `-ECANCELED`，超时返回 `-ETIMEDOUT`。仍已准备时请求深睡，保留首错，成功路径传播清理错误。不能打断已经进入 TEE 的同步调用，清理耗时另计。
 
 ### 离线复核
 
@@ -139,9 +149,9 @@ bash scripts/test-sheng-fpc1553-patch.sh "$KERNEL_REPO" "$CLIENT_REPO"
 
 第二个参数默认取内核仓库同级的 `xiaomi-sheng-fingerprint`。需要本地客户端提交 `76e7301163b0e708f609c9864b3e5833e9f57402` 及[交叉编译依赖](patches/sheng-7.3-suspend-candidates-draft.md#离线复核)。外部工作区只读，客户端在临时归档依序应用三份补丁，确认不再引用旧属性，将 `backend/src/fpc_qtee_client.c` 编译为宿主机对象，再撤回最后一份并比对源码。未构建完整 libfprint、连接 TEE 或运行采集。
 
-内核工作目录只用于试贴和读取 `125eb0c` 的 Git 对象。脚本在锁定的 Nix store 源码临时副本中试贴、核对原候选的 DTS、Kconfig、Makefile，使用发行配置执行 olddefconfig。确认 `CONFIG_INPUT_FPC1552=y`、AArch64 `drivers/input/misc/fpc1552.o` 和 DTB 中的 GPIO40 上升沿、GPIO41 复位及 wakeup-source，逆向还原后逐文件比对。新增驱动仍须评审 MAINTAINERS、专用 DT binding 和 `Documentation/ABI/testing/`。
+外部仓库只读取固定提交的 Git 对象，允许直接传入两个 Git 对象库所在的仓库目录（如 `.git`），不检查工作区当前分支。脚本在锁定的 Nix store 源码临时副本中试贴、核对原候选的 DTS、Kconfig、Makefile，使用发行配置执行 olddefconfig。确认 `CONFIG_INPUT_FPC1552=y`、AArch64 `drivers/input/misc/fpc1552.o`、`drivers/base/power/wakeup.o` 和 DTB 中的 GPIO40 上升沿、GPIO41 复位及 wakeup-source，逆向还原后逐文件比对。新增驱动仍须评审 MAINTAINERS、专用 DT binding 和 `Documentation/ABI/testing/`。
 
-[ASan/UBSan 测试](../scripts/test-sheng-fpc1553.c) 抽取驱动函数和 `drivers/base/power/wakeirq.c` 的托管注册封装，模拟逆序释放。覆盖 ack 后短脉冲、持续高电平、GPIO 读错、唤醒授权切换、下电失败、请求 IRQ 失败、绑定 wake IRQ 失败及各次清理动作登记失败。驱动创建的能力必须撤销，平台已提供的能力与原有授权在探测失败后保留。未模拟内核 devres 并发和中断控制器时序。
+[驱动与 PM 测试](../scripts/test-sheng-fpc1553.c) 抽取标准 wakeup_store、挂接和撤销、托管 wake IRQ 与驱动函数，模拟 kernfs 排空及 devres 逆序释放。pthread 在标准写通过能力检查后暂停，验证失败回滚、解绑、重新绑定和重复授权。另测 GPIO 错误、短脉冲、两种下电失败及平台已有授权。[客户端配对测试](../scripts/test-sheng-fpc1553-client.h) 将客户端实际等待和退出路径接到同一驱动桩，检查持续零资格时首次与后续查询取消、有限时限、EINTR、预授权、采集中修改策略、重复采集及清理失败。两者均开启 ASan/UBSan，时钟、文件访问、TEE、供电和内核调度使用替身。
 
 ### 合入条件与回退
 
