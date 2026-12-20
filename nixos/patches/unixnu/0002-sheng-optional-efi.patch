@@ -63,25 +63,26 @@
      status = root->Open(root, &loader_dir, (CHAR16 *)L"loader", EFI_FILE_MODE_READ, 0);
 --- a/src/sheng_boot_ui.c
 +++ b/src/sheng_boot_ui.c
-@@ -862,6 +862,18 @@
+@@ -863,6 +863,19 @@
          launch_linux(st, image_handle, self_image, gfx, ui, system, entry);
          return FALSE;
      }
 +
 +    case SHENG_CARD_BOOT_UNIXNU:
 +        if (!ui->nested_mode && cat->unixnu_present && cat->unixnu_ready) {
-+            sheng_ui_draw_launch(gfx, ui, &ui->boot_systems[card->entry_idx], -1);
++            set_status_msg(ui, "Handing off to macOS...", FALSE);
++            sheng_ui_draw_footer(gfx, ui);
 +            if (!EFI_ERROR(handoff_uboot_oneshot(st, image_handle, "unixnu", 6U, gfx->surface.pixels))) {
 +                *exit_status = EFI_SUCCESS;
 +                return TRUE;
 +            }
 +        }
 +        set_status_msg(ui, cat->unixnu_ready ? "UniXNU handoff failed" : "Check UniXNU image and digest", TRUE);
-+        sheng_ui_draw_full(gfx, ui);
++        sheng_ui_draw_footer(gfx, ui);
 +        return FALSE;
 
      case SHENG_CARD_BOOT_ANDROID_A:
-         sheng_ui_draw_launch(gfx, ui, &ui->boot_systems[card->entry_idx], -1);
+         set_status_msg(ui, "Handing off to Android A...", FALSE);
 --- a/src/sheng_ui.c
 +++ b/src/sheng_ui.c
 @@ -106,6 +106,16 @@

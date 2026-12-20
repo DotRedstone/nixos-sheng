@@ -825,7 +825,8 @@ static VOID launch_linux(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_handle,
 {
     if (entry < 0 && system->action == SHENG_CARD_BOOT_LINUX_ENTRY) entry = 0;
     const char *name = entry >= 0 ? system->entries[entry].filename : NULL;
-    sheng_ui_draw_launch(gfx, ui, system, entry);
+    set_status_msg(ui, "Starting system...", FALSE);
+    sheng_ui_draw_footer(gfx, ui);
     if (system->action == SHENG_CARD_BOOT_LINUX_ENTRY)
         (VOID)sheng_boot_linux_once(st, image_handle, name);
     else
@@ -864,7 +865,8 @@ static BOOLEAN execute_card(
     }
 
     case SHENG_CARD_BOOT_ANDROID_A:
-        sheng_ui_draw_launch(gfx, ui, &ui->boot_systems[card->entry_idx], -1);
+        set_status_msg(ui, "Handing off to Android A...", FALSE);
+        sheng_ui_draw_footer(gfx, ui);
         if (!ui->nested_mode) {
             status = handoff_uboot_oneshot(st, image_handle, "android-a", 9U, gfx->surface.pixels);
             if (!EFI_ERROR(status)) {
@@ -874,7 +876,7 @@ static BOOLEAN execute_card(
         }
         status = handoff_android_a_next_env(st, self_image);
         set_status_msg(ui, "Android A handoff failed (ESP write or reset error)", TRUE);
-        sheng_ui_draw_full(gfx, ui);
+        sheng_ui_draw_footer(gfx, ui);
         (VOID)status;
         return FALSE;
 
