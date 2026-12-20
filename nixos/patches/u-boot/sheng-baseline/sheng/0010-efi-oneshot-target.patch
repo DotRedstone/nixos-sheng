@@ -14,10 +14,12 @@ volatile U-Boot environment variable sheng_oneshot_target.
 
 --- a/include/efi_loader.h
 +++ b/include/efi_loader.h
-@@ -623,6 +623,8 @@
+@@ -623,6 +623,10 @@
  efi_status_t efi_install_initrd(void *initrd, size_t initd_sz);
  /* Execute loaded UEFI image */
  efi_status_t do_bootefi_exec(efi_handle_t handle, void *load_options);
++/* Publish board-specific one-shot capabilities before running an EFI image */
++void efi_platform_prepare_oneshot(void);
 +/* Consume a board-specific one-shot handoff request on return from EFI */
 +void efi_platform_consume_oneshot_target(void);
  /* Run loaded UEFI image with given fdt */
@@ -25,10 +27,15 @@ volatile U-Boot environment variable sheng_oneshot_target.
  
 --- a/lib/efi_loader/efi_helper.c
 +++ b/lib/efi_loader/efi_helper.c
-@@ -24,6 +24,11 @@
+@@ -24,6 +24,16 @@
  #include <linux/libfdt.h>
  #include <linux/list.h>
  
++/* A board may publish volatile one-shot capabilities before running EFI. */
++void __weak efi_platform_prepare_oneshot(void)
++{
++}
++
 +/* A board may consume a one-shot UEFI handoff request on return to U-Boot. */
 +void __weak efi_platform_consume_oneshot_target(void)
 +{
@@ -37,7 +44,16 @@ volatile U-Boot environment variable sheng_oneshot_target.
  #undef BOOTEFI_NAME
  
  #if HOST_ARCH == HOST_ARCH_X86_64
-@@ -716,6 +721,8 @@
+@@ -688,6 +697,8 @@
+ 		goto out;
+ 	}
+ 
++	efi_platform_prepare_oneshot();
++
+ 	/* Call our payload! */
+ 	ret = EFI_CALL(efi_start_image(handle, &exit_data_size, &exit_data));
+ 	if (ret != EFI_SUCCESS) {
+@@ -716,6 +727,8 @@
  	/* Control is returned to U-Boot, disable EFI watchdog */
  	efi_set_watchdog(0);
  
@@ -48,10 +64,118 @@ volatile U-Boot environment variable sheng_oneshot_target.
  
 --- a/arch/arm/mach-snapdragon/board.c
 +++ b/arch/arm/mach-snapdragon/board.c
-@@ -754,3 +754,101 @@
+@@ -754,3 +754,209 @@
  	}
  	dcache_enable();
  }
++
++#include <dm/uclass.h>
++#include <spmi/spmi.h>
++#include <sysreset.h>
++
++#define SHENG_SDAM_USID 0
++#define SHENG_SDAM_PID 0x71
++#define SHENG_SDAM_REBOOT_REASON_OFF 0x48
++#define SHENG_REBOOT_MODE_RECOVERY 1
++#define SHENG_REBOOT_MODE_BOOTLOADER 2
++#define SHENG_RESET_MODES_MASK 0x03
++
++static const efi_guid_t sheng_vendor_guid =
++	EFI_GUID(0xf14997e2, 0x2327, 0x432f, 0x9f, 0x1c,
++		 0x11, 0x53, 0x99, 0xfb, 0xe7, 0xa7);
++
++static bool sheng_ui_reset_allowed(void)
++{
++	const char *charger = env_get("sheng_charger_boot");
++
++	if (!of_machine_is_compatible("xiaomi,sheng"))
++		return false;
++	if (!env_get("sheng_boot_ui"))
++		return false;
++	if (charger && !strcmp(charger, "1"))
++		return false;
++	return true;
++}
++
++static int sheng_sdam_probe(struct udevice **dev_out)
++{
++	struct udevice *dev = NULL;
++	int ret;
++
++	if (!IS_ENABLED(CONFIG_SPMI) || !IS_ENABLED(CONFIG_SYSRESET))
++		return -ENOSYS;
++	if (!of_machine_is_compatible("xiaomi,sheng"))
++		return -ENODEV;
++	ret = uclass_first_device_err(UCLASS_SPMI, &dev);
++	if (ret || !dev)
++		return ret ? ret : -ENODEV;
++	ret = spmi_reg_read(dev, SHENG_SDAM_USID, SHENG_SDAM_PID,
++			    SHENG_SDAM_REBOOT_REASON_OFF);
++	if (ret < 0)
++		return ret;
++	if (dev_out)
++		*dev_out = dev;
++	return ret;
++}
++
++static void sheng_sdam_reboot(const char *label, u8 mode)
++{
++	struct udevice *dev = NULL;
++	int old_val, verify, ret;
++	u8 new_val;
++
++	old_val = sheng_sdam_probe(&dev);
++	if (old_val < 0) {
++		log_warning("Sheng %s: PMK8550 SDAM unavailable (%d)\n",
++			    label, old_val);
++		return;
++	}
++
++	/* PMK8550 nvram@7100 reboot-reason@48 uses bits <1 7>; preserve bit 0. */
++	new_val = (u8)((old_val & 0x01) | ((mode << 1) & 0xfe));
++	ret = spmi_reg_write(dev, SHENG_SDAM_USID, SHENG_SDAM_PID,
++			     SHENG_SDAM_REBOOT_REASON_OFF, new_val);
++	if (ret < 0) {
++		log_warning("Sheng %s: PMK8550 SDAM write failed (%d)\n",
++			    label, ret);
++		return;
++	}
++
++	verify = spmi_reg_read(dev, SHENG_SDAM_USID, SHENG_SDAM_PID,
++			       SHENG_SDAM_REBOOT_REASON_OFF);
++	if (verify != new_val) {
++		log_warning("Sheng %s: PMK8550 SDAM verify mismatch (got %d, want 0x%02x)\n",
++			    label, verify, new_val);
++		return;
++	}
++
++	log_info("Sheng: rebooting to %s (SDAM 0x7148: 0x%02x -> 0x%02x)\n",
++		 label, old_val & 0xff, new_val);
++	sysreset_walk_halt(SYSRESET_COLD);
++}
++
++/*
++ * Publish volatile single-byte ShengResetModes capability (bit 0 = fastboot,
++ * bit 1 = recovery) only when PMK8550 SDAM 0x7148 is readable via SPMI.
++ */
++void efi_platform_prepare_oneshot(void)
++{
++	u8 modes = SHENG_RESET_MODES_MASK;
++
++	if (!of_machine_is_compatible("xiaomi,sheng"))
++		return;
++
++	efi_set_variable_int(u"ShengResetModes", &sheng_vendor_guid,
++			     0, 0, NULL, false);
++	if (!sheng_ui_reset_allowed())
++		return;
++	if (sheng_sdam_probe(NULL) < 0)
++		return;
++
++	efi_set_variable_int(u"ShengResetModes", &sheng_vendor_guid,
++			     EFI_VARIABLE_BOOTSERVICE_ACCESS,
++			     sizeof(modes), &modes, false);
++}
 +
 +/*
 + * Consume a one-shot handoff request set by a UEFI frontend before returning
@@ -60,9 +184,6 @@ volatile U-Boot environment variable sheng_oneshot_target.
 + */
 +void efi_platform_consume_oneshot_target(void)
 +{
-+	static const efi_guid_t guid =
-+		EFI_GUID(0xf14997e2, 0x2327, 0x432f, 0x9f, 0x1c,
-+			 0x11, 0x53, 0x99, 0xfb, 0xe7, 0xa7);
 +	static const char *const allowed[] = {
 +		"android-a",
 +		"linux-fallback",
@@ -78,14 +199,16 @@ volatile U-Boot environment variable sheng_oneshot_target.
 +	if (!of_machine_is_compatible("xiaomi,sheng"))
 +		return;
 +
++	efi_set_variable_int(u"ShengResetModes", &sheng_vendor_guid,
++			     0, 0, NULL, false);
 +	env_set("sheng_oneshot_target", NULL);
 +
-+	ret = efi_get_variable_int(u"ShengOneShotTarget", &guid,
++	ret = efi_get_variable_int(u"ShengOneShotTarget", &sheng_vendor_guid,
 +				   &attrs, &size, raw, NULL);
 +	if (ret == EFI_NOT_FOUND)
 +		return;
 +
-+	if (efi_set_variable_int(u"ShengOneShotTarget", &guid,
++	if (efi_set_variable_int(u"ShengOneShotTarget", &sheng_vendor_guid,
 +				 0, 0, NULL, false) != EFI_SUCCESS)
 +		return;
 +
@@ -124,13 +247,14 @@ volatile U-Boot environment variable sheng_oneshot_target.
 +		return;
 +	target[len] = '\0';
 +
-+	/* 不发布 ShengResetModes，直到验证 PMK8550 SDAM 位域与 ABL 的消费行为。
-+	 * 仅接收一级 UI 的易失请求，禁止降级到普通 reset 或改写 misc。
-+	 */
 +	if (!strcmp(target, "fastboot") || !strcmp(target, "recovery")) {
 +		if (attrs == EFI_VARIABLE_BOOTSERVICE_ACCESS &&
-+		    env_get("sheng_boot_ui"))
-+			log_warning("Sheng %s reset mode unavailable\n", target);
++		    sheng_ui_reset_allowed()) {
++			sheng_sdam_reboot(target,
++					  !strcmp(target, "fastboot") ?
++					  SHENG_REBOOT_MODE_BOOTLOADER :
++					  SHENG_REBOOT_MODE_RECOVERY);
++		}
 +		return;
 +	}
 +
