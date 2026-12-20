@@ -70,7 +70,7 @@ CI 修复提交和模拟合并树的 8 个 workflow 均通过 actionlint 和 YAM
 - [ ] **本机完整回归**。执行 `bash scripts/sheng-local-ci.sh`，预计快速模式 18 项、完整模式 21 项通过（含双模式和 flake），要求退出 0、无失败或依赖跳过。x86_64 Linux 下 `nix flake check --offline` 预期覆盖 12 个 checks。原 7 项之外新增 `shengEfiProbe`、`shengAndroidAEfi`、`shengBootUi`、`shengEfiUpdate`、`shengUbootUiPreviewBootimg`。其中 `shengBootUi` 含 C 输入与 BLS 目录测试，`shengEfiUpdate` 通过 `SHENG_TEST_EFI_DIR` 使用实际 EFI 包。
 - [ ] **sandbox64 双模式**。按[图形入口指南](uboot-ui-entry-preview_zh.md#构建与离线检查)准备带 ESP 校验补丁的 sandbox64、同目录 `.config`、`u-boot.dtb`、`lib/efi_loader/helloworld.efi`、Python 3.11+、支持 `--sector-size` 的 `sfdisk` 和 mtools。完整模式默认使用 `out/sandbox64/u-boot`，也可指定 `SHENG_UBOOT_SANDBOX`。入口离线构建两份镜像，复用同提交产物时分别设置 `SHENG_UBOOT_DIRECT_IMG` 和 `SHENG_UBOOT_PREVIEW_IMG`。两轮均须通过，核对文本与图形默认入口、维护键优先级、充电绕过、同盘请求消费和失败回退。
 - [ ] **全系统求值**。单独执行 `nix flake check --offline ./nixos --no-build --all-systems --no-write-lock-file`，确认退出 0、锁文件无差异。此命令只做求值。
-- [ ] **流水线与发版边界**。单独运行 `actionlint .github/workflows/*.yml` 和 `shellcheck -x scripts/*.sh build-nixos-rootfs.sh`。现有 bootimg workflow 构建基础镜像和 DirectV4，未覆盖 Preview 双模式专项。标准发布须核对[三组签收记录](mobile-nixos-7.3-rc_zh.md#签收三组附件)、既有 tag 及内核路径，检查 rootfs 属主、4096 字节几何和分卷解包一致性。候选的 `v0.4.0-draft_zh.md` 保持草案，实验 EFI 附件和设备验收独立处理。
+- [ ] **流水线与发版边界**。运行 `python3 -B scripts/check-doc-links.py` 离线检查已跟踪 Markdown 的本地链接与章节锚点。另运行 `actionlint .github/workflows/*.yml`、`shellcheck -x scripts/*.sh nixos/scripts/*.sh build-nixos-rootfs.sh`，并逐份执行 `bash -n`。现有 bootimg workflow 构建基础镜像和 DirectV4，未覆盖 Preview 双模式专项。标准发布须核对[三组签收记录](mobile-nixos-7.3-rc_zh.md#签收三组附件)、既有 tag 及内核路径，检查 rootfs 属主、4096 字节几何和分卷解包一致性。候选的 `v0.4.0-draft_zh.md` 保持草案，实验 EFI 附件和设备验收独立处理。
 
 双模式专项命令如下，`SANDBOX` 指向已配置的 sandbox64 可执行文件。可用于独立复查路由。
 
