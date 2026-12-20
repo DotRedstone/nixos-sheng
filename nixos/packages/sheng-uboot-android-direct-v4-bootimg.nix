@@ -7,12 +7,19 @@
 # ---
 {
   bootUiPreview ? false,
+  unixnuFdSha256 ? null,
+  unixnuInitrdSha256 ? null,
+  unixnuInitrdSize ? 0,
   buildPackages,
   directProbe,
   runCommand,
 }:
+assert bootUiPreview || (unixnuFdSha256 == null && unixnuInitrdSha256 == null && unixnuInitrdSize == 0);
 let
-  firmware = directProbe.passthru.firmware;
+  probe = if bootUiPreview then directProbe.override {
+    inherit bootUiPreview unixnuFdSha256 unixnuInitrdSha256 unixnuInitrdSize;
+  } else directProbe;
+  firmware = probe.passthru.firmware;
 in
 runCommand (if bootUiPreview then "sheng-u-boot-ui-preview-boot_b.img" else "sheng-u-boot-android-direct-v4-probe.img") {
   nativeBuildInputs = [ buildPackages.android-tools buildPackages.binutils buildPackages.python3 ];
@@ -24,9 +31,9 @@ runCommand (if bootUiPreview then "sheng-u-boot-ui-preview-boot_b.img" else "she
   };
 } ''
   # Reuse the direct-probe derivation's full .config, DTB, and string assertions.
-  test -s ${directProbe}
+  test -s ${probe}
   test -s ${firmware}/u-boot.bin
-  strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=${if bootUiPreview then "run sheng_boot_entry; run boot_linux" else "run menucmd; run boot_linux; reset"}'
+  strings ${firmware}/u-boot.bin | grep -Fqx 'bootcmd=${if unixnuFdSha256 != null then "run sheng_boot_entry" else if bootUiPreview then "run sheng_boot_entry; run boot_linux" else "run menucmd; run boot_linux; reset"}'
   ${if bootUiPreview then ''
     strings ${firmware}/u-boot.bin | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
   '' else ""}# 沿用独立 sheng-u-boot e569053 已通过 B 槽冷启动的封装参数。

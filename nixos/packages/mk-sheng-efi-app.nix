@@ -20,6 +20,7 @@
   entryPoint ? "efi_main",
   blsEntry ? null,
   extraNativeBuildInputs ? [ ],
+  extraOutputs ? [ ],
   preBuild ? "",
   extraCheck ? "",
 }:
@@ -110,6 +111,7 @@ let
   '';
 in
 runCommand "${pname}-${version}" {
+  outputs = [ "out" ] ++ extraOutputs;
   nativeBuildInputs = [
     buildPackages.coreutils
     buildPackages.findutils

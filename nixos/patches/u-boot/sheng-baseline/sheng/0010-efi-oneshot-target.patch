@@ -9,7 +9,7 @@ Declare efi_platform_consume_oneshot_target() in include/efi_loader.h,
 invoke it whenever do_bootefi_exec() returns to U-Boot, unconditionally
 delete ShengOneShotTarget (under Sheng's vendor GUID) once read, decode
 either UTF-16LE (CHAR16) or ASCII/UTF-8 payloads, and export only
-allowlisted targets ("android-a", "linux-fallback", "menu") to the
+allowlisted targets ("android-a", "linux-fallback", "menu", plus "unixnu" on UI preview probes) to the
 volatile U-Boot environment variable sheng_oneshot_target.
 
 --- a/include/efi_loader.h
@@ -48,7 +48,7 @@ volatile U-Boot environment variable sheng_oneshot_target.
  
 --- a/arch/arm/mach-snapdragon/board.c
 +++ b/arch/arm/mach-snapdragon/board.c
-@@ -754,3 +754,82 @@
+@@ -754,3 +754,91 @@
  	}
  	dcache_enable();
  }
@@ -68,6 +68,7 @@ volatile U-Boot environment variable sheng_oneshot_target.
 +		"linux-fallback",
 +		"menu",
 +	};
++	u32 attrs = 0;
 +	u8 raw[64];
 +	char target[32];
 +	efi_uintn_t size = sizeof(raw);
@@ -80,12 +81,13 @@ volatile U-Boot environment variable sheng_oneshot_target.
 +	env_set("sheng_oneshot_target", NULL);
 +
 +	ret = efi_get_variable_int(u"ShengOneShotTarget", &guid,
-+				   NULL, &size, raw, NULL);
++				   &attrs, &size, raw, NULL);
 +	if (ret == EFI_NOT_FOUND)
 +		return;
 +
-+	efi_set_variable_int(u"ShengOneShotTarget", &guid,
-+			     0, 0, NULL, false);
++	if (efi_set_variable_int(u"ShengOneShotTarget", &guid,
++				 0, 0, NULL, false) != EFI_SUCCESS)
++		return;
 +
 +	if (ret != EFI_SUCCESS || !size || size > sizeof(raw))
 +		return;
@@ -121,6 +123,13 @@ volatile U-Boot environment variable sheng_oneshot_target.
 +	if (!len)
 +		return;
 +	target[len] = '\0';
++
++	/* Only the UI preview can stage this volatile request. */
++	if (!strcmp(target, "unixnu") && env_get("boot_unixnu_uefi") &&
++	    attrs == EFI_VARIABLE_BOOTSERVICE_ACCESS) {
++		env_set("sheng_oneshot_target", "unixnu");
++		return;
++	}
 +
 +	for (i = 0; i < ARRAY_SIZE(allowed); i++) {
 +		if (!strcmp(target, allowed[i])) {

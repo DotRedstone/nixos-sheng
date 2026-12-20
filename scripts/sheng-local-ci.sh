@@ -85,7 +85,7 @@ run_check() {
   echo "RUN  $name"
   if "$@" > "$work/log" 2>&1; then
     case $name in
-      scripts/test-sheng-uboot-ui-entry.py*|scripts/test-sheng-console-vt.sh|'nix flake check')
+      scripts/test-sheng-uboot-ui-entry.py*|scripts/test-unixnu-uboot.py|scripts/test-sheng-console-vt.sh|'nix flake check')
         sed 's/^/  /' "$work/log" ;;
     esac
     echo "PASS $name ($((SECONDS - start))s)"
@@ -109,6 +109,25 @@ for test_file in scripts/test-* nixos/tests/test-*; do
       echo "EXCLUDE $test_file (device only)"
       excluded=$((excluded + 1))
       continue ;;
+    test-unixnu-root-layout.py)
+      if [[ -z ${SHENG_UNIXNU_UFS:-} ]]; then
+        echo "EXCLUDE $test_file (optional SHENG_UNIXNU_UFS)"
+        excluded=$((excluded + 1))
+        continue
+      fi
+      args=("$SHENG_UNIXNU_UFS")
+      needs=(c++)
+      ;;
+    test-unixnu-uboot.py)
+      if $quick; then echo "DEFER $test_file (full)"; continue; fi
+      if [[ -z ${SHENG_UNIXNU_SANDBOX:-} ]]; then
+        echo "EXCLUDE $test_file (optional SHENG_UNIXNU_SANDBOX)"
+        excluded=$((excluded + 1))
+        continue
+      fi
+      args=("${SHENG_UNIXNU_PROBE_IMG:?}" "$SHENG_UNIXNU_SANDBOX" "${SHENG_UNIXNU_SHIM:?}"
+            --direct "${SHENG_UBOOT_DIRECT_IMG:?}" --payload-firmware "${SHENG_UNIXNU_PAYLOAD_IMG:?}")
+      ;;
     test-sheng-uboot-ui-entry.py)
       # 候选分支才提供此脚本。两种路由都需要完整的 sandbox64 构建目录。
       if $quick; then
@@ -164,6 +183,7 @@ for test_file in scripts/test-* nixos/tests/test-*; do
     test-sheng-console-vt.sh) needs=(nix jq "${SYSTEMD_ANALYZE:-systemd-analyze}") ;;
     test-sheng-suspend-diag.sh) needs=(flock) ;;
     test-sheng-device-preflight.py) needs=(bash cmp sha256sum xargs) ;;
+    test-sheng-unixnu-preflight.py) needs=(dtc fdtget mformat mmd mcopy mtype mdel fsck.fat sha256sum) ;;
     test-sheng-efi.sh) needs=(python3 flock sha256sum) ;;
     test-sheng-release.py) needs=(bash git awk) ;;
     test-sheng-reboot-bootloader-marker.pl) args=(nixos/scripts/sheng-reboot-bootloader.pl) ;;

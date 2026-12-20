@@ -10,6 +10,9 @@
   autoFastboot ? false,
   androidDirectProbe ? false,
   bootUiPreview ? false,
+  unixnuFdSha256 ? null,
+  unixnuInitrdSha256 ? null,
+  unixnuInitrdSize ? 0,
   # Keep the raw form as a separate ABL-entry experiment.  The normal
   # candidate stays gzip, matching the known-good Mobile NixOS boot image.
   rawPayload ? false,
@@ -24,7 +27,16 @@
   shengUbootSrc,
 }:
 assert !bootUiPreview || androidDirectProbe;
+assert unixnuFdSha256 == null || (bootUiPreview && builtins.match "[0-9a-f]{64}" unixnuFdSha256 != null);
+assert builtins.isInt unixnuInitrdSize;
+assert if unixnuInitrdSha256 == null then unixnuInitrdSize == 0 else
+  bootUiPreview && unixnuFdSha256 != null &&
+  builtins.match "[0-9a-f]{64}" unixnuInitrdSha256 != null &&
+  unixnuInitrdSize >= 32 * 1024 * 1024 && unixnuInitrdSize <= 208 * 1024 * 1024 &&
+  builtins.bitAnd unixnuInitrdSize 511 == 0;
 let
+  unixnu = unixnuFdSha256 != null;
+  previewEnv = if unixnu then ./sheng-uboot-unixnu.env else ./sheng-uboot-ui-preview.env;
   firmware = (buildUBoot {
     pname = if bootUiPreview then "sheng-uboot-ui-preview-firmware" else if androidDirectProbe then
       "sheng-uboot-android-direct-probe-firmware" else if autoFastboot then
@@ -86,6 +98,14 @@ let
         cp ${./sheng-uboot-esp.h} include/sheng-uboot-esp.h
         cp ${./sheng-uboot-esp.c} cmd/sheng_esp.c
         echo 'obj-y += sheng_esp.o' >> cmd/Makefile
+        ${lib.optionalString unixnu ''
+        # 仅绑定版包含交接命令。Nix 只接收核准摘要与长度。
+        printf '#define SHENG_UNIXNU_FD_SHA256 "%s"\n' '${unixnuFdSha256}' > cmd/sheng_handoff.c
+        printf '#define SHENG_INITRD_SHA256 "%s"\n' '${if unixnuInitrdSha256 == null then "" else unixnuInitrdSha256}' >> cmd/sheng_handoff.c
+        printf '#define SHENG_INITRD_SIZE %sUL\n' '${toString unixnuInitrdSize}' >> cmd/sheng_handoff.c
+        cat ${./sheng-uboot-handoff.c} >> cmd/sheng_handoff.c
+        echo 'obj-y += sheng_handoff.o' >> cmd/Makefile
+        ''}
         ${if bootUiPreview then ''
           # 每个变量仅保留一个定义；其余命令沿用直启候选的环境。
           awk '
@@ -95,8 +115,8 @@ let
             }
             /^[^ \t]/ { skip = substr($0, 1, index($0, "=") - 1) in override }
             !skip
-          ' ${./sheng-uboot-ui-preview.env} ${./sheng-uboot-android-direct.env} > board/qualcomm/sheng-android-direct.env
-          cat ${./sheng-uboot-ui-preview.env} >> board/qualcomm/sheng-android-direct.env
+          ' ${previewEnv} ${./sheng-uboot-android-direct.env} > board/qualcomm/sheng-android-direct.env
+          cat ${previewEnv} >> board/qualcomm/sheng-android-direct.env
         '' else "cp ${./sheng-uboot-android-direct.env} board/qualcomm/sheng-android-direct.env"}
       ''}
       ${lib.optionalString autoFastboot ''
@@ -157,6 +177,11 @@ let
       CONFIG_CMD_IMPORTENV=y
       CONFIG_CMD_BUTTON=y
       CONFIG_CMD_MEMORY=y
+      ${lib.optionalString unixnu ''
+      CONFIG_CMD_ENV_EXISTS=y
+      CONFIG_CMD_HASH=y
+      CONFIG_HASH_VERIFY=y
+      ''}
       CONFIG_CMD_ITEST=y
       CONFIG_OF_LIBFDT_OVERLAY=y
       CONFIG_OF_EMBED=y
@@ -289,8 +314,26 @@ else
     strings ${firmwareImage} | grep -Fq 'android_profile_version'
     strings ${firmwareImage} | grep -Fq 'preboot=setenv android_esp_dev; setenv sheng_oneshot_target; setenv sheng_next;'
     strings ${firmwareImage} | grep -Fq 'scsi scan && sheng_esp select'
-    strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${scriptaddr}" && sheng_esp pending'
-    strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${scriptaddr}"'
+    ${if unixnu then ''
+      grep -Fx 'CONFIG_CMD_ENV_EXISTS=y' ${firmware}/.config
+      strings ${firmwareImage} | grep -Fq '${unixnuFdSha256}'
+      strings ${firmwareImage} | grep -Fq 'boot_unixnu_uefi=run android_console_quiet;'
+      strings ${firmwareImage} | grep -Fq '/EFI/sheng/sheng-boot-ui.efi'
+      strings ${firmwareImage} | grep -Fq 'sheng_handoff prepare'
+      grep -Fx 'CONFIG_SUPPORT_RAW_INITRD=y' ${firmware}/.config
+      grep -Fx 'CONFIG_SYS_BOOT_RAMDISK_HIGH=y' ${firmware}/.config
+      strings ${firmwareImage} | grep -Fq 'sheng_handoff initrd'
+      strings ${firmwareImage} | grep -Fq 'booti 0xa8000000 ''${unixnu_ramdisk} 0xb4000000'
+      ${lib.optionalString (unixnuInitrdSha256 != null) ''
+        strings ${firmwareImage} | grep -Fq '${unixnuInitrdSha256}'
+        strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-INITRD.img'
+      ''}
+      strings ${firmwareImage} | grep -Fq 'unixnu_fdt=if sheng_handoff diagnose;'
+      strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x300150'
+    '' else ''
+      strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${scriptaddr}" && sheng_esp pending'
+      strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${scriptaddr}"'
+    ''}
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0x100'
     strings ${firmwareImage} | grep -Fq '/SHENG/NEXT.ENV 0'
     strings ${firmwareImage} | grep -Fq 'sheng_next}" = touch-probe'

@@ -26,7 +26,12 @@ EFI menus. A scoped Linux display clock fix removed
 the EFI handoff flash in repeated device runs; release validation remains.
 U-Boot directly booted the installed Android A image; ADB reported
 `sys.boot_completed=1` and Fastboot still reported slot B. Alpine and Debian
-have only passed short EFI PID 1 probes. This branch integrates the dual-boot release candidate, not a published release.
+have only passed short EFI PID 1 probes. Direct V4 retains the text menu.
+The separate `shengUbootUiPreviewBootimg` offers an [optional UniXNU entry](docs/unixnu-multiboot-plan_zh.md)
+and requires a pinned firmware volume digest. The empty probe reached Mu-Silicium on hardware.
+A nonempty FAT32 payload also requires a reserved memory window in the firmware, a separate digest
+and an exact length. The 208 MiB menu fixture has only passed offline tests. Run `unixnu-fdt`
+again after changing builds. Device payload discovery, storage isolation and iPadOS boot remain unverified.
 See the [RC build and device acceptance guide](docs/uboot-dualboot-rc_zh.md) for paired artifacts, hardware regressions and rollback. See the [EFI experiment record](docs/uboot-efi-experiment_zh.md)
 and [multiboot roadmap](docs/uboot-multiboot-roadmap_zh.md).
 The separate [graphical boot image](docs/uboot-ui-entry-preview_zh.md) starts

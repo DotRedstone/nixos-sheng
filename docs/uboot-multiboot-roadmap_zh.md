@@ -92,6 +92,10 @@ Windows on Arm 对固件的要求超出“能运行一个 EFI 程序”：需检
 
 ### iOS / iPadOS
 
+[UniXNU 交接与独立根存储方案](unixnu-multiboot-plan_zh.md)记录了移植版的
+BootShim 探针、EFI 跨重启请求和 ShengUfs 定位验证。当前仅完成离线验证，
+未确认固件点亮或 iPadOS 挂根。
+
 原版 iOS / iPadOS 的启动链以 Apple SoC 的 Boot ROM 为硬件信任根，并逐级验证 Apple 签名组件；它不是可直接放进这台 Qualcomm 平板 ESP 的通用 EFI 系统。项目不把“在 Sheng 上安装原版 iOS/iPadOS”列为可交付能力，也不在菜单中展示虚假的可启动项。若研究相似的交互体验，应明确使用其他合法可移植系统的名称。[Apple 平台启动安全说明](https://support.apple.com/guide/security/boot-process-for-ipad-and-iphone-devices-secb3000f149/web)、[Apple iOS/iPadOS 软件许可](https://www.apple.com/legal/sla/docs/iOS26_iPadOS26.pdf)
 
 ## 开发与验收顺序

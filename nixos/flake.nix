@@ -394,6 +394,7 @@
         shengEfiProbe = pkgs.sheng-efi-probe;
         shengAndroidAEfi = pkgs.sheng-android-a-efi;
         shengBootUi = pkgs.sheng-boot-ui;
+        shengUnixnuBootUi = pkgs.sheng-boot-ui.override { unixnu = true; };
         mobileAndroidBootimg = mobileEval.outputs.android.android-bootimg;
         mobileFastbootImages = mobileEval.outputs.android.android-fastboot-images;
         mobileRootfsImage = mobileEval.outputs.generatedFilesystems.rootfs;
@@ -423,6 +424,7 @@
       packages.x86_64-linux.shengEfiProbe = shengEfiProbeFor "x86_64-linux";
       packages.x86_64-linux.shengAndroidAEfi = shengAndroidAEfiFor "x86_64-linux";
       packages.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
+      packages.x86_64-linux.shengUnixnuBootUi = (shengBootUiFor "x86_64-linux").override { unixnu = true; };
 
       checks.x86_64-linux.rootfsImagePackaging = rootfsImagePackagingCheckFor "x86_64-linux";
       checks.x86_64-linux.shengUbootEfiPreflight = ubootPreflightFor "x86_64-linux";
@@ -434,6 +436,7 @@
       checks.x86_64-linux.shengEfiProbe = shengEfiProbeFor "x86_64-linux";
       checks.x86_64-linux.shengAndroidAEfi = shengAndroidAEfiFor "x86_64-linux";
       checks.x86_64-linux.shengBootUi = shengBootUiFor "x86_64-linux";
+      checks.x86_64-linux.shengUnixnuBootUi = (shengBootUiFor "x86_64-linux").override { unixnu = true; };
       checks.x86_64-linux.shengEfiUpdate = efiUpdateCheckFor "x86_64-linux";
       checks.x86_64-linux.shengUbootUiPreviewBootimg = ubootUiPreviewFor "x86_64-linux";
 
@@ -450,6 +453,7 @@
         shengEfiProbe = pkgs.sheng-efi-probe;
         shengAndroidAEfi = pkgs.sheng-android-a-efi;
         shengBootUi = pkgs.sheng-boot-ui;
+        shengUnixnuBootUi = pkgs.sheng-boot-ui.override { unixnu = true; };
         shengEfiUpdate = efiUpdateCheckFor system;
 
         bootAnimation = pkgs.runCommand "sheng-boot-animation-check" {
