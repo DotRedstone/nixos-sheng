@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import importlib.util
+import math
 import subprocess
 import sys
 import tempfile
@@ -129,57 +130,68 @@ def decode_commands(data):
     ]
 
 
-def charged_area(operations, top, bottom):
-    colors = {module.ACCENT, module.FULL, module.LOW, module.CRITICAL}
-    return sum(
-        width * height
-        for _, y, width, height, red, green, blue, _ in operations
-        if top <= y < y + height <= bottom and (red, green, blue) in colors
-    )
+def check_commands(data, width, height, partial=False):
+    ops = decode_commands(data)
+    assert 0 < len(ops) <= 10000
+    for x, y, w, h, *_, glyph in ops:
+        assert not glyph and x < x + w <= width and y < y + h <= height
+        if partial:
+            assert x > 0 and y > 0 and x + w < width and y + h < height
+    if not partial:
+        assert ops[0] == (0, 0, width, height, 0, 0, 0, 0)
+    return ops
 
 
-def fill_edge(operations, row):
-    return max(x + width for x, y, width, height, r, g, b, _ in operations
-               if y <= row < y + height and (r, g, b) == module.ACCENT)
+def sample_ring(ops, angle, radius=232):
+    x = round(1524 + 2 * radius * math.sin(math.tau * angle))
+    y = round(1016 - 2 * radius * math.cos(math.tau * angle))
+    return next(op[4:7] for op in reversed(ops)
+                if op[0] <= x < op[0] + op[2] and op[1] <= y < op[1] + op[3])
 
 
-for width, height in ((3048, 2032), (2032, 3048), (1280, 720), (480, 800)):
-    size = round(360 * min(width / 440, height / 440, 3))
-    origin_y = (height - size) // 2
-    _, top, _, bottom = module.BATTERY_BODY
-    battery_rows = (origin_y + round((top - 1) * size / 360), origin_y + round((bottom + 1) * size / 360))
-    low = decode_commands(module.build_framebuffer_commands(width, height, 20))
-    high = decode_commands(module.build_framebuffer_commands(width, height, 80))
-    unknown = decode_commands(module.build_framebuffer_commands(width, height, None))
-    extremes = [decode_commands(module.build_framebuffer_commands(width, height, capacity))
-                for capacity in (0, 1, 5, 100)]
-    for operations in (low, high, unknown, *extremes):
-        assert_true(0 < len(operations) < 10000, "invalid rectangle count")
-        for x, y, rect_width, rect_height, _, _, _, _ in operations:
-            assert_true(x + rect_width <= width, "rectangle exceeds framebuffer width")
-            assert_true(y + rect_height <= height, "rectangle exceeds framebuffer height")
-    assert_true(
-        charged_area(high, *battery_rows) > charged_area(low, *battery_rows),
-        "battery fill does not increase with capacity",
-    )
-    assert_true(charged_area(extremes[0], *battery_rows) == 0, "empty battery has a colored fill")
-    assert_true(charged_area(extremes[1], *battery_rows) > 0, "one-percent battery fill disappeared")
+critical = (255, 121, 110), (65, 30, 36), (71, 11, 12)
+low = (255, 205, 109), (62, 48, 29), (65, 35, 0)
+normal = (105, 232, 194), (20, 53, 47), (3, 47, 37)
+full = (108, 230, 177), (20, 53, 47), (3, 47, 37)
+neutral = (190, 200, 214), (40, 46, 55), (29, 39, 51)
+for capacity, connected, palette in (
+    (0, True, critical), (1, True, critical), (10, True, critical),
+    (11, True, low), (25, True, low), (26, True, normal),
+    (76, True, normal), (99, True, normal), (100, True, full),
+    (None, True, neutral), (76, False, neutral), (100, False, neutral),
+):
+    ops = check_commands(module.build_framebuffer_commands(3048, 2032, capacity, connected), 3048, 2032)
+    colors = {op[4:7] for op in ops}
+    accent, track, ink = palette
+    assert {accent, ink, (9, 19, 24), (242, 249, 250)} <= colors
+    if capacity is None:
+        for i in range(36):
+            assert sample_ring(ops, (i + .2) / 36) == track
+            assert sample_ring(ops, (i + .705) / 36) == (0, 0, 0)
+    else:
+        progress = 1 if capacity == 100 else min(.97, capacity / 100)
+        if progress:
+            assert sample_ring(ops, progress / 2) == accent
+        if progress < 1:
+            assert sample_ring(ops, (1 + progress) / 2) == track
+        else:
+            assert track not in colors
+        # 波峰和波谷分别落在半个波长两侧，拔线时退回平滑圆环。
+        for i in range(14):
+            assert (sample_ring(ops, i / 14, 250) != (0, 0, 0)) == connected
+            assert sample_ring(ops, (i + .5) / 14, 250) == (0, 0, 0)
+
+assert module.ANIMATION_FPS == 10 and module.ANIMATION_FRAMES == 32
+for width, height in ((3048, 2032), (2032, 3048), (1280, 720), (480, 800), (4096, 4096)):
+    for capacity in (0, 1, 5, 20, 80, 100, None):
+        check_commands(module.build_framebuffer_commands(width, height, capacity), width, height)
     for capacity in (0, 100, None):
-        assert_true(not module.build_animation_commands(width, height, capacity, 0),
-                    "empty, full or unknown battery should be static")
-    upper = origin_y + round((top + (bottom - top) / 4) * size / 360)
-    lower = origin_y + round((bottom - (bottom - top) / 4) * size / 360)
-    assert_true(fill_edge(high, upper) > fill_edge(high, lower), "battery divider lost its curve")
-    frame0 = module.build_animation_commands(width, height, 67, 0)
-    assert_true(frame0 != module.build_animation_commands(width, height, 67, 12),
-                "charging animation is static")
-    assert_true(frame0 == module.build_animation_commands(width, height, 67, module.ANIMATION_FRAMES),
-                "charging loop has a seam")
-    for frame in range(module.ANIMATION_FRAMES):
-        ops = decode_commands(module.build_animation_commands(width, height, 67, frame))
-        assert_true(0 < len(ops) < 10000, "animation exceeds rectangle budget")
-        assert_true(all(0 < x < x + w <= width and 0 < y < y + h <= height
-                        for x, y, w, h, *_ in ops), "animation clears the screen or escapes it")
+        assert not module.build_animation_commands(width, height, capacity, 0)
+    frames = [module.build_animation_commands(width, height, 67, frame) for frame in range(32)]
+    assert len(set(frames)) == 32
+    assert frames[0] == module.build_animation_commands(width, height, 67, 32)
+    for frame in frames:
+        check_commands(frame, width, height, partial=True)
 
 with tempfile.TemporaryDirectory() as directory:
     events = []
@@ -230,6 +242,11 @@ with tempfile.TemporaryDirectory() as directory:
         assert_true(display.animate(100, True, 11.2), "full battery did not restore its static frame")
         assert_true(not display.animate(100, True, 11.4), "full battery kept animating")
         assert_true(events == ["paint"], "full battery triggered more than one static repaint")
+        assert display.animate(100, False, 11.6), "unplug after full did not change the icon"
+        assert not display.animate(100, False, 11.8)
+        assert Path(module.FRAMEBUFFER_COMMAND_PATH).read_bytes() == module.build_framebuffer_commands(
+            1280, 720, 100, False)
+        assert display.animate(100, True, 12.0), "replug did not restore the check mark"
         display.blank()
         events.clear()
         assert_true(not display.animate(67, True, 12.0), "animation woke the sleeping display")
@@ -266,22 +283,18 @@ if painter is not None:
             "native framebuffer painter produced a blank charging UI",
         )
         base = framebuffer.read_bytes()
-        first = None
         for frame in (0, 8, 16, 31, 0):
             commands.write_bytes(module.build_animation_commands(width, height, 67, frame))
             subprocess.run([str(painter), "--file", str(framebuffer), str(width), str(height),
                             str(width * 4), "32", str(commands)], check=True, timeout=4)
             data = framebuffer.read_bytes()
-            # Only the battery interior moves; text and the surrounding black
-            # canvas must survive each partial native paint without flicker.
-            size = round(360 * min(width / 440, height / 440, 3))
-            bottom = (height - size) // 2 + round((module.BATTERY_BODY[3] + 1) * size / 360)
-            assert_true(data[bottom * width * 4:] == base[bottom * width * 4:],
-                        "charging animation changed the percentage or lower background")
-            assert_true(data != base, "native charging animation did not change any pixels")
+            # 任意跳帧也不应改动数字或遗留上一帧的波形。
+            for row in range(1016, 1250):
+                start = (row * width + 1250) * 4
+                assert data[start:start + 2200] == base[start:start + 2200]
             if frame == 0:
-                if first is not None:
-                    assert_true(data == first, "partial animation retained stale pixels after a loop")
-                first = data
+                assert data == base, "partial animation retained stale pixels after a loop"
+            else:
+                assert data != base, "native charging animation did not change any pixels"
 
 print("offline charging detector and renderer tests passed")
