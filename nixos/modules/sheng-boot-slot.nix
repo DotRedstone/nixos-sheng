@@ -4,9 +4,10 @@
 # Scope: System
 # ---
 
-{ pkgs, ... }:
+{ config, pkgs, ... }:
 
 let
+  hasDisplayManager = config.services.displayManager.enable;
   markBootSuccessful = pkgs.writeShellScript "sheng-mark-boot-successful" ''
     set -eu
 
@@ -24,8 +25,9 @@ in
 
   systemd.services.sheng-mark-boot-successful = {
     description = "Mark the NixOS boot slot successful";
-    wantedBy = [ "graphical.target" ];
-    after = [ "multi-user.target" ];
+    wantedBy = [ (if hasDisplayManager then "graphical.target" else "multi-user.target") ];
+    after = [ (if hasDisplayManager then "multi-user.target" else "local-fs.target") ];
+    conflicts = [ "sheng-offline-charging.target" ];
     unitConfig.ConditionPathExists = [
       "/dev/disk/by-partlabel/boot_a"
       "/dev/disk/by-partlabel/boot_b"
