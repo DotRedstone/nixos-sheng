@@ -4,7 +4,6 @@
 
 #include "efi_min.h"
 #include "sheng_input.h"
-#include "sheng_ui_assets.h"
 
 /* [Color Helper (matches EFI_GRAPHICS_OUTPUT_BLT_PIXEL B,G,R,Reserved)] */
 typedef EFI_GRAPHICS_OUTPUT_BLT_PIXEL SHENG_COLOR;
@@ -18,20 +17,6 @@ static inline SHENG_COLOR sheng_rgb(UINT8 r, UINT8 g, UINT8 b)
     c.Reserved = 0;
     return c;
 }
-
-/* 深色主题的 Material 色彩角色。 */
-#define MD_SURFACE              sheng_rgb(0x19, 0x18, 0x22)
-#define MD_CONTAINER            sheng_rgb(0x33, 0x31, 0x40)
-#define MD_CONTAINER_HIGH       sheng_rgb(0x50, 0x4a, 0x61)
-#define MD_ON_SURFACE           sheng_rgb(0xf0, 0xec, 0xf4)
-#define MD_ON_VARIANT           sheng_rgb(0xc9, 0xc2, 0xd2)
-#define MD_PRIMARY              sheng_rgb(0xd9, 0xcb, 0xfc)
-#define MD_ON_PRIMARY           sheng_rgb(0x30, 0x26, 0x45)
-#define MD_TERTIARY             sheng_rgb(0x64, 0x57, 0x79)
-#define MD_ON_TERTIARY          sheng_rgb(0xff, 0xf3, 0xf0)
-#define MD_OUTLINE              sheng_rgb(0x77, 0x6f, 0x82)
-#define MD_ERROR_CONTAINER      sheng_rgb(0x61, 0x32, 0x2e)
-#define MD_ON_ERROR_CONTAINER   sheng_rgb(0xff, 0xdd, 0xd4)
 
 /* [Local Composition Surface (reusable dirty-region buffer)] */
 typedef struct {
@@ -75,6 +60,9 @@ VOID sheng_gfx_commit_region(SHENG_GFX *gfx, UINT32 dst_x, UINT32 dst_y);
 
 /* [Shape, Gradient & Halo Primitives] */
 VOID sheng_surf_fill_rect(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h, SHENG_COLOR color);
+VOID sheng_surf_round_rect_radii(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h,
+                                 INT32 tl, INT32 tr, INT32 br, INT32 bl, INT32 border_w,
+                                 SHENG_COLOR fill, SHENG_COLOR border);
 VOID sheng_surf_round_rect(
     SHENG_SURFACE *s,
     INT32 x,
@@ -128,18 +116,5 @@ VOID sheng_surf_alpha_mask_scaled(
     UINT32 src_h,
     SHENG_COLOR color,
     UINT8 opacity);
-
-/* [Anti-Aliased Inter Typography (pure integer 8-bit alpha blend)] */
-UINT32 sheng_font_measure(SHENG_FONT_ID font_id, const char *utf8, INT32 tracking);
-INT32 sheng_font_cap_y(SHENG_FONT_ID font_id, INT32 box_y, INT32 box_h);
-VOID sheng_surf_draw_inter(
-    SHENG_SURFACE *s,
-    INT32 x,
-    INT32 y,
-    const char *utf8,
-    SHENG_FONT_ID font_id,
-    INT32 tracking,
-    SHENG_COLOR fg,
-    INT32 max_width);
 
 #endif /* SHENG_GFX_H */

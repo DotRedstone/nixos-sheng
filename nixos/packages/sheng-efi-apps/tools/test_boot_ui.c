@@ -13,6 +13,9 @@ static UINT32 fixture_count = 9;
 static BOOLEAN partial_catalog, inherited_timeout;
 static EFI_STATUS entry_write_status, entry_clear_status, timeout_status;
 static BOOLEAN menu_suppressed;
+static UINT8 reset_modes;
+static BOOLEAN reject_mode;
+static EFI_RESET_TYPE last_reset;
 static unsigned loader_clears;
 static unsigned quiet_handoffs;
 static unsigned full_frames, blits, resets, ticks;
@@ -89,10 +92,16 @@ static void layout_checks(UINT32 w, UINT32 h)
             ui.gen_page = p;
             sheng_ui_build_cards(&ui, &cat);
             assert(ui.card_count && ui.card_count <= SHENG_UI_MAX_CARDS);
-            assert(ui.cards[ui.card_count-1].action == SHENG_CARD_BACK_TO_MAIN);
+            assert(ui.cards[ui.card_count-1].action == SHENG_CARD_BACK_TO_MAIN ||
+                   ui.cards[ui.card_count-1].action == SHENG_CARD_PREV_GEN_PAGE ||
+                   ui.cards[ui.card_count-1].action == SHENG_CARD_NEXT_GEN_PAGE);
             if (count) {
                 assert(ui.cards[0].action == SHENG_CARD_BOOT_VERSION);
-                assert(ui.cards[0].entry_idx == (INT32)(p*ui.per_page));
+                assert(ui.cards[0].entry_idx == cat.default_nixos_idx);
+                for (UINT32 j = 1; j < ui.card_count && ui.cards[j].action == SHENG_CARD_BOOT_VERSION; j++) {
+                    INT32 index = (INT32)(4*p+j-1);
+                    assert(ui.cards[j].entry_idx == index+(index >= cat.default_nixos_idx));
+                }
             }
             for (UINT32 i = 0; i < ui.card_count; i++) {
                 SHENG_RECT r = ui.card_rects[i];
@@ -121,10 +130,10 @@ static void multiboot_layout_checks(UINT32 w, UINT32 h)
     sheng_ui_compute_layout(&ui, w, h);
     sheng_ui_set_systems(&ui, &cat, &additional);
     sheng_ui_build_cards(&ui, &cat);
-    assert(ui.curved_home && ui.card_count == 3);
+    assert(ui.system_count == 2 && ui.card_count == 6);
     assert(ui.cards[0].action == SHENG_CARD_BOOT_LINUX_ENTRY);
     assert(ui.cards[1].action == SHENG_CARD_BOOT_ANDROID_A);
-    assert(ui.cards[2].action == SHENG_CARD_OPEN_TOOLS);
+    assert(ui.cards[2].action == SHENG_CARD_OPEN_CONFIRM);
 
     assert(sheng_bls_parse_entry_buf(&entries[1], "debian-12.conf", debian, strlen(debian)));
     for (UINT32 i = 2; i < additional.capacity; i++) {
@@ -136,7 +145,7 @@ static void multiboot_layout_checks(UINT32 w, UINT32 h)
     additional.count = additional.capacity;
     sample_catalog(&cat, 2);
     sheng_ui_set_systems(&ui, &cat, &additional);
-    assert(!ui.curved_home && ui.system_count == 8 && ui.system_pages > 1);
+    assert(ui.system_count == 8 && ui.system_pages > 1);
     assert(ui.boot_systems[1].count == 2);
     for (UINT32 page = 0; page < ui.system_pages; page++) {
         ui.system_page = page;
@@ -149,16 +158,41 @@ static void multiboot_layout_checks(UINT32 w, UINT32 h)
     ui.view = SHENG_VIEW_GENERATIONS;
     ui.versions_system = 1;
     sheng_ui_build_cards(&ui, &cat);
-    assert(ui.gen_total_pages == 1 && ui.cards[1].action == SHENG_CARD_SELECT_ENTRY);
-    assert(ui.cards[2].action == SHENG_CARD_SELECT_ENTRY);
-    assert(ui.cards[3].action == SHENG_CARD_BACK_TO_MAIN);
+    assert(ui.gen_total_pages == 1 && ui.cards[1].action == SHENG_CARD_BOOT_VERSION);
+    assert(ui.cards[2].action == SHENG_CARD_BACK_TO_MAIN);
 
     sample_catalog(&cat, 0);
     cat.android_a_configured = FALSE;
     sheng_ui_set_systems(&ui, &cat, NULL);
     ui.view = SHENG_VIEW_MAIN;
     sheng_ui_build_cards(&ui, &cat);
-    assert(ui.system_count == 0 && ui.card_count == 1 && ui.cards[0].action == SHENG_CARD_OPEN_TOOLS);
+    assert(ui.system_count == 0 && ui.card_count == 4 && ui.cards[0].action == SHENG_CARD_OPEN_CONFIRM);
+}
+
+/* 每个系统恰好出现一次，翻页箭头只在可用时参与焦点遍历。 */
+static void balanced_pages(void)
+{
+    SHENG_UI_STATE ui = {0};
+    SHENG_BLS_CATALOG cat;
+    sheng_bls_catalog_init(&cat);
+    sheng_ui_compute_layout(&ui, 3048, 2032);
+    for (UINT32 n = 1; n <= SHENG_BLS_MAX_ENTRIES+3; n++) {
+        ui.system_count = n;
+        ui.system_pages = n <= 6 ? 1 : (n+4)/5;
+        UINT32 seen = 0;
+        for (UINT32 page = 0; page < ui.system_pages; page++) {
+            ui.system_page = page;
+            sheng_ui_build_cards(&ui,&cat);
+            UINT32 size = n/ui.system_pages + (page < n%ui.system_pages);
+            assert(ui.card_count == size+4+(page>0)+(page+1<ui.system_pages));
+            assert(ui.card_count <= SHENG_UI_MAX_CARDS);
+            for (UINT32 i = 0; i < size; i++) {
+                assert(ui.cards[i].entry_idx == (INT32)seen);
+                seen++;
+            }
+        }
+        assert(seen == n);
+    }
 }
 
 static EFI_STATUS blt(EFI_GRAPHICS_OUTPUT_PROTOCOL *g, SHENG_COLOR *px, UINT32 op,
@@ -225,7 +259,13 @@ static EFI_STATUS start(EFI_HANDLE h, UINTN *size, CHAR16 **data)
 
 static EFI_STATUS get_var(CHAR16 *name, const EFI_GUID *guid, UINT32 *attr, UINTN *n, VOID *data)
 {
-    (void)guid; (void)attr; (void)n; (void)data;
+    if (name[0] == 'S' && reset_modes) {
+        assert(!memcmp(name,L"ShengResetModes",sizeof(L"ShengResetModes")));
+        assert(!memcmp(guid,&SHENG_VENDOR_GUID,sizeof(*guid)) && *n == 1);
+        *attr = EFI_VARIABLE_BOOTSERVICE_ACCESS;
+        *(UINT8 *)data = reset_modes;
+        return EFI_SUCCESS;
+    }
     if (inherited_timeout && name[0] == 'L' && name[6] == 'C')
         return EFI_BUFFER_TOO_SMALL;
     return EFI_NOT_FOUND;
@@ -233,7 +273,6 @@ static EFI_STATUS get_var(CHAR16 *name, const EFI_GUID *guid, UINT32 *attr, UINT
 
 static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN n, const void *data)
 {
-    (void)guid; (void)attr;
     if (name[0] == 'L' && name[6] == 'C') {
         assert(!inherited_timeout);
         if (EFI_ERROR(timeout_status)) { assert(n); return timeout_status; }
@@ -258,6 +297,10 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
         }
         last_target[i] = '\0';
     } else {
+        assert(!memcmp(name,L"ShengOneShotTarget",sizeof(L"ShengOneShotTarget")));
+        assert(!memcmp(guid,&SHENG_VENDOR_GUID,sizeof(*guid)));
+        assert(attr == EFI_VARIABLE_BOOTSERVICE_ACCESS);
+        if (reject_mode && n == 8) return EFI_WRITE_PROTECTED;
         assert(n < sizeof(last_target));
         memcpy(last_target, data, n);
         last_target[n] = '\0';
@@ -268,12 +311,12 @@ static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN
 static void reset(EFI_RESET_TYPE type, EFI_STATUS status, UINTN n, void *data)
 {
     (void)status; (void)n; (void)data;
-    assert(type == EfiResetCold);
+    last_reset = type;
     resets++;
 }
 
 typedef enum { INITIAL, TICK, FRAME, DOWN, UP, CONFIRM, BACK, PRESS, DRAG, LIFT,
-               PRESSED, FOCUS, PAGE, ENTRY, DELEGATED, DEFAULT_SENT, ENTRY_SENT, NO_HANDOFF, END } TEST_EVENT;
+               PRESSED, FOCUS, PAGE, ERROR_SHOWN, DELEGATED, DEFAULT_SENT, ENTRY_SENT, NO_HANDOFF, END } TEST_EVENT;
 typedef struct {
     TEST_EVENT event;
     SHENG_UI_VIEW view;
@@ -284,7 +327,7 @@ static UINT32 step;
 #define BY_ACTION 100
 #define MAIN SHENG_VIEW_MAIN
 #define GEN SHENG_VIEW_GENERATIONS
-#define TOOLS SHENG_VIEW_TOOLS
+#define ASK SHENG_VIEW_CONFIRM
 
 /* 负索引为空白。每个断言读取真实 efi_main 处理完上一个事件后的状态。 */
 static const STEP touch_flow[] = {
@@ -292,29 +335,28 @@ static const STEP touch_flow[] = {
     {PRESS,MAIN,0}, {PRESSED,MAIN,0}, {FRAME,MAIN,0}, {FRAME,MAIN,1}, {FRAME,MAIN,2},
     {DRAG,MAIN,1}, {PRESSED,MAIN,-1}, {LIFT,MAIN,1},
     {NO_HANDOFF,MAIN,0}, {PRESS,MAIN,0}, {LIFT,MAIN,-1}, {NO_HANDOFF,MAIN,0},
-    {PRESS,MAIN,0}, {LIFT,MAIN,0}, {DEFAULT_SENT,MAIN,0},
-    {PRESS,MAIN,2}, {LIFT,MAIN,2}, {ENTRY,GEN,6},
-    {PRESS,GEN,3}, {PRESSED,GEN,3}, {LIFT,GEN,3}, {ENTRY,GEN,7},
-    {PRESS,GEN,0}, {LIFT,GEN,0}, {ENTRY_SENT,GEN,0},
-    {PRESS,GEN,5}, {LIFT,GEN,5}, {ENTRY,GEN,0},
-    {PRESS,GEN,7}, {LIFT,GEN,7}, {PRESS,MAIN,3}, {LIFT,MAIN,3},
-    {PRESS,TOOLS,0}, {LIFT,TOOLS,0}, {PRESS,TOOLS,1}, {LIFT,TOOLS,1},
+    {PRESS,MAIN,0}, {LIFT,MAIN,0}, {PAGE,GEN,0},
+    {PRESS,GEN,0}, {LIFT,GEN,0}, {DEFAULT_SENT,GEN,0},
+    {PRESS,GEN,6}, {LIFT,GEN,6}, {PAGE,GEN,1},
+    {PRESS,GEN,3}, {PRESSED,GEN,3}, {LIFT,GEN,3}, {ENTRY_SENT,GEN,0},
+    {PRESS,GEN,5}, {LIFT,GEN,5}, {PRESS,MAIN,4}, {LIFT,MAIN,4},
+    {PRESS,ASK,1}, {LIFT,ASK,1}, {ERROR_SHOWN,ASK,0}, {PRESS,ASK,0}, {LIFT,ASK,0},
     {PRESS,MAIN,1}, {PRESSED,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
 };
 static const STEP keys_flow[] = {
     {INITIAL,MAIN,0}, {DOWN,MAIN,0}, {FOCUS,MAIN,1}, {PRESS,MAIN,2}, {PRESSED,MAIN,2},
     {FOCUS,MAIN,1}, {DRAG,MAIN,-1}, {LIFT,MAIN,-1}, {FOCUS,MAIN,1},
     {PRESS,MAIN,0}, {DOWN,MAIN,1}, {PRESSED,MAIN,-1}, {LIFT,MAIN,0}, {NO_HANDOFF,MAIN,0},
-    {CONFIRM,MAIN,2}, {DOWN,GEN,0}, {CONFIRM,GEN,1}, {ENTRY,GEN,5}, {FOCUS,GEN,0},
-    {BACK,GEN,0}, {DOWN,MAIN,2}, {CONFIRM,MAIN,3}, {BACK,TOOLS,0},
-    {CONFIRM,MAIN,3}, {CONFIRM,TOOLS,0}, {BACK,TOOLS,0},
+    {CONFIRM,MAIN,2}, {FOCUS,ASK,0}, {CONFIRM,ASK,0}, {FOCUS,MAIN,2},
+    {DOWN,MAIN,2}, {CONFIRM,MAIN,3}, {BACK,ASK,0}, {FOCUS,MAIN,3},
+    {DOWN,MAIN,3}, {DOWN,MAIN,4}, {CONFIRM,MAIN,5}, {FOCUS,ASK,0},
+    {DOWN,ASK,0}, {CONFIRM,ASK,1}, {FOCUS,ASK,0}, {BACK,ASK,0},
     {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
 };
 static const STEP timeout_flow[] = {
     {INITIAL,MAIN,0}, {TICK,MAIN,3}, {PRESS,MAIN,-1}, {LIFT,MAIN,-1}, {TICK,MAIN,2},
-    {TICK,MAIN,1}, {DEFAULT_SENT,MAIN,0}, {UP,MAIN,0}, {CONFIRM,MAIN,3},
-    {CONFIRM,TOOLS,0}, {BACK,TOOLS,0},
-    {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
+    {TICK,MAIN,1}, {DEFAULT_SENT,MAIN,0}, {UP,MAIN,0}, {CONFIRM,MAIN,5},
+    {CONFIRM,ASK,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
 };
 
 SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wait, SHENG_INPUT_EVENT *ev)
@@ -323,8 +365,7 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
     for (;;) {
         STEP s = script[step++];
         assert(s.view == menu->view);
-        BOOLEAN animating = menu->view == MAIN && menu->curved_home && menu->pressed_card >= 0 &&
-                            menu->pressed_card < 2 && menu->press_frame < SHENG_UI_TOUCH_LAST_FRAME;
+        BOOLEAN animating = menu->pressed_card >= 0 && menu->press_frame < SHENG_UI_TOUCH_LAST_FRAME;
         assert(wait == (animating ? 24U : menu->countdown_active ? 1000U : 250U));
         if (s.index >= BY_ACTION) {
             SHENG_CARD_ACTION wanted = (SHENG_CARD_ACTION)(s.index-BY_ACTION);
@@ -341,10 +382,10 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
             for (UINT32 i = 0; i < menu->card_count; i++) {
                 prev += menu->cards[i].action == SHENG_CARD_PREV_GEN_PAGE;
                 next += menu->cards[i].action == SHENG_CARD_NEXT_GEN_PAGE;
-                rows += menu->cards[i].action == SHENG_CARD_SELECT_ENTRY;
+                rows += menu->cards[i].action == SHENG_CARD_BOOT_VERSION;
             }
-            UINT32 rest = fixture_count-menu->gen_page*menu->per_page;
-            assert(rows == (rest < menu->per_page ? rest : menu->per_page));
+            UINT32 rest = fixture_count-1-menu->gen_page*SHENG_UI_GEN_PER_PAGE;
+            assert(rows == 1+(rest < 4 ? rest : 4));
             assert(prev == (menu->gen_page > 0) && next == (menu->gen_page+1 < menu->gen_total_pages));
             continue;
         }
@@ -364,7 +405,7 @@ SHENG_WAIT_RESULT __wrap_sheng_input_wait_ex(SHENG_INPUT_CONTEXT *ctx, UINT64 wa
             return SHENG_WAIT_TIMEOUT;
         case FOCUS: assert(menu->keyboard_focus && menu->selected == (UINT32)s.index); continue;
         case PRESSED: assert(menu->pressed_card == s.index); continue;
-        case ENTRY: assert(menu->gen_entry == (UINT32)s.index); continue;
+        case ERROR_SHOWN: assert(menu->status_is_error && menu->status_msg[0] && (resets || !last_target[0])); continue;
         case NO_HANDOFF: assert(!last_target[0] && full_frames == 1); continue;
         case DELEGATED: assert(loader_clears >= (unsigned)s.index && !last_target[0]);
             assert(quiet_handoffs && !menu_suppressed); continue;
@@ -413,7 +454,7 @@ static void exercise(const STEP *steps, const char *target, unsigned expected_re
     assert(script[step].event == END && !strcmp(last_target, target) && resets == expected_resets);
 }
 
-/* 同一真实事件循环覆盖首尾页、端点键盘焦点、返回后的页内选择。 */
+/* 覆盖首尾页、端点焦点和返回后的导航。 */
 static void pagination(UINT32 count)
 {
     STEP steps[200];
@@ -422,19 +463,10 @@ static void pagination(UINT32 count)
     const int prev = BY_ACTION+SHENG_CARD_PREV_GEN_PAGE;
     const int next = BY_ACTION+SHENG_CARD_NEXT_GEN_PAGE;
     const int back = BY_ACTION+SHENG_CARD_BACK_TO_MAIN;
-    const UINT32 pages = (count+4)/5;
-    steps[n++] = (STEP){PRESS,MAIN,2};
-    steps[n++] = (STEP){LIFT,MAIN,2};
-    if (count > 6) {
-        steps[n++] = (STEP){PAGE,GEN,1};
-        steps[n++] = (STEP){ENTRY,GEN,6};
-        steps[n++] = (STEP){PRESS,GEN,prev};
-        steps[n++] = (STEP){LIFT,GEN,prev};
-    }
+    const UINT32 pages = (count+2)/4;
+    steps[n++] = (STEP){PRESS,MAIN,0};
+    steps[n++] = (STEP){LIFT,MAIN,0};
     steps[n++] = (STEP){PAGE,GEN,0};
-    int row = count > 1 ? 2 : 1;
-    steps[n++] = (STEP){PRESS,GEN,row};
-    steps[n++] = (STEP){LIFT,GEN,row};
     for (UINT32 p = 1; p < pages; p++) {
         steps[n++] = (STEP){PRESS,GEN,next};
         steps[n++] = (STEP){LIFT,GEN,next};
@@ -444,13 +476,11 @@ static void pagination(UINT32 count)
         steps[n++] = (STEP){CONFIRM,GEN,prev};
         steps[n++] = (STEP){PAGE,GEN,(int)p-1};
     }
-    steps[n++] = (STEP){ENTRY,GEN,row-1};
     steps[n++] = (STEP){PRESS,GEN,back};
     steps[n++] = (STEP){LIFT,GEN,back};
-    steps[n++] = (STEP){PRESS,MAIN,2};
-    steps[n++] = (STEP){LIFT,MAIN,2};
+    steps[n++] = (STEP){PRESS,MAIN,0};
+    steps[n++] = (STEP){LIFT,MAIN,0};
     steps[n++] = (STEP){PAGE,GEN,0};
-    steps[n++] = (STEP){ENTRY,GEN,row-1};
     steps[n++] = (STEP){BACK,GEN,0};
     steps[n++] = (STEP){PRESS,MAIN,1};
     steps[n++] = (STEP){LIFT,MAIN,1};
@@ -553,21 +583,34 @@ int main(void)
         layout_checks(sizes[i][0],sizes[i][1]);
         multiboot_layout_checks(sizes[i][0],sizes[i][1]);
     }
-    SHENG_UI_STATE ui = {0};
-    SHENG_BLS_CATALOG cat;
-    sample_catalog(&cat, 0);
-    sheng_ui_compute_layout(&ui, 3048, 2032);
-    ui.view = TOOLS;
-    ui.nested_mode = TRUE;
-    sheng_ui_build_cards(&ui, &cat);
-    assert(ui.card_count == 2 && ui.cards[0].action == SHENG_CARD_REBOOT);
+    balanced_pages();
     blank_deadline();
     exercise(touch_flow, "android-a", 1);
+    assert(last_reset == EfiResetCold);
     exercise(keys_flow, "android-a", 1);
-    exercise(timeout_flow, "android-a", 1);
+    assert(last_reset == EfiResetShutdown);
+    exercise(timeout_flow, "android-a", 0);
+    for (int i = 0; i < 2; i++) {
+        const STEP unavailable[] = {
+            {PRESS,MAIN,2+i}, {LIFT,MAIN,2+i}, {PRESS,ASK,1}, {LIFT,ASK,1},
+            {ERROR_SHOWN,ASK,0}, {BACK,ASK,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
+        };
+        const STEP handoff[] = {
+            {PRESS,MAIN,2+i}, {LIFT,MAIN,2+i}, {PRESS,ASK,1}, {LIFT,ASK,1}, {END,ASK,0}
+        };
+        reset_modes = 1U << (1-i);
+        exercise(unavailable, "android-a", 0);
+        reset_modes = 1U << i;
+        exercise(handoff, i ? "recovery" : "fastboot", 0);
+        reject_mode = TRUE;
+        exercise(unavailable, "android-a", 0);
+        reject_mode = FALSE;
+        reset_modes = 0;
+    }
     const UINT32 counts[] = {1,5,6,9,48};
     for (UINT32 i = 0; i < sizeof(counts)/sizeof(counts[0]); i++)
         if (counts[i] > 1) pagination(counts[i]);
+    fixture_count = 1;
     const STEP rejected[] = {
         {PRESS,MAIN,0}, {LIFT,MAIN,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
     };
@@ -594,7 +637,7 @@ int main(void)
         {TICK,MAIN,3}, {TICK,MAIN,2}, {TICK,MAIN,1}, {DELEGATED,MAIN,2},
         {PRESS,MAIN,0}, {LIFT,MAIN,0}, {DELEGATED,MAIN,4},
         {PRESS,MAIN,3}, {LIFT,MAIN,3},
-        {BACK,TOOLS,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
+        {BACK,ASK,0}, {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
     };
     exercise(fallback, "android-a", 0);
     puts("Passed boot menu input, handoff selection, paging and hit geometry checks");

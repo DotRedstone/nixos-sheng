@@ -726,6 +726,9 @@ def main():
         case("failed clear skips UI", UNIXNU, ["LEGACY"], entry=True, clear="false", remaining=UNIXNU)
         case("EFI stages exact UniXNU request", None, ["RESET"], target="unixnu", remaining=UNIXNU)
         case("UTF-16 EFI request", b"", ["RESET"], target="unixnu".encode("utf-16le"), remaining=UNIXNU)
+        for mode in ("fastboot", "recovery"):
+            case("no unverified reset " + mode, b"", [], target=mode)
+            case("reject runtime " + mode, b"", [], target=mode, attrs="-bs -rt")
         case("reject runtime request", b"", [], target="unixnu", attrs="-bs -rt")
         case("reject invalid EFI suffix", b"", [], target=b"unixnu\0extra")
         case("preboot releases ACM before booti", UNIXNU, ["RELEASE", "BOOTI", "RETURN"])

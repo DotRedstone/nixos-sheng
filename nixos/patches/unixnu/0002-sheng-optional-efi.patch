@@ -1,48 +1,25 @@
---- a/tools/preview_boot_ui.c
-+++ b/tools/preview_boot_ui.c
-@@ -219,6 +219,9 @@
-     ui.countdown_secs = 3U;
-     ui.nested_mode = FALSE;
-     cat.android_a_configured = TRUE;
-+    cat.unixnu_present = !strcmp(scenario, "--unixnu");
-+    cat.unixnu_ready = cat.unixnu_present;
-+    UINT32 focus = cat.unixnu_present ? 2U : 1U;
-     sheng_ui_set_systems(&ui, &cat, &show_debian);
-     sheng_ui_build_cards(&ui, &cat);
-     sheng_ui_draw_full(&gfx, &ui);
-@@ -249,25 +252,25 @@
-     /* 用事件循环的局部路径分别复现倒计时、实体键焦点和触屏按压。 */
-     ui.countdown_active = FALSE;
-     sheng_ui_draw_timer(&gfx, &ui);
--    ui.selected = 1;
-+    ui.selected = focus;
-     ui.keyboard_focus = TRUE;
--    sheng_ui_draw_focus(&gfx, &ui, 1);
-+    sheng_ui_draw_focus(&gfx, &ui, focus);
-     rc |= write_ppm(android_ppm, &hfb);
-     rc |= compare_full(&hfb, &gfx, &ui);
+--- a/include/sheng_bls.h
++++ b/include/sheng_bls.h
+@@ -33,6 +33,8 @@
+     INT32           default_nixos_idx; /* -1 时由 systemd-boot 自行选择。 */
+     BOOLEAN         esp_ok;
+     BOOLEAN         android_a_configured;
++    BOOLEAN         unixnu_present;
++    BOOLEAN         unixnu_ready;
+     BOOLEAN         default_conflict; /* 默认模式还匹配到不可交接或损坏的条目。 */
+     UINT32          nixos_total;       /* 大于 nixos_count 表示只保留了目录样本。 */
+     UINT32          other_total;
+--- a/include/sheng_ui.h
++++ b/include/sheng_ui.h
+@@ -14,7 +14,7 @@
+ } SHENG_UI_VIEW;
 
-     ui.keyboard_focus = FALSE;
--    sheng_ui_draw_focus(&gfx, &ui, 1);
--    ui.pressed_card = 1;
--    SHENG_RECT touch = ui.card_rects[1];
-+    sheng_ui_draw_focus(&gfx, &ui, focus);
-+    ui.pressed_card = (INT32)focus;
-+    SHENG_RECT touch = ui.card_rects[focus];
-     ui.press_x = touch.x+touch.w/2;
-     ui.press_y = touch.y+touch.h/2;
-     for (ui.press_frame = 0; ui.press_frame <= SHENG_UI_TOUCH_LAST_FRAME; ui.press_frame++) {
--        sheng_ui_draw_touch(&gfx, &ui, 1);
-+        sheng_ui_draw_touch(&gfx, &ui, focus);
-         rc |= compare_full(&hfb, &gfx, &ui);
-     }
-     if (argc > 7) rc |= write_ppm(argv[7], &hfb);
-     ui.pressed_card = -1;
--    sheng_ui_draw_touch(&gfx, &ui, 1);
-+    sheng_ui_draw_touch(&gfx, &ui, focus);
-     rc |= compare_full(&hfb, &gfx, &ui);
-
-     /* 3. Generations subpage: Generation 41 selected, Generation 42 marked as the default. */
+ typedef enum {
+-    SHENG_CARD_BOOT_DEFAULT_NIXOS, SHENG_CARD_BOOT_ANDROID_A,
++    SHENG_CARD_BOOT_DEFAULT_NIXOS, SHENG_CARD_BOOT_ANDROID_A, SHENG_CARD_BOOT_UNIXNU,
+     SHENG_CARD_OPEN_VERSIONS, SHENG_CARD_OPEN_CONFIRM, SHENG_CARD_CONFIRM,
+     SHENG_CARD_BOOT_VERSION, SHENG_CARD_PREV_GEN_PAGE, SHENG_CARD_NEXT_GEN_PAGE,
+     SHENG_CARD_BACK_TO_MAIN, SHENG_CARD_BOOT_LINUX_ENTRY,
 --- a/src/sheng_bls.c
 +++ b/src/sheng_bls.c
 @@ -250,6 +250,8 @@
@@ -84,75 +61,30 @@
      }
 
      status = root->Open(root, &loader_dir, (CHAR16 *)L"loader", EFI_FILE_MODE_READ, 0);
---- a/include/sheng_bls.h
-+++ b/include/sheng_bls.h
-@@ -33,6 +33,8 @@
-     INT32           default_nixos_idx; /* -1 时由 systemd-boot 自行选择。 */
-     BOOLEAN         esp_ok;
-     BOOLEAN         android_a_configured;
-+    BOOLEAN         unixnu_present;
-+    BOOLEAN         unixnu_ready;
-     BOOLEAN         default_conflict; /* 默认模式还匹配到不可交接或损坏的条目。 */
-     UINT32          nixos_total;       /* 大于 nixos_count 表示只保留了目录样本。 */
-     UINT32          other_total;
 --- a/src/sheng_boot_ui.c
 +++ b/src/sheng_boot_ui.c
-@@ -10,8 +10,8 @@
-  * - Supports both 3-button navigation (Vol+/Vol-/Power) and EFI_ABSOLUTE_POINTER_PROTOCOL
-  *   touchscreen tap hit-testing.
-  * - Boots NixOS generations via non-persistent LoaderEntryOneShot + LoadImage/StartImage
-- *   of /EFI/BOOT/BOOTAA64.EFI; hands off Android A via Phase 1 0010
-- *   ShengOneShotTarget (with nested /SHENG/NEXT.ENV + EfiResetCold fallback).
-+ *   of /EFI/BOOT/BOOTAA64.EFI. Android A and the optional UniXNU probe return via
-+ *   ShengOneShotTarget. Only Android A supports nested /SHENG/NEXT.ENV fallback.
-  */
- #include "efi_min.h"
- #include "sheng_input.h"
-@@ -645,7 +645,7 @@
-     return status;
- }
-
--/* [Handoff 2: Phase 1 0010 U-Boot OneShotTarget ("android-a")] */
-+/* 一级入口通过易失变量交还 U-Boot，由 preboot 跨复位接管。 */
- static EFI_STATUS handoff_uboot_oneshot(
-     EFI_SYSTEM_TABLE *st,
-     EFI_HANDLE image_handle,
-@@ -857,6 +857,16 @@
+@@ -862,6 +862,18 @@
+         launch_linux(st, image_handle, self_image, gfx, ui, system, entry);
          return FALSE;
      }
-
++
 +    case SHENG_CARD_BOOT_UNIXNU:
-+        if (!ui->nested_mode && cat->unixnu_present && cat->unixnu_ready &&
-+            !EFI_ERROR(handoff_uboot_oneshot(st, image_handle, "unixnu", 6U, gfx->surface.pixels))) {
-+            *exit_status = EFI_SUCCESS;
-+            return TRUE;
++        if (!ui->nested_mode && cat->unixnu_present && cat->unixnu_ready) {
++            sheng_ui_draw_launch(gfx, ui, &ui->boot_systems[card->entry_idx], -1);
++            if (!EFI_ERROR(handoff_uboot_oneshot(st, image_handle, "unixnu", 6U, gfx->surface.pixels))) {
++                *exit_status = EFI_SUCCESS;
++                return TRUE;
++            }
 +        }
 +        set_status_msg(ui, cat->unixnu_ready ? "UniXNU handoff failed" : "Check UniXNU image and digest", TRUE);
-+        sheng_ui_draw_footer(gfx, ui);
++        sheng_ui_draw_full(gfx, ui);
 +        return FALSE;
-+
-     case SHENG_CARD_BOOT_ANDROID_A:
-         set_status_msg(ui, "Handing off to Android A...", FALSE);
-         sheng_ui_draw_footer(gfx, ui);
-@@ -1068,6 +1078,7 @@
-     /* 5. Compute responsive layout and allocate single local-Blt scratch surface. */
-     memset(&ui, 0, sizeof(ui));
-     sheng_ui_compute_layout(&ui, screen_w, screen_h);
-+    ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
-     sheng_ui_set_systems(&ui, &catalog, &discovery);
-     ui.view = SHENG_VIEW_MAIN;
-     ui.gen_page = 0;
-@@ -1076,7 +1087,6 @@
-     ui.countdown_secs = catalog.timeout_secs;
-     input.accept_event = menu_event;
-     input.accept_context = &ui;
--    ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
-     sheng_ui_build_cards(&ui, &catalog);
 
-     scratch_pixels = sheng_ui_required_scratch_pixels(&ui);
+     case SHENG_CARD_BOOT_ANDROID_A:
+         sheng_ui_draw_launch(gfx, ui, &ui->boot_systems[card->entry_idx], -1);
 --- a/src/sheng_ui.c
 +++ b/src/sheng_ui.c
-@@ -73,6 +73,16 @@
+@@ -106,6 +106,16 @@
          ui->boot_systems[ui->system_count++] = (SHENG_UI_SYSTEM){
              "NixOS", SHENG_CARD_BOOT_DEFAULT_NIXOS, cat->nixos_entries,
              cat->nixos_count, cat->default_nixos_idx};
@@ -163,13 +95,13 @@
 +        if (cat->android_a_configured)
 +            ui->boot_systems[ui->system_count++] = android;
 +        ui->boot_systems[ui->system_count++] =
-+            (SHENG_UI_SYSTEM){cat->unixnu_ready ? "UniXNU" : "UniXNU (unavailable)",
++            (SHENG_UI_SYSTEM){cat->unixnu_ready ? "macOS" : "macOS (unavailable)",
 +                              SHENG_CARD_BOOT_UNIXNU, NULL, 0, -1};
 +    }
      if (discovery) {
          for (UINT32 i = 0; i < discovery->count;) {
              const SHENG_BLS_ENTRY *first = &discovery->entries[i++];
-@@ -90,9 +100,8 @@
+@@ -123,9 +133,8 @@
                      first->title, SHENG_CARD_BOOT_LINUX_ENTRY, first, i-start, preferred};
          }
      }
@@ -178,29 +110,22 @@
 -            (SHENG_UI_SYSTEM){"Android", SHENG_CARD_BOOT_ANDROID_A, NULL, 0, -1};
 +    if (!unixnu && cat->android_a_configured)
 +        ui->boot_systems[ui->system_count++] = android;
-     ui->curved_home = ui->system_count == 2;
-     ui->system_pages = (ui->system_count+ui->per_page-1)/ui->per_page;
+     ui->system_pages = ui->system_count <= 6 ? 1 : (ui->system_count+4)/5;
  }
---- a/include/sheng_ui.h
-+++ b/include/sheng_ui.h
-@@ -16,7 +16,7 @@
- } SHENG_UI_VIEW;
 
- typedef enum {
--    SHENG_CARD_BOOT_DEFAULT_NIXOS, SHENG_CARD_BOOT_ANDROID_A,
-+    SHENG_CARD_BOOT_DEFAULT_NIXOS, SHENG_CARD_BOOT_ANDROID_A, SHENG_CARD_BOOT_UNIXNU,
-     SHENG_CARD_OPEN_VERSIONS, SHENG_CARD_OPEN_TOOLS,
-     SHENG_CARD_REBOOT, SHENG_CARD_BOOT_VERSION,
-     SHENG_CARD_SELECT_ENTRY, SHENG_CARD_PREV_GEN_PAGE, SHENG_CARD_NEXT_GEN_PAGE, SHENG_CARD_BACK_TO_MAIN,
-@@ -42,7 +42,7 @@
-     BOOLEAN narrow;
-     UINT32 per_page;
-
--    SHENG_UI_SYSTEM boot_systems[SHENG_BLS_MAX_ENTRIES+2];
-+    SHENG_UI_SYSTEM boot_systems[SHENG_BLS_MAX_ENTRIES+3];
-     UINT32 system_count, system_page, system_pages;
-     BOOLEAN curved_home, timer_on_curve;
-     UINT32 versions_system, home_focus;
+--- a/tools/preview_boot_ui.c
++++ b/tools/preview_boot_ui.c
+@@ -228,7 +228,9 @@
+     ui.countdown_secs = 3U;
+     ui.nested_mode = FALSE;
+     cat.android_a_configured = TRUE;
+-    UINT32 focus = 1;
++    cat.unixnu_present = !strcmp(scenario, "--unixnu");
++    cat.unixnu_ready = cat.unixnu_present;
++    UINT32 focus = cat.unixnu_present ? 2U : 1U;
+     sheng_ui_set_systems(&ui, &cat, &show_debian);
+     /* 设计验收使用固定顺序，与 ESP 枚举及持久化默认项无关。 */
+     const char *names[] = {"Debian", "Ubuntu", "Arch Linux", "SteamOS", "Fedora", "openSUSE",
 --- a/tools/test_bls_catalog.c
 +++ b/tools/test_bls_catalog.c
 @@ -20,6 +20,10 @@
@@ -272,9 +197,9 @@
  static EFI_STATUS entry_write_status, entry_clear_status, timeout_status;
 +static BOOLEAN probe_present, reject_probe, incomplete_probe;
  static BOOLEAN menu_suppressed;
- static unsigned loader_clears;
- static unsigned quiet_handoffs;
-@@ -48,6 +49,8 @@
+ static UINT8 reset_modes;
+ static BOOLEAN reject_mode;
+@@ -51,6 +52,8 @@
  {
      (void)bs; (void)device; (void)discovery;
      sample_catalog(cat, fixture_count);
@@ -283,9 +208,9 @@
      if (partial_catalog) {
          cat->nixos_total = 113;
          cat->nixos_entries[cat->default_nixos_idx].is_default = FALSE;
-@@ -138,6 +141,18 @@
+@@ -147,6 +150,19 @@
      sheng_ui_set_systems(&ui, &cat, &additional);
-     assert(!ui.curved_home && ui.system_count == 8 && ui.system_pages > 1);
+     assert(ui.system_count == 8 && ui.system_pages > 1);
      assert(ui.boot_systems[1].count == 2);
 +    cat.unixnu_present = TRUE;
 +    sheng_ui_set_systems(&ui, &cat, &additional);
@@ -293,42 +218,28 @@
 +    assert(ui.boot_systems[0].action == SHENG_CARD_BOOT_DEFAULT_NIXOS);
 +    assert(ui.boot_systems[1].action == SHENG_CARD_BOOT_ANDROID_A);
 +    assert(ui.boot_systems[2].action == SHENG_CARD_BOOT_UNIXNU);
++    assert(!strcmp(ui.boot_systems[2].name, "macOS (unavailable)"));
 +    ui.nested_mode = TRUE;
 +    sheng_ui_set_systems(&ui, &cat, NULL);
-+    assert(ui.curved_home && ui.system_count == 2);
++    assert(ui.system_count == 2);
 +    ui.nested_mode = FALSE;
 +    cat.unixnu_present = FALSE;
 +    sheng_ui_set_systems(&ui, &cat, &additional);
      for (UINT32 page = 0; page < ui.system_pages; page++) {
          ui.system_page = page;
          sheng_ui_build_cards(&ui, &cat);
-@@ -233,7 +248,6 @@
-
- static EFI_STATUS set_var(CHAR16 *name, const EFI_GUID *guid, UINT32 attr, UINTN n, const void *data)
- {
--    (void)guid; (void)attr;
-     if (name[0] == 'L' && name[6] == 'C') {
-         assert(!inherited_timeout);
-         if (EFI_ERROR(timeout_status)) { assert(n); return timeout_status; }
-@@ -258,6 +272,14 @@
-         }
-         last_target[i] = '\0';
-     } else {
-+        assert(!memcmp(name, L"ShengOneShotTarget", sizeof(L"ShengOneShotTarget")));
-+        assert(!memcmp(guid, &SHENG_VENDOR_GUID, sizeof(*guid)));
-+        assert(attr == EFI_VARIABLE_BOOTSERVICE_ACCESS);
-+        if (n == 6 && !memcmp(data, "unixnu", 6)) {
-+            if (reject_probe) return EFI_WRITE_PROTECTED;
-+        } else {
-+            assert(n == 9 && !memcmp(data, "android-a", 9));
-+        }
+@@ -301,6 +317,7 @@
+         assert(!memcmp(guid,&SHENG_VENDOR_GUID,sizeof(*guid)));
+         assert(attr == EFI_VARIABLE_BOOTSERVICE_ACCESS);
+         if (reject_mode && n == 8) return EFI_WRITE_PROTECTED;
++        if (n == 6 && !memcmp(data, "unixnu", 6) && reject_probe) return EFI_WRITE_PROTECTED;
          assert(n < sizeof(last_target));
          memcpy(last_target, data, n);
          last_target[n] = '\0';
-@@ -565,6 +587,30 @@
-     exercise(touch_flow, "android-a", 1);
-     exercise(keys_flow, "android-a", 1);
-     exercise(timeout_flow, "android-a", 1);
+@@ -607,6 +624,30 @@
+         reject_mode = FALSE;
+         reset_modes = 0;
+     }
 +    probe_present = TRUE;
 +    const STEP tap[] = {
 +        {INITIAL,MAIN,0}, {PRESS,MAIN,2}, {PRESSED,MAIN,2}, {LIFT,MAIN,2}, {END,MAIN,0}
@@ -337,7 +248,7 @@
 +        {DOWN,MAIN,0}, {DOWN,MAIN,1}, {FOCUS,MAIN,2}, {CONFIRM,MAIN,2}, {END,MAIN,0}
 +    };
 +    const STEP failed[] = {
-+        {PRESS,MAIN,2}, {LIFT,MAIN,2}, {NO_HANDOFF,MAIN,0},
++        {PRESS,MAIN,2}, {LIFT,MAIN,2}, {ERROR_SHOWN,MAIN,0},
 +        {PRESS,MAIN,1}, {LIFT,MAIN,1}, {END,MAIN,0}
 +    };
 +    const STEP default_boot[] = {

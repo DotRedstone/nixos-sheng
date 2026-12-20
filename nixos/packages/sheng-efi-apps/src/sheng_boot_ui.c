@@ -1,5 +1,5 @@
 /*
- * M2 high-DPI touch-friendly graphical UEFI boot shell (sheng-boot-ui.efi)
+ * MD3 Expressive Harmony touch-friendly graphical UEFI boot shell (sheng-boot-ui.efi)
  * for Xiaomi Pad 6S Pro (sheng).
  *
  * Guarantees:
@@ -818,6 +818,22 @@ static EFI_STATUS handoff_android_a_next_env(
 }
 
 /* [Card Activation Dispatcher] */
+/* 倒计时、单代直启和世代卡只在选择入口时分流，实际交接共用同一条路径。 */
+static VOID launch_linux(EFI_SYSTEM_TABLE *st, EFI_HANDLE image_handle,
+                         EFI_LOADED_IMAGE_PROTOCOL *self_image, SHENG_GFX *gfx,
+                         SHENG_UI_STATE *ui, const SHENG_UI_SYSTEM *system, INT32 entry)
+{
+    if (entry < 0 && system->action == SHENG_CARD_BOOT_LINUX_ENTRY) entry = 0;
+    const char *name = entry >= 0 ? system->entries[entry].filename : NULL;
+    sheng_ui_draw_launch(gfx, ui, system, entry);
+    if (system->action == SHENG_CARD_BOOT_LINUX_ENTRY)
+        (VOID)sheng_boot_linux_once(st, image_handle, name);
+    else
+        (VOID)handoff_nixos_entry(st, image_handle, self_image, name);
+    set_status_msg(ui, "System could not start", TRUE);
+    sheng_ui_draw_full(gfx, ui);
+}
+
 static BOOLEAN execute_card(
     EFI_SYSTEM_TABLE *st,
     EFI_HANDLE image_handle,
@@ -843,23 +859,12 @@ static BOOLEAN execute_card(
         BOOLEAN version = card->action == SHENG_CARD_BOOT_VERSION;
         const SHENG_UI_SYSTEM *system = &ui->boot_systems[version ? ui->versions_system : (UINT32)card->entry_idx];
         INT32 entry = version ? card->entry_idx : system->default_index;
-        /* NixOS 默认项不确定时与倒计时一致，交由标准引导器解析。 */
-        if (entry < 0 && system->action == SHENG_CARD_BOOT_LINUX_ENTRY) entry = 0;
-        const char *entry_name = entry >= 0 ? system->entries[entry].filename : NULL;
-        set_status_msg(ui, "Starting system...", FALSE);
-        sheng_ui_draw_footer(gfx, ui);
-        if (system->action == SHENG_CARD_BOOT_LINUX_ENTRY)
-            (VOID)sheng_boot_linux_once(st, image_handle, entry_name);
-        else
-            (VOID)handoff_nixos_entry(st, image_handle, self_image, entry_name);
-        set_status_msg(ui, "System could not start", TRUE);
-        sheng_ui_draw_full(gfx, ui);
+        launch_linux(st, image_handle, self_image, gfx, ui, system, entry);
         return FALSE;
     }
 
     case SHENG_CARD_BOOT_ANDROID_A:
-        set_status_msg(ui, "Handing off to Android A...", FALSE);
-        sheng_ui_draw_footer(gfx, ui);
+        sheng_ui_draw_launch(gfx, ui, &ui->boot_systems[card->entry_idx], -1);
         if (!ui->nested_mode) {
             status = handoff_uboot_oneshot(st, image_handle, "android-a", 9U, gfx->surface.pixels);
             if (!EFI_ERROR(status)) {
@@ -869,78 +874,80 @@ static BOOLEAN execute_card(
         }
         status = handoff_android_a_next_env(st, self_image);
         set_status_msg(ui, "Android A handoff failed (ESP write or reset error)", TRUE);
-        sheng_ui_draw_footer(gfx, ui);
+        sheng_ui_draw_full(gfx, ui);
         (VOID)status;
-        return FALSE;
-
-    case SHENG_CARD_SELECT_ENTRY:
-        ui->gen_entry = (UINT32)card->entry_idx;
-        sheng_ui_build_cards(ui, cat);
-        sheng_ui_draw_stage(gfx, ui);
         return FALSE;
 
     case SHENG_CARD_OPEN_VERSIONS:
         ui->home_focus = card_idx;
+        if (ui->versions_system != (UINT32)card->entry_idx) ui->gen_page = 0;
+        ui->versions_system = card->entry_idx;
         ui->view = SHENG_VIEW_GENERATIONS;
-        if (!ui->gen_visited || ui->versions_system != (UINT32)card->entry_idx) {
-            ui->versions_system = (UINT32)card->entry_idx;
-            const SHENG_UI_SYSTEM *system = &ui->boot_systems[ui->versions_system];
-            ui->gen_entry = system->default_index >= 0 ? (UINT32)system->default_index : 0;
-            ui->gen_page = ui->gen_entry / ui->per_page;
-            memset(ui->page_offset, 0, sizeof(ui->page_offset));
-            ui->gen_visited = TRUE;
-        }
         break;
     case SHENG_CARD_PREV_GEN_PAGE:
-    case SHENG_CARD_NEXT_GEN_PAGE: {
+    case SHENG_CARD_NEXT_GEN_PAGE:
+    case SHENG_CARD_PREV_SYSTEM_PAGE:
+    case SHENG_CARD_NEXT_SYSTEM_PAGE: {
         SHENG_CARD_ACTION direction = card->action;
-        ui->page_offset[ui->gen_page] = (UINT8)(ui->gen_entry % ui->per_page);
-        if (direction == SHENG_CARD_PREV_GEN_PAGE && ui->gen_page > 0) ui->gen_page--;
-        if (direction == SHENG_CARD_NEXT_GEN_PAGE && ui->gen_page+1 < ui->gen_total_pages) ui->gen_page++;
-        ui->gen_entry = ui->gen_page*ui->per_page + ui->page_offset[ui->gen_page];
-        set_status_msg(ui, "", FALSE);
+        BOOLEAN gen = ui->view == SHENG_VIEW_GENERATIONS;
+        UINT32 *page = gen ? &ui->gen_page : &ui->system_page;
+        SHENG_CARD_ACTION prev = gen ? SHENG_CARD_PREV_GEN_PAGE : SHENG_CARD_PREV_SYSTEM_PAGE;
+        SHENG_CARD_ACTION next = gen ? SHENG_CARD_NEXT_GEN_PAGE : SHENG_CARD_NEXT_SYSTEM_PAGE;
+        if (direction == prev) (*page)--;
+        else (*page)++;
         sheng_ui_build_cards(ui, cat);
-        /* 同方向可继续时保持焦点；到了端点，焦点回到反方向。 */
+        /* 在端点回到反方向，避免连续按 Power 时误启系统。 */
         for (UINT32 i = 0; i < ui->card_count; i++) {
             SHENG_CARD_ACTION a = ui->cards[i].action;
-            if (a == SHENG_CARD_PREV_GEN_PAGE || a == SHENG_CARD_NEXT_GEN_PAGE) ui->selected = i;
+            if (a == prev || a == next) ui->selected = i;
             if (a == direction) break;
         }
         sheng_ui_draw_full(gfx, ui);
         return FALSE;
     }
-    case SHENG_CARD_PREV_SYSTEM_PAGE:
-    case SHENG_CARD_NEXT_SYSTEM_PAGE: {
-        SHENG_CARD_ACTION direction = card->action;
-        if (direction == SHENG_CARD_PREV_SYSTEM_PAGE) ui->system_page--;
-        else ui->system_page++;
-        ui->selected = 0;
-        sheng_ui_build_cards(ui, cat);
-        for (UINT32 i = 0; i < ui->card_count; i++) {
-            SHENG_CARD_ACTION action = ui->cards[i].action;
-            if (action == SHENG_CARD_PREV_SYSTEM_PAGE || action == SHENG_CARD_NEXT_SYSTEM_PAGE)
-                ui->selected = i;
-            if (action == direction) break;
-        }
-        sheng_ui_draw_full(gfx, ui);
-        return FALSE;
-    }
-    case SHENG_CARD_OPEN_TOOLS:
+    case SHENG_CARD_OPEN_CONFIRM:
         ui->home_focus = card_idx;
-        ui->view = SHENG_VIEW_TOOLS;
+        ui->pending = card->entry_idx;
+        ui->view = SHENG_VIEW_CONFIRM;
         break;
     case SHENG_CARD_BACK_TO_MAIN:
         break;
-
-    case SHENG_CARD_REBOOT:
-        set_status_msg(ui, "Rebooting device...", FALSE);
-        sheng_ui_draw_footer(gfx, ui);
-        if (st->RuntimeServices && st->RuntimeServices->ResetSystem) {
-            st->RuntimeServices->ResetSystem(EfiResetCold, EFI_SUCCESS, 0, NULL);
+    case SHENG_CARD_CONFIRM: {
+        EFI_RUNTIME_SERVICES *rt = st->RuntimeServices;
+        if (ui->pending == SHENG_RESTART || ui->pending == SHENG_POWER_OFF) {
+            if (rt && rt->ResetSystem)
+                rt->ResetSystem(ui->pending == SHENG_RESTART ? EfiResetCold : EfiResetShutdown,
+                                EFI_SUCCESS, 0, NULL);
+            set_status_msg(ui, "ResetSystem unavailable or returned unexpectedly", TRUE);
+        } else if (ui->nested_mode) {
+            set_status_msg(ui, "Start the menu directly from U-Boot to use this action", TRUE);
+        } else {
+            /* 仅接受固件本次启动显式公布的能力。旧固件会丢弃未知目标并启动 Linux。 */
+            UINT8 modes = 0;
+            UINTN size = sizeof(modes);
+            UINT32 attrs = 0;
+            BOOLEAN fast = ui->pending == SHENG_FASTBOOT;
+            if (rt && rt->GetVariable &&
+                rt->GetVariable((CHAR16 *)L"ShengResetModes", &SHENG_VENDOR_GUID,
+                                &attrs, &size, &modes) == EFI_SUCCESS &&
+                size == 1 && attrs == EFI_VARIABLE_BOOTSERVICE_ACCESS &&
+                (modes & (fast ? 1U : 2U))) {
+                status = handoff_uboot_oneshot(st, image_handle, fast ? "fastboot" : "recovery",
+                                              8U, gfx->surface.pixels);
+                if (!EFI_ERROR(status)) {
+                    *exit_status = EFI_SUCCESS;
+                    return TRUE;
+                }
+                set_status_msg(ui, "U-Boot handoff failed", TRUE);
+            } else {
+                set_status_msg(ui, fast ? "Fastboot unavailable in this firmware" :
+                                          "Recovery unavailable in this firmware", TRUE);
+            }
         }
-        set_status_msg(ui, "ResetSystem unavailable or returned unexpectedly", TRUE);
-        sheng_ui_draw_footer(gfx, ui);
+        ui->selected = 0;
+        sheng_ui_draw_full(gfx, ui);
         return FALSE;
+    }
     }
 
     if (card->action == SHENG_CARD_BACK_TO_MAIN) {
@@ -1068,15 +1075,16 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
     /* 5. Compute responsive layout and allocate single local-Blt scratch surface. */
     memset(&ui, 0, sizeof(ui));
     sheng_ui_compute_layout(&ui, screen_w, screen_h);
+    ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
     sheng_ui_set_systems(&ui, &catalog, &discovery);
     ui.view = SHENG_VIEW_MAIN;
     ui.gen_page = 0;
     ui.selected = 0;
-    ui.countdown_active = TRUE;
+    /* 不因找不到 Linux 而自动执行 Android 的跨复位交接。 */
+    ui.countdown_active = ui.system_count && ui.boot_systems[0].count;
     ui.countdown_secs = catalog.timeout_secs;
     input.accept_event = menu_event;
     input.accept_context = &ui;
-    ui.nested_mode = is_nested_efi_launch(bs, systab->RuntimeServices, self_image);
     sheng_ui_build_cards(&ui, &catalog);
 
     scratch_pixels = sheng_ui_required_scratch_pixels(&ui);
@@ -1106,8 +1114,7 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
         SHENG_INPUT_EVENT ev;
         SHENG_WAIT_RESULT wr;
         UINT64 wait_ms = (ui.view == SHENG_VIEW_MAIN && ui.countdown_active) ? 1000ULL : 250ULL;
-        BOOLEAN animate = ui.view == SHENG_VIEW_MAIN && ui.curved_home && ui.pressed_card >= 0 &&
-                          ui.pressed_card < 2 && ui.press_frame < SHENG_UI_TOUCH_LAST_FRAME;
+        BOOLEAN animate = ui.pressed_card >= 0 && ui.press_frame < SHENG_UI_TOUCH_LAST_FRAME;
         if (animate) wait_ms = 24;
 
         wr = sheng_input_wait_ex(&input, wait_ms, &ev);
@@ -1121,13 +1128,8 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
                     ui.countdown_secs = 0;
                     touch_down_card = -1;
                     sheng_ui_draw_timer(&gfx, &ui);
-                    const char *entry = catalog.default_nixos_idx >= 0 ?
-                        catalog.nixos_entries[catalog.default_nixos_idx].filename : NULL;
-                    set_status_msg(&ui, "Starting system...", FALSE);
-                    sheng_ui_draw_footer(&gfx, &ui);
-                    (VOID)handoff_nixos_entry(systab, image_handle, self_image, entry);
-                    set_status_msg(&ui, "System could not start", TRUE);
-                    sheng_ui_draw_full(&gfx, &ui);
+                    const SHENG_UI_SYSTEM *sys = &ui.boot_systems[0];
+                    launch_linux(systab, image_handle, self_image, &gfx, &ui, sys, sys->default_index);
                 } else {
                     ui.countdown_secs--;
                     sheng_ui_draw_timer(&gfx, &ui);
@@ -1163,24 +1165,24 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE image_handle, EFI_SYSTEM_TABLE *systab)
             }
             key_focus(&gfx, &ui, next);
             if (ev.action == SHENG_ACTION_CONFIRM) {
-                BOOLEAN pick = ui.cards[ui.selected].action == SHENG_CARD_SELECT_ENTRY;
                 if (execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
                                  ui.selected, &exit_status)) {
                     return exit_status;
                 }
-                if (pick) key_focus(&gfx, &ui, 0);
             } else if (ev.action == SHENG_ACTION_BACK && ui.view != SHENG_VIEW_MAIN) {
-                /* 返回是两个子页的最后一个热区，两种输入共用同一返回路径。 */
-                (VOID)execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
-                                   ui.card_count - 1U, &exit_status);
+                for (UINT32 i = 0; i < ui.card_count; i++) {
+                    if (ui.cards[i].action == SHENG_CARD_BACK_TO_MAIN) {
+                        (VOID)execute_card(systab, image_handle, self_image, &gfx, &ui, &catalog,
+                                           i, &exit_status);
+                        break;
+                    }
+                }
             }
         } else if (ev.type == SHENG_INPUT_TOUCH_DOWN && ev.touch_mapped) {
             INTN hit = sheng_ui_hit_test(&ui, ev.touch_x, ev.touch_y);
             touch_down_card = hit;
             /* Touch pauses countdown only when hitting a valid interactive card/button. */
             if (hit >= 0) {
-                ui.press_x = ev.touch_x;
-                ui.press_y = ev.touch_y;
                 ui.press_frame = 0;
                 if (ui.countdown_active) {
                     ui.countdown_active = FALSE;
