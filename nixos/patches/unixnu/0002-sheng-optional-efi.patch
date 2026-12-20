@@ -74,7 +74,7 @@
 +        if (!EFI_ERROR(open_regular_file(root, (CHAR16 *)L"\\SHENG\\UNIXNU-UEFI.bin", FALSE, &probe, &size))) {
 +            cat->unixnu_present = TRUE;
 +            probe->Close(probe);
-+            if (size == 0x3000c0 &&
++            if ((size == 0x3000c0 || size == 0x300150) &&
 +                !EFI_ERROR(open_regular_file(root, (CHAR16 *)L"\\SHENG\\UNIXNU-UEFI.sha256",
 +                                             FALSE, &probe, &size))) {
 +                cat->unixnu_ready = size == 32;

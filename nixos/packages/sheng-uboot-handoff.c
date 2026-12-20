@@ -30,7 +30,7 @@ DECLARE_GLOBAL_DATA_PTR;
 #define FD_BASE 0xa7100000UL
 #define FD_SIZE 0x300000UL
 #define IMAGE_BASE 0xa8000000UL
-#define FV_SOURCE (IMAGE_BASE + 0xc0)
+#define FV_SOURCE (IMAGE_BASE + 0x150)
 #define IMAGE_END (FV_SOURCE + FD_SIZE)
 #define TREE_BASE 0xb4000000UL
 #define TREE_SIZE SZ_2M
@@ -572,8 +572,20 @@ static int prepare_tree(bool diagnostic)
 	return ret;
 }
 
-/* 66421cb 的 SEC 内存表为小端、72 字节描述符。仅有 FDT memreserve
- * 不能撤销 SEC 已发布的 DXE Heap 和 ConventionalMemory。 */
+static bool find_bytes(const u8 *hay, size_t hay_len, const char *needle, size_t needle_len)
+{
+	size_t i;
+
+	if (!needle_len || needle_len > hay_len)
+		return false;
+	for (i = 0; i <= hay_len - needle_len; i++)
+		if (hay[i] == (u8)needle[0] && !memcmp(hay + i, needle, needle_len))
+			return true;
+	return false;
+}
+
+/* 66421cb 的 SEC 内存表为静态 72 字节描述符；39e7a6e 起在 SEC 中直接解析
+ * /chosen/linux,initrd-start..end 并动态扣除 FDT RAM。两者均须由构建期 FD 摘要绑定。 */
 static bool reserved_initrd(const u8 *fv)
 {
 	static const struct {
@@ -589,7 +601,8 @@ static bool reserved_initrd(const u8 *fv)
 	for (i = 0; i <= FD_SIZE - sizeof(map); i += 8)
 		if (fv[i] == 'D' && !memcmp(fv + i, map, sizeof(map)))
 			return true;
-	return false;
+	return find_bytes(fv, FD_SIZE, "linux,initrd-start", 18) &&
+	       find_bytes(fv, FD_SIZE, "FDT RAM", 7);
 }
 
 /* sheng.fdf 的外层 FV 只有一组 4 KiB 块及终止项。结构校验不证明来源。 */
@@ -627,9 +640,19 @@ static int check_fv(void)
 	return ok ? CMD_RET_SUCCESS : CMD_RET_FAILURE;
 }
 
-/* 与转换器核对同一组 BPB 字段，避免 booti 把其他封装识别为内核或 FIT。 */
+/* 接受原始 FAT32 或 UNXNFAT1 分块压缩载荷，避免 booti 误识别其他封装。 */
 static bool fat32_payload(const u8 *buf)
 {
+	if (!memcmp(buf, "UNXNFAT1", 8)) {
+		u64 logical = get_unaligned_le64(buf + 8);
+		u32 chunk_sz = get_unaligned_le32(buf + 16);
+		u32 chunks = get_unaligned_le32(buf + 20);
+
+		return chunk_sz == SZ_1M && logical > 0 && logical <= SZ_1G &&
+		       !(logical % 512) &&
+		       chunks == (logical + SZ_1M - 1) / SZ_1M &&
+		       24ULL + (u64)chunks * 8 <= SHENG_INITRD_SIZE;
+	}
 	u32 sectors = get_unaligned_le32(buf + 32);
 	u32 table = get_unaligned_le32(buf + 36);
 	u32 reserved = get_unaligned_le16(buf + 14);

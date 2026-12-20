@@ -329,7 +329,7 @@ else
         strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-INITRD.img'
       ''}
       strings ${firmwareImage} | grep -Fq 'unixnu_fdt=if sheng_handoff diagnose;'
-      strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x3000c0'
+      strings ${firmwareImage} | grep -Fq '/SHENG/UNIXNU-UEFI.bin 0x300150'
     '' else ''
       strings ${firmwareImage} | grep -Fq 'sheng_consume_next=if test -n "''${scriptaddr}" && sheng_esp pending'
       strings ${firmwareImage} | grep -Fq 'sheng_stage_android_next=if test -n "''${scriptaddr}"'
