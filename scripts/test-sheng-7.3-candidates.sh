@@ -57,8 +57,15 @@ PY
 
 check_amp() {
     local source=$tree/sound/soc/codecs/cs35l43.c
-    sed -n -E '/^static void cs35l43_(mask_events|stop_events|free_queues)\(/,/^}/p
-        /^int cs35l43_(probe|remove)\(/,/^}/p' "$source" >"$tmp/a4.h"
+    local codecs=${source%/*}
+    cp --remove-destination "$codecs/cs35l43.h" "$tmp/amp-regs.h"
+    sed -n '/^void wm_adsp_sync_controls(/,/^}/p' "$codecs/wm_adsp.c" >"$tmp/a4.h"
+    sed -n -E '/^static (void|int) cs35l43_(mask_events|stop_events|free_queues|disable_supplies|disable_works|shutdown_dsp|component_probe|component_remove)\(/,/^}/p
+        /^static int cs35l43_dsp_reset\(/,/^}/p
+        /^static int cs35l43_exit_hibernate\(.*\)$/,/^}/p
+        /^int cs35l43_(probe|remove|resume_runtime)\(/,/^}/p' "$source" >>"$tmp/a4.h"
+    sed -n '/^static void cs35l43_shutdown_dsp(/,$p' "$source" |
+        sed -n -E '/^static int cs35l43_dsp_(audio|preload)_ev\(/,/^}/p' >>"$tmp/a4.h"
     check_host_c "$tmp/check-amp" "-DWITH_A3=$1" -I"$tmp" scripts/test-sheng-7.3-amp.c
 }
 

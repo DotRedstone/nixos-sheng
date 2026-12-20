@@ -3,17 +3,77 @@ Subject: [RFC] ASoC: cs35l43: quiesce shared IRQ and work before teardown
 Base: linux-sheng 125eb0c0bfb52e1ce3e15c1b8c976031fba09501
 For isolated testing only. Not part of the distribution kernel.
 
+diff --git a/include/sound/cs35l43.h b/include/sound/cs35l43.h
+--- a/include/sound/cs35l43.h
++++ b/include/sound/cs35l43.h
+@@ -125,6 +125,7 @@
+ 	int delta_applied;
+ 	int low_pwr_mode;
+ 	bool first_event;
++	bool stopping; /* hb_lock: permanent once the bus starts teardown */
+ 	bool write_seq_initialized;
+ 	unsigned int max_spi_freq;
+ 	struct gpio_desc *reset_gpio;
+diff --git a/sound/soc/codecs/wm_adsp.h b/sound/soc/codecs/wm_adsp.h
+--- a/sound/soc/codecs/wm_adsp.h
++++ b/sound/soc/codecs/wm_adsp.h
+@@ -95,6 +95,7 @@
+ int wm_adsp2_init(struct wm_adsp *dsp);
+ void wm_adsp2_remove(struct wm_adsp *dsp);
+ int wm_adsp2_component_probe(struct wm_adsp *dsp, struct snd_soc_component *component);
++void wm_adsp_sync_controls(struct wm_adsp *dsp, bool bind);
+ int wm_adsp2_component_remove(struct wm_adsp *dsp, struct snd_soc_component *component);
+ int wm_halo_init(struct wm_adsp *dsp);
+ 
+diff --git a/sound/soc/codecs/wm_adsp.c b/sound/soc/codecs/wm_adsp.c
+--- a/sound/soc/codecs/wm_adsp.c
++++ b/sound/soc/codecs/wm_adsp.c
+@@ -668,6 +668,31 @@
+ 		return wm_adsp_control_add(cs_ctl);
+ }
+ 
++/*
++ * Only for default WM controls. The caller serializes card binding and
++ * quiesces firmware loaders first. Do not free private data still referenced
++ * by ALSA. Firmware reload reuses ctl_list entries without calling add.
++ */
++void wm_adsp_sync_controls(struct wm_adsp *dsp, bool bind)
++{
++	struct cs_dsp_coeff_ctl *cs_ctl;
++
++	if (dsp->control_add)
++		return;
++
++	list_for_each_entry(cs_ctl, &dsp->cs_dsp.ctl_list, list) {
++		struct wm_coeff_ctl *ctl = cs_ctl->priv;
++
++		if (!ctl)
++			continue;
++		if (bind)
++			schedule_work(&ctl->work);
++		else
++			cancel_work_sync(&ctl->work);
++	}
++}
++EXPORT_SYMBOL_GPL(wm_adsp_sync_controls);
++
+ static void wm_adsp_control_remove(struct cs_dsp_coeff_ctl *cs_ctl)
+ {
+ 	struct wm_coeff_ctl *ctl = cs_ctl->priv;
 diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
 --- a/sound/soc/codecs/cs35l43.c
 +++ b/sound/soc/codecs/cs35l43.c
-@@ -817,4 +817,4 @@
+@@ -815,19 +815,25 @@
+ 
+ static int cs35l43_dsp_reset(struct cs35l43_private *cs35l43)
  {
 -	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(cs35l43->component);
 -	struct snd_soc_dapm_widget fake_dapm_widget = {.dapm = dapm};
 +	struct snd_soc_dapm_widget fake_dapm_widget = {};
 +	bool use_pm = pm_runtime_enabled(cs35l43->dev);
  
-@@ -823,4 +823,7 @@
+ 	unsigned int val = 0;
+ 	int ret, retry = 10;
  
 -	if (!dapm || !cs35l43->component || !cs35l43->dsp.cs_dsp.booted)
 +	if (!cs35l43->component || !cs35l43->dsp.cs_dsp.booted)
@@ -22,17 +82,209 @@ diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
 +	if (!fake_dapm_widget.dapm)
 +		return -EINVAL;
  
-@@ -828,3 +831,3 @@
+ 	dev_dbg(cs35l43->dev, "%s\n", __func__);
  
 -	if (pm_runtime_enabled(cs35l43->dev))
-+	if (use_pm)
- 		pm_runtime_get_sync(cs35l43->dev);
-@@ -932,3 +935,3 @@
+-		pm_runtime_get_sync(cs35l43->dev);
++	if (use_pm) {
++		ret = pm_runtime_resume_and_get(cs35l43->dev);
++		if (ret < 0)
++			return ret;
++	}
+ 
+ 	regmap_write(cs35l43->regmap, CS35L43_DSP_VIRTUAL1_MBOX_1,
+ 					CS35L43_MBOX_CMD_PREVENT_HIBERNATE);
+@@ -930,7 +936,7 @@
+ 	if (cs35l43_check_dsp_regs(cs35l43) != 0)
+ 		dev_err(cs35l43->dev, "Failed to reset DSP\n");
  
 -	if (pm_runtime_enabled(cs35l43->dev))
 +	if (use_pm)
  		pm_runtime_put_autosuspend(cs35l43->dev);
-@@ -2661,2 +2664,35 @@
+ 
+ 	return ret;
+@@ -943,8 +949,23 @@
+ 	cs35l43 = container_of(wk, struct cs35l43_private, err_work);
+ 
+ 	mutex_lock(&cs35l43->err_lock);
+-	cs35l43_dsp_reset(cs35l43);
++	if (!READ_ONCE(cs35l43->stopping))
++		cs35l43_dsp_reset(cs35l43);
+ 	mutex_unlock(&cs35l43->err_lock);
++}
++
++static void cs35l43_shutdown_dsp(struct cs35l43_private *cs35l43)
++{
++	struct wm_adsp *dsp = &cs35l43->dsp;
++
++	lockdep_assert_held(&cs35l43->hb_lock);
++	/* The firmware loader takes only the DSP power lock. */
++	flush_work(&dsp->boot_work);
++	if (dsp->cs_dsp.running)
++		wm_adsp_stop(dsp);
++	if (dsp->cs_dsp.booted || !list_empty(&dsp->cs_dsp.alg_regions))
++		wm_adsp_power_down(dsp);
++	cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
+ }
+ 
+ static int cs35l43_dsp_preload_ev(struct snd_soc_dapm_widget *w,
+@@ -954,6 +975,11 @@
+ 		snd_soc_dapm_to_component(w->dapm);
+ 	struct cs35l43_private *cs35l43 =
+ 		snd_soc_component_get_drvdata(component);
++
++	guard(mutex)(&cs35l43->hb_lock);
++	if (cs35l43->stopping && event != SND_SOC_DAPM_PRE_PMD &&
++	    event != SND_SOC_DAPM_POST_PMD)
++		return -ESHUTDOWN;
+ 
+ 	switch (event) {
+ 	case SND_SOC_DAPM_PRE_PMU:
+@@ -993,9 +1019,7 @@
+ 		if (cs35l43->dsp.preloaded)
+ 			return 0;
+ 
+-		wm_adsp_early_event(w, kcontrol, event);
+-		wm_adsp_event(w, kcontrol, event);
+-		cs35l43->hibernate_state = CS35L43_HIBERNATE_NOT_LOADED;
++		cs35l43_shutdown_dsp(cs35l43);
+ 		break;
+ 	default:
+ 		break;
+@@ -1012,6 +1036,11 @@
+ 	struct cs35l43_private *cs35l43 =
+ 		snd_soc_component_get_drvdata(component);
+ 	unsigned int audio_state;
++
++	guard(mutex)(&cs35l43->hb_lock);
++	if (cs35l43->stopping && event != SND_SOC_DAPM_PRE_PMD &&
++	    event != SND_SOC_DAPM_POST_PMD)
++		return -ESHUTDOWN;
+ 
+ 	dev_dbg(cs35l43->dev, "%s\n", __func__);
+ 
+@@ -1444,6 +1473,9 @@
+ 
+ 	mutex_lock(&cs35l43->hb_lock);
+ 
++	if (cs35l43->stopping)
++		goto err;
++
+ 	if (!cs35l43->write_seq_initialized && cs35l43->first_event &&
+ 						cs35l43->dsp.cs_dsp.running) {
+ 		cs35l43->power_on_seq.name = "PM_PWR_ON_SEQ";
+@@ -1490,7 +1522,7 @@
+ 	int ret = 0;
+ 
+ 	mutex_lock(&cs35l43->hb_lock);
+-	if (cs35l43->dsp.cs_dsp.running)
++	if (!cs35l43->stopping && cs35l43->dsp.cs_dsp.running)
+ 		ret = cs35l43_exit_hibernate(cs35l43);
+ 	mutex_unlock(&cs35l43->hb_lock);
+ 
+@@ -1534,6 +1566,11 @@
+ 	struct cs35l43_private *cs35l43 =
+ 				snd_soc_component_get_drvdata(component);
+ 	int ret = 0;
++
++	guard(mutex)(&cs35l43->hb_lock);
++	if (cs35l43->stopping && event != SND_SOC_DAPM_PRE_PMD &&
++	    event != SND_SOC_DAPM_POST_PMD)
++		return -ESHUTDOWN;
+ 
+ 	dev_dbg(cs35l43->dev, "%s\n", __func__);
+ 
+@@ -2197,7 +2234,11 @@
+ 	int ret = 0;
+ 
+ 	mutex_lock(&cs35l43->hb_lock);
+-	ret = regmap_write(cs35l43->regmap, reg, val);
++	if (cs35l43->stopping && reg >= CS35L43_IRQ1_MASK_1 &&
++	    reg <= CS35L43_IRQ1_MASK_3)
++		ret = -ESHUTDOWN;
++	else
++		ret = regmap_write(cs35l43->regmap, reg, val);
+ 	mutex_unlock(&cs35l43->hb_lock);
+ 
+ 	return ret;
+@@ -2470,23 +2511,60 @@
+ }
+ 
+ 
++static void cs35l43_disable_works(struct cs35l43_private *cs35l43)
++{
++	disable_work_sync(&cs35l43->err_work);
++	disable_work_sync(&cs35l43->mbox_work);
++	disable_work_sync(&cs35l43->dsp.boot_work);
++}
++
+ static int cs35l43_component_probe(struct snd_soc_component *component)
+ {
++	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
++	int ret;
++
++	if (READ_ONCE(cs35l43->stopping))
++		return -ESHUTDOWN;
++	cs35l43_set_pdata(cs35l43);
++	ret = wm_adsp2_component_probe(&cs35l43->dsp, component);
++	if (ret)
++		return ret;
++
++	cs35l43->component = component;
++	wm_adsp_sync_controls(&cs35l43->dsp, true);
++	enable_work(&cs35l43->dsp.boot_work);
++	enable_work(&cs35l43->mbox_work);
++	enable_work(&cs35l43->err_work);
++	return 0;
++}
++
++static void cs35l43_component_remove(struct snd_soc_component *component)
++{
++	struct cs35l43_private *cs35l43 = snd_soc_component_get_drvdata(component);
++	bool use_pm = pm_runtime_enabled(cs35l43->dev);
+ 	int ret = 0;
+-	struct cs35l43_private *cs35l43 =
+-		snd_soc_component_get_drvdata(component);
+-
+-	cs35l43_set_pdata(cs35l43);
+-	cs35l43->component = component;
+-	wm_adsp2_component_probe(&cs35l43->dsp, component);
+-
+-
+-	return ret;
+-}
+-
+-static void cs35l43_component_remove(struct snd_soc_component *component)
+-{
+-
++
++	/*
++	 * ASoC has disconnected users and shut down DAPM. The bus can
++	 * outlive this card. Balance this disable only on a new binding.
++	 */
++	cs35l43_disable_works(cs35l43);
++	wm_adsp_sync_controls(&cs35l43->dsp, false);
++	if (use_pm) {
++		ret = pm_runtime_resume_and_get(cs35l43->dev);
++		if (ret < 0)
++			dev_warn(cs35l43->dev, "DSP shutdown resume failed: %d\n", ret);
++	}
++
++	mutex_lock(&cs35l43->hb_lock);
++	cs35l43_shutdown_dsp(cs35l43);
++	cs35l43->dsp.preloaded = false;
++	cs35l43->component = NULL;
++	mutex_unlock(&cs35l43->hb_lock);
++
++	wm_adsp2_component_remove(&cs35l43->dsp, component);
++	if (use_pm && ret >= 0)
++		pm_runtime_put_autosuspend(cs35l43->dev);
+ }
+ 
+ static const struct cs_dsp_region cs35l43_dsp1_regions[] = {
+@@ -2659,6 +2737,49 @@
+ 	{ CS35L43_BST_RSVD_1,		0x50000802 },
+ };
  
 +static void cs35l43_mask_events(struct cs35l43_private *cs35l43)
 +{
@@ -48,15 +300,25 @@ diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
 +
 +static void cs35l43_stop_events(struct cs35l43_private *cs35l43)
 +{
++	/* Fence DAPM and runtime resume, then drain reset without their locks. */
++	mutex_lock(&cs35l43->hb_lock);
++	WRITE_ONCE(cs35l43->stopping, true);
++	mutex_unlock(&cs35l43->hb_lock);
++	cs35l43_disable_works(cs35l43);
++	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE &&
++	    pm_runtime_status_suspended(cs35l43->dev))
++		dev_warn(cs35l43->dev, "Device suspended at IRQ teardown\n");
 +	cs35l43_mask_events(cs35l43);
 +	devm_free_irq(cs35l43->dev, cs35l43->irq, cs35l43);
++}
 +
-+	/* DAPM teardown can also queue error work. Keep both queues alive
-+	 * but reject new submissions until the component has gone away.
-+	 */
-+	disable_work_sync(&cs35l43->mbox_work);
-+	disable_work_sync(&cs35l43->err_work);
-+	disable_work_sync(&cs35l43->dsp.boot_work);
++static int cs35l43_disable_supplies(struct cs35l43_private *cs35l43)
++{
++	int ret = regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
++
++	if (ret)
++		dev_err(cs35l43->dev, "Supply shutdown failed: %d, state unknown\n", ret);
++	return ret;
 +}
 +
 +static void cs35l43_free_queues(struct cs35l43_private *cs35l43)
@@ -68,27 +330,39 @@ diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
 +}
 +
  int cs35l43_probe(struct cs35l43_private *cs35l43,
-@@ -2690,4 +2726,3 @@
+ 				struct cs35l43_platform_data *pdata)
+ {
+@@ -2688,8 +2809,7 @@
+ 		if (ret != 0)
+ 			return ret;
  	} else {
 -		ret = -EINVAL;
 -		goto err;
 +		return -EINVAL;
  	}
-@@ -2749,2 +2784,6 @@
+ 
+ 	ret = regulator_bulk_enable(cs35l43->num_supplies, cs35l43->supplies);
+@@ -2747,9 +2867,17 @@
+ 	mutex_init(&cs35l43->err_lock);
+ 
  	cs35l43->mbox_wq = create_singlethread_workqueue("cs35l43_mbox");
 +	if (!cs35l43->mbox_wq) {
 +		ret = -ENOMEM;
 +		goto err_locks;
 +	}
  	INIT_WORK(&cs35l43->mbox_work, cs35l43_mbox_work);
-@@ -2752,2 +2791,6 @@
+ 
  	cs35l43->err_wq = create_singlethread_workqueue("cs35l43_err");
 +	if (!cs35l43->err_wq) {
 +		ret = -ENOMEM;
 +		goto err_mbox;
 +	}
  	INIT_WORK(&cs35l43->err_work, cs35l43_error_work);
-@@ -2785,2 +2828,8 @@
+ 
+ 	irq_pol = cs35l43_irq_gpio_config(cs35l43);
+@@ -2783,11 +2911,21 @@
+ 	regmap_write(cs35l43->regmap, CS35L43_IRQ1_EINT_1,
+ 					CS35L43_DSP_VIRTUAL2_MBOX_WR_EINT1_MASK);
  
 +	ret = cs35l43_dsp_init(cs35l43);
 +	if (ret) {
@@ -96,8 +370,10 @@ diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
 +		goto err_queues;
 +	}
 +
++	/* No card yet. IRQ work must not race component publication. */
++	cs35l43_disable_works(cs35l43);
  	ret = devm_request_threaded_irq(cs35l43->dev, cs35l43->irq, NULL,
-@@ -2788,4 +2837,6 @@
+ 				cs35l43_irq, IRQF_ONESHOT | IRQF_SHARED |
  				irq_pol, "cs35l43", cs35l43);
 -
 -	cs35l43_dsp_init(cs35l43);
@@ -106,11 +382,13 @@ diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
 +		goto err_dsp;
 +	}
  
-@@ -2799,2 +2850,3 @@
+ 	if (cs35l43->low_pwr_mode == CS35L43_LOW_PWR_MODE_HIBERNATE)
+ 		cs35l43_pm_runtime_setup(cs35l43);
+@@ -2799,2 +2937,3 @@
  		dev_err(cs35l43->dev, "%s: Register codec failed\n", __func__);
 +		cs35l43_stop_events(cs35l43);
  		goto err_pm;
-@@ -2814,2 +2866,9 @@
+@@ -2814,6 +2953,13 @@
 +err_dsp:
  	wm_adsp2_remove(&cs35l43->dsp);
 +err_queues:
@@ -120,20 +398,22 @@ diff --git a/sound/soc/codecs/cs35l43.c b/sound/soc/codecs/cs35l43.c
 +err_locks:
 +	mutex_destroy(&cs35l43->err_lock);
  	mutex_destroy(&cs35l43->hb_lock);
-@@ -2825,3 +2884,5 @@
+ err:
+-	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
++	cs35l43_disable_supplies(cs35l43);
+ 	return ret;
+ }
+@@ -2825,3 +2971,3 @@
 -	regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
 +	cs35l43_stop_events(cs35l43);
  	snd_soc_unregister_component(cs35l43->dev);
-+	/* A final DAPM transition may have changed the mask. */
-+	cs35l43_mask_events(cs35l43);
  	wm_adsp2_remove(&cs35l43->dsp);
-@@ -2829,8 +2890,8 @@
+@@ -2829,8 +2975,8 @@
 -	mutex_destroy(&cs35l43->hb_lock);
--
--	return 0;
 +	cs35l43_free_queues(cs35l43);
-+
-+	return regulator_bulk_disable(cs35l43->num_supplies, cs35l43->supplies);
+ 
+-	return 0;
++	return cs35l43_disable_supplies(cs35l43);
  }
  
  static void cs35l43_pm_runtime_setup(struct cs35l43_private *cs35l43)
