@@ -1,0 +1,261 @@
+{
+  "themes": {
+    "dusk": {
+      "standard": "#242F3F",
+      "selected": "#34547B",
+      "ink": "#E8EFFA",
+      "selectedInk": "#F4F8FF",
+      "accent": "#ABD5FF",
+      "bar": "#1D2837",
+      "danger": "#FFAFA8",
+      "flower": "#F4F8FF"
+    },
+    "mist": {
+      "standard": "#CBD8EB",
+      "selected": "#A2CCF5",
+      "ink": "#1B3149",
+      "selectedInk": "#0C2B50",
+      "accent": "#22588A",
+      "bar": "#26374E",
+      "danger": "#FFB7B2",
+      "flower": "#F6FAFF"
+    },
+    "steel": {
+      "standard": "#253040",
+      "selected": "#354761",
+      "ink": "#E6EFFD",
+      "selectedInk": "#ECF4FF",
+      "accent": "#9DCBFD",
+      "bar": "#1B2533",
+      "danger": "#FFB8B1",
+      "flower": "#F3F8FF"
+    }
+  },
+  "systems": [
+    {
+      "id": "googlebookos",
+      "name": "GooglebookOS",
+      "base": "#A8C7FA",
+      "ink": "#082C63",
+      "size": 112,
+      "markDark": "#9BC6FF",
+      "markLight": "#25589C"
+    },
+    {
+      "id": "nixos",
+      "name": "NixOS",
+      "base": "#7EBAE4",
+      "ink": "#0C2753",
+      "size": 109,
+      "markDark": "#7EBAE4",
+      "markLight": "#5277C3"
+    },
+    {
+      "id": "android",
+      "name": "Android",
+      "base": "#3DDC84",
+      "ink": "#062D1E",
+      "size": 122,
+      "markDark": "#6BDBA3",
+      "markLight": "#116943"
+    },
+    {
+      "id": "macos",
+      "name": "macOS",
+      "base": "#E5E5EA",
+      "ink": "#17181D",
+      "size": 88,
+      "markDark": "#E3E9F2",
+      "markLight": "#1D2939"
+    },
+    {
+      "id": "debian",
+      "name": "Debian",
+      "base": "#A81D33",
+      "ink": "#FFFFFF",
+      "size": 101,
+      "markDark": "#FF8EAD",
+      "markLight": "#A81D33"
+    },
+    {
+      "id": "ubuntu",
+      "name": "Ubuntu",
+      "base": "#E95420",
+      "ink": "#250C04",
+      "size": 96,
+      "markDark": "#FF9368",
+      "markLight": "#B73509"
+    },
+    {
+      "id": "arch",
+      "name": "Arch Linux",
+      "base": "#1793D1",
+      "ink": "#071828",
+      "size": 106,
+      "markDark": "#65C6F9",
+      "markLight": "#00639A"
+    },
+    {
+      "id": "steamos",
+      "name": "SteamOS",
+      "base": "#1B354D",
+      "ink": "#C0E5FF",
+      "size": 97,
+      "markDark": "#AFD8FF",
+      "markLight": "#1B354D"
+    },
+    {
+      "id": "fedora",
+      "name": "Fedora",
+      "base": "#294172",
+      "ink": "#F3F8FF",
+      "size": 97,
+      "markDark": "#8FBCFC",
+      "markLight": "#294172"
+    },
+    {
+      "id": "opensuse",
+      "name": "openSUSE",
+      "base": "#73BA25",
+      "ink": "#122505",
+      "size": 115,
+      "markDark": "#AAD981",
+      "markLight": "#3E690E"
+    },
+    {
+      "id": "linuxmint",
+      "name": "Linux Mint",
+      "base": "#86BE43",
+      "ink": "#182D09",
+      "size": 99,
+      "markDark": "#B0DA83",
+      "markLight": "#417514"
+    },
+    {
+      "id": "manjaro",
+      "name": "Manjaro",
+      "base": "#35BFA4",
+      "ink": "#002B20",
+      "size": 89,
+      "markDark": "#62D9C0",
+      "markLight": "#066451"
+    },
+    {
+      "id": "alpine",
+      "name": "Alpine Linux",
+      "base": "#0D597F",
+      "ink": "#FFFFFF",
+      "size": 103,
+      "markDark": "#8CD6F5",
+      "markLight": "#0D597F"
+    },
+    {
+      "id": "gentoo",
+      "name": "Gentoo",
+      "base": "#54487A",
+      "ink": "#FFFFFF",
+      "size": 96,
+      "markDark": "#C1AFFF",
+      "markLight": "#54487A"
+    },
+    {
+      "id": "kali",
+      "name": "Kali Linux",
+      "base": "#557C94",
+      "ink": "#FFFFFF",
+      "size": 119,
+      "markDark": "#A7C9FA",
+      "markLight": "#395579"
+    },
+    {
+      "id": "pop",
+      "name": "Pop!_OS",
+      "base": "#48B9C7",
+      "ink": "#082937",
+      "size": 97,
+      "markDark": "#80D9E2",
+      "markLight": "#096270"
+    },
+    {
+      "id": "cachyos",
+      "name": "CachyOS",
+      "base": "#00AA88",
+      "ink": "#02241F",
+      "size": 100,
+      "markDark": "#55DCC0",
+      "markLight": "#006954"
+    },
+    {
+      "id": "endeavouros",
+      "name": "EndeavourOS",
+      "base": "#7F7FFF",
+      "ink": "#121138",
+      "size": 105,
+      "markDark": "#B2AEFF",
+      "markLight": "#514BA4"
+    },
+    {
+      "id": "elementary",
+      "name": "elementary OS",
+      "base": "#64BAFF",
+      "ink": "#082A43",
+      "size": 99,
+      "markDark": "#8DD5FF",
+      "markLight": "#005D94"
+    },
+    {
+      "id": "zorin",
+      "name": "Zorin OS",
+      "base": "#15A6F0",
+      "ink": "#00273D",
+      "size": 104,
+      "markDark": "#62C8FA",
+      "markLight": "#005788"
+    },
+    {
+      "id": "void",
+      "name": "Void Linux",
+      "base": "#478061",
+      "ink": "#FFFFFF",
+      "size": 99,
+      "markDark": "#A2DBAD",
+      "markLight": "#265936"
+    },
+    {
+      "id": "rocky",
+      "name": "Rocky Linux",
+      "base": "#10B981",
+      "ink": "#042619",
+      "size": 96,
+      "markDark": "#6DE0AC",
+      "markLight": "#086246"
+    },
+    {
+      "id": "almalinux",
+      "name": "AlmaLinux",
+      "base": "#FFCD63",
+      "ink": "#392A03",
+      "size": 100,
+      "markDark": "#FFCD74",
+      "markLight": "#814C05"
+    },
+    {
+      "id": "centos",
+      "name": "CentOS",
+      "base": "#262577",
+      "ink": "#F8FAFF",
+      "size": 108,
+      "markDark": "#E7AFF1",
+      "markLight": "#402860"
+    },
+    {
+      "id": "linux",
+      "name": "Linux",
+      "base": "#FCC624",
+      "ink": "#331F03",
+      "size": 100,
+      "markDark": "#FFDA77",
+      "markLight": "#5C470C"
+    }
+  ]
+}

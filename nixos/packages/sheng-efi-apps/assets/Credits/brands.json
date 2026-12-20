@@ -1,0 +1,288 @@
+{
+  "googlebookos": {
+    "slug": "google",
+    "reference": {
+      "title": "Google",
+      "slug": "google",
+      "hex": "4285F4",
+      "source": "https://partnermarketinghub.withgoogle.com",
+      "guidelines": "https://about.google/brand-resource-center/brand-elements/",
+      "aliases": {
+        "loc": {
+          "ko-KR": "구글"
+        }
+      }
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/google.svg"
+  },
+  "nixos": {
+    "slug": "nixos",
+    "reference": {
+      "title": "NixOS",
+      "slug": "nixos",
+      "hex": "5277C3",
+      "source": "https://brand.nixos.org/logos/nixos-logomark-black-flat-minimal.svg",
+      "guidelines": "https://brand.nixos.org/documents/nixos-branding-guide.pdf",
+      "license": {
+        "type": "CC-BY-4.0"
+      }
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/nixos.svg"
+  },
+  "android": {
+    "slug": "android",
+    "reference": {
+      "title": "Android",
+      "slug": "android",
+      "hex": "3DDC84",
+      "source": "https://partnermarketinghub.withgoogle.com/brands/android/visual-identity/visual-identity/logo-lock-ups",
+      "guidelines": "https://developer.android.com/distribute/marketing-tools/brand-guidelines#brand-android",
+      "license": {
+        "type": "CC-BY-3.0"
+      }
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/android.svg"
+  },
+  "macos": {
+    "slug": "apple",
+    "reference": {
+      "title": "Apple",
+      "slug": "apple",
+      "hex": "000000",
+      "source": "https://www.apple.com"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/apple.svg"
+  },
+  "debian": {
+    "slug": "debian",
+    "reference": {
+      "title": "Debian",
+      "slug": "debian",
+      "hex": "A81D33",
+      "source": "https://www.debian.org/logos",
+      "guidelines": "https://www.debian.org/logos/",
+      "license": {
+        "type": "CC-BY-SA-3.0"
+      }
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/debian.svg"
+  },
+  "ubuntu": {
+    "slug": "ubuntu",
+    "reference": {
+      "title": "Ubuntu",
+      "slug": "ubuntu",
+      "hex": "E95420",
+      "source": "https://design.ubuntu.com/resources",
+      "guidelines": "https://design.ubuntu.com/brand"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/ubuntu.svg"
+  },
+  "arch": {
+    "slug": "archlinux",
+    "reference": {
+      "title": "Arch Linux",
+      "slug": "archlinux",
+      "hex": "1793D1",
+      "source": "https://www.archlinux.org/art",
+      "guidelines": "https://wiki.archlinux.org/index.php/DeveloperWiki:TrademarkPolicy#Logo_Usage_Guidelines"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/archlinux.svg"
+  },
+  "steamos": {
+    "slug": "steam",
+    "reference": {
+      "title": "Steam",
+      "slug": "steam",
+      "hex": "000000",
+      "source": "https://partner.steamgames.com/doc/marketing/branding",
+      "guidelines": "https://partner.steamgames.com/doc/marketing/branding"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/steam.svg"
+  },
+  "fedora": {
+    "slug": "fedora",
+    "reference": {
+      "title": "Fedora",
+      "slug": "fedora",
+      "hex": "51A2DA",
+      "source": "https://docs.fedoraproject.org/en-US/project/brand/",
+      "guidelines": "https://fedoraproject.org/wiki/Legal:Trademark_guidelines",
+      "license": {
+        "type": "custom",
+        "url": "https://docs.fedoraproject.org/en-US/project/brand/"
+      }
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/fedora.svg"
+  },
+  "opensuse": {
+    "slug": "opensuse",
+    "reference": {
+      "title": "openSUSE",
+      "slug": "opensuse",
+      "hex": "73BA25",
+      "source": "https://github.com/openSUSE/artwork/blob/33e94aa76837c09f03d1712705949b71a246a53b/logos/buttons/button-colour.svg",
+      "guidelines": "https://en.opensuse.org/Portal:Artwork"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/opensuse.svg"
+  },
+  "linuxmint": {
+    "slug": "linuxmint",
+    "reference": {
+      "title": "Linux Mint",
+      "slug": "linuxmint",
+      "hex": "86BE43",
+      "source": "https://github.com/linuxmint/brand-logo/blob/540ac3b08e987866d77a340f557f994c988ac2ae/ring-mono-green.svg"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/linuxmint.svg"
+  },
+  "manjaro": {
+    "slug": "manjaro",
+    "reference": {
+      "title": "Manjaro",
+      "slug": "manjaro",
+      "hex": "35BFA4",
+      "source": "https://manjaro.org"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/manjaro.svg"
+  },
+  "alpine": {
+    "slug": "alpinelinux",
+    "reference": {
+      "title": "Alpine Linux",
+      "slug": "alpinelinux",
+      "hex": "0D597F",
+      "source": "https://alpinelinux.org"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/alpinelinux.svg"
+  },
+  "gentoo": {
+    "slug": "gentoo",
+    "reference": {
+      "title": "Gentoo",
+      "slug": "gentoo",
+      "hex": "54487A",
+      "source": "https://wiki.gentoo.org/wiki/Project:Artwork/Artwork#Variations_of_the_.22g.22_logo",
+      "guidelines": "https://www.gentoo.org/inside-gentoo/foundation/name-logo-guidelines.html",
+      "license": {
+        "type": "CC-BY-SA-2.5"
+      }
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/gentoo.svg"
+  },
+  "kali": {
+    "slug": "kalilinux",
+    "reference": {
+      "title": "Kali Linux",
+      "slug": "kalilinux",
+      "hex": "557C94",
+      "source": "https://www.kali.org/docs/policy/trademark/",
+      "guidelines": "https://www.kali.org/docs/policy/trademark/"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/kalilinux.svg"
+  },
+  "pop": {
+    "slug": "popos",
+    "reference": {
+      "title": "Pop!_OS",
+      "slug": "popos",
+      "hex": "48B9C7",
+      "source": "https://github.com/system76/brand/blob/7a31740b54f929b62a165baa61dfb0b5164261e8/Pop_OS%20branding/Pop_icon.svg"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/popos.svg"
+  },
+  "cachyos": {
+    "slug": "cachyos",
+    "reference": {
+      "title": "CachyOS",
+      "slug": "cachyos",
+      "hex": "00AA88",
+      "source": "https://commons.wikimedia.org/wiki/File:CachyOS_Logo.svg"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/cachyos.svg"
+  },
+  "endeavouros": {
+    "slug": "endeavouros",
+    "reference": {
+      "title": "EndeavourOS",
+      "slug": "endeavouros",
+      "hex": "7F7FFF",
+      "source": "https://github.com/endeavouros-team/endeavouros-theming/blob/135f642c980ed8d8fc212783eb478f96226f6c72/endeavouros-logo-text.svg"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/endeavouros.svg"
+  },
+  "elementary": {
+    "slug": "elementary",
+    "reference": {
+      "title": "elementary",
+      "slug": "elementary",
+      "hex": "64BAFF",
+      "source": "https://elementary.io/brand"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/elementary.svg"
+  },
+  "zorin": {
+    "slug": "zorin",
+    "reference": {
+      "title": "Zorin",
+      "slug": "zorin",
+      "hex": "15A6F0",
+      "source": "https://zorin.com/press"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/zorin.svg"
+  },
+  "void": {
+    "slug": "voidlinux",
+    "reference": {
+      "title": "Void Linux",
+      "slug": "voidlinux",
+      "hex": "478061",
+      "source": "https://alpha.de.repo.voidlinux.org/logos/void-dark2.svg"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/voidlinux.svg"
+  },
+  "rocky": {
+    "slug": "rockylinux",
+    "reference": {
+      "title": "Rocky Linux",
+      "slug": "rockylinux",
+      "hex": "10B981",
+      "source": "https://github.com/rocky-linux/branding/blob/94e97dd30b87d909cc4f6a6838a2926f77f9ac47/logo/src/icon-black.svg",
+      "license": {
+        "type": "CC-BY-SA-4.0"
+      }
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/rockylinux.svg"
+  },
+  "almalinux": {
+    "slug": "almalinux",
+    "reference": {
+      "title": "AlmaLinux",
+      "slug": "almalinux",
+      "hex": "000000",
+      "source": "https://almalinux.org",
+      "guidelines": "https://almalinux.org/p/the-almalinux-os-trademark-usage-policy/"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/almalinux.svg"
+  },
+  "centos": {
+    "slug": "centos",
+    "reference": {
+      "title": "CentOS",
+      "slug": "centos",
+      "hex": "262577",
+      "source": "https://wiki.centos.org/ArtWork/Brand/Logo"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/centos.svg"
+  },
+  "linux": {
+    "slug": "linux",
+    "reference": {
+      "title": "Linux",
+      "slug": "linux",
+      "hex": "FCC624",
+      "source": "https://www.linuxfoundation.org/the-linux-mark/"
+    },
+    "path": "https://cdn.jsdelivr.net/npm/simple-icons@16.41.0/icons/linux.svg"
+  }
+}
