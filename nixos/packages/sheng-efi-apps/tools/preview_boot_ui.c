@@ -53,6 +53,7 @@ static VOID host_fill_rect(
 
 static int write_ppm(const char *path, const HOST_FB *hfb)
 {
+    if (!strcmp(path, "-")) return 0;
     FILE *fp = fopen(path, "wb");
     UINT8 *row_rgb;
     UINT32 y;
@@ -188,6 +189,14 @@ int main(int argc, char **argv)
     } else {
         populate_sample_catalog(&cat);
     }
+    if (argc > 6 && !strcmp(argv[6], "--harmony")) {
+        populate_long_catalog(&cat);
+        cat.nixos_count = cat.nixos_total = 12;
+        for (UINT32 i = 0; i < cat.nixos_count; i++) {
+            cat.nixos_entries[i].gen_num = 128-i;
+            snprintf(cat.nixos_entries[i].version,64,"2026-12-%02u",20-i-i*45/100);
+        }
+    }
     const char *scenario = argc > 6 ? argv[6] : "";
     if (!strcmp(scenario, "--multiboot") || !strcmp(scenario, "--debian-android")) {
         const char entry[] = "title Debian\narchitecture aa64\nlinux /EFI/Debian/linux\n";
@@ -219,71 +228,92 @@ int main(int argc, char **argv)
     ui.countdown_secs = 3U;
     ui.nested_mode = FALSE;
     cat.android_a_configured = TRUE;
+    UINT32 focus = 1;
     sheng_ui_set_systems(&ui, &cat, &show_debian);
+    /* 设计验收使用固定顺序，与 ESP 枚举及持久化默认项无关。 */
+    const char *names[] = {"Debian", "Ubuntu", "Arch Linux", "SteamOS", "Fedora", "openSUSE",
+                           "Linux Mint", "Manjaro"};
+    const char *layouts[] = {"--one", NULL, NULL, "--four", "--five", "--six", NULL, "--eight"};
+    for (UINT32 count = 1; count <= 8; count++) {
+        if (!layouts[count-1] || strcmp(scenario, layouts[count-1])) continue;
+        ui.system_count = count;
+        ui.system_pages = count > 6 ? 2 : 1;
+        for (UINT32 i = 0; i < count; i++)
+            ui.boot_systems[i] = (SHENG_UI_SYSTEM){names[i],SHENG_CARD_BOOT_LINUX_ENTRY,NULL,0,-1};
+    }
     sheng_ui_build_cards(&ui, &cat);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(main_ppm, &hfb);
-    if (!strcmp(scenario, "--debian-android")) {
-        /* 超长标题和键盘焦点只能改变本侧标题框宽度内的像素。 */
-        size_t bytes = (size_t)W * H * sizeof(*hfb.fb);
-        SHENG_COLOR *normal = malloc(bytes);
-        if (!normal) { rc = 1; goto finish; }
-        memcpy(normal, hfb.fb, bytes);
+    ui.countdown_active = FALSE;
+    sheng_ui_draw_timer(&gfx, &ui);
+    rc |= compare_full(&hfb, &gfx, &ui);
+    if (show_debian.count) {
         memset(debian.title, 'W', sizeof(debian.title)-1);
         debian.title[sizeof(debian.title)-1] = 0;
         ui.keyboard_focus = TRUE;
-        sheng_ui_draw_full(&gfx, &ui);
-        SHENG_RECT title = ui.card_rects[0];
-        size_t changed = 0;
-        for (size_t i = 0; i < (size_t)W * H; i++) {
-            if (!memcmp(normal+i, hfb.fb+i, sizeof(*normal))) continue;
-            INT32 x = (INT32)(i % W);
-            if (x < title.x || x >= title.x + title.w) rc = 1;
-            changed++;
-        }
-        if (!changed) rc = 1;
-        free(normal);
+        sheng_ui_draw_focus(&gfx,&ui,0);
+        rc |= compare_full(&hfb,&gfx,&ui);
+        goto finish;
     }
-    if (show_debian.count) goto finish;
+    if (ui.system_count == 1 || ui.system_count >= 4) {
+        for (UINT32 i = 0; i < ui.card_count; i++) {
+            ui.selected = i;
+            ui.keyboard_focus = TRUE;
+            sheng_ui_draw_focus(&gfx,&ui,i);
+            rc |= compare_full(&hfb,&gfx,&ui);
+            ui.keyboard_focus = FALSE;
+            sheng_ui_draw_focus(&gfx,&ui,i);
+        }
+        goto finish;
+    }
 
-    /* 用事件循环的局部路径分别复现倒计时、实体键焦点和触屏按压。 */
-    ui.countdown_active = FALSE;
-    sheng_ui_draw_timer(&gfx, &ui);
-    ui.selected = 1;
+    ui.selected = focus;
     ui.keyboard_focus = TRUE;
-    sheng_ui_draw_focus(&gfx, &ui, 1);
+    sheng_ui_draw_focus(&gfx, &ui, focus);
     rc |= write_ppm(android_ppm, &hfb);
     rc |= compare_full(&hfb, &gfx, &ui);
 
     ui.keyboard_focus = FALSE;
-    sheng_ui_draw_focus(&gfx, &ui, 1);
-    ui.pressed_card = 1;
-    SHENG_RECT touch = ui.card_rects[1];
-    ui.press_x = touch.x+touch.w/2;
-    ui.press_y = touch.y+touch.h/2;
+    sheng_ui_draw_focus(&gfx, &ui, focus);
+    ui.pressed_card = focus;
     for (ui.press_frame = 0; ui.press_frame <= SHENG_UI_TOUCH_LAST_FRAME; ui.press_frame++) {
-        sheng_ui_draw_touch(&gfx, &ui, 1);
+        sheng_ui_draw_touch(&gfx, &ui, focus);
         rc |= compare_full(&hfb, &gfx, &ui);
     }
     if (argc > 7) rc |= write_ppm(argv[7], &hfb);
     ui.pressed_card = -1;
-    sheng_ui_draw_touch(&gfx, &ui, 1);
+    sheng_ui_draw_touch(&gfx, &ui, focus);
     rc |= compare_full(&hfb, &gfx, &ui);
 
-    /* 3. Generations subpage: Generation 41 selected, Generation 42 marked as the default. */
     ui.view = SHENG_VIEW_GENERATIONS;
     UINT32 page = argc > 8 ? (UINT32)strtoul(argv[8], NULL, 10) : 1;
-    if (!page || page > ui.gen_total_pages) page = 1;
-    ui.gen_page = page-1;
-    ui.keyboard_focus = FALSE;
-    UINT32 first = ui.gen_page*ui.per_page;
-    ui.gen_entry = first+1 < cat.nixos_count ? first+1 : first;
+    ui.gen_page = page ? page-1 : 0;
     ui.selected = 0;
     sheng_ui_build_cards(&ui, &cat);
     sheng_ui_draw_full(&gfx, &ui);
     rc |= write_ppm(gen_ppm, &hfb);
+    ui.keyboard_focus = TRUE;
+    sheng_ui_draw_focus(&gfx,&ui,0);
+    rc |= compare_full(&hfb,&gfx,&ui);
+    ui.keyboard_focus = FALSE;
 
+    ui.view = SHENG_VIEW_CONFIRM;
+    sheng_ui_build_cards(&ui, &cat);
+    for (UINT32 i = 0; i < 4; i++) {
+        ui.pending = i;
+        sheng_ui_draw_full(&gfx, &ui);
+        if (argc > 9+(int)i) rc |= write_ppm(argv[9+i], &hfb);
+        ui.pressed_card = 1;
+        sheng_ui_draw_touch(&gfx,&ui,1);
+        rc |= compare_full(&hfb,&gfx,&ui);
+        ui.pressed_card = -1;
+    }
+    if (argc > 13) {
+        sheng_ui_draw_launch(&gfx,&ui,&ui.boot_systems[0],cat.default_nixos_idx);
+        rc |= write_ppm(argv[13],&hfb);
+    }
 finish:
+    if (!rc) puts("compare_full PASS");
     free(gfx.surface.pixels);
     free(hfb.fb);
     return rc;

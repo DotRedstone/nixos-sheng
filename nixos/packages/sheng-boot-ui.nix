@@ -1,6 +1,6 @@
 # ---
-# Module: Sheng UEFI M2 Graphical Boot UI Package
-# Description: 构建含预栅格化 Inter 字体与图标的深色 Material 3 EFI 引导菜单。
+# Module: Sheng UEFI MD3 Expressive Harmony Boot UI Package
+# Description: 构建含预栅格化 Inter 字体与图标的 Harmony EFI 引导菜单。
 # Scope: Package
 # Notes:
 # - Bakes Inter.ttc 8-bit coverage masks and 4x supersampled interface icons at build time with zero runtime dependencies.
@@ -11,7 +11,9 @@
   buildPackages,
   callPackage,
   unixnu ? false,
+  theme ? "dusk",
 }:
+assert builtins.elem theme [ "dusk" "mist" "steel" ];
 let
   mkShengEfiApp = callPackage ./mk-sheng-efi-app.nix { };
   # 将可选适配器限定在显式构建的应用内，标准 EFI 沿用原始源码。
@@ -37,9 +39,9 @@ mkShengEfiApp {
   ];
   extraNativeBuildInputs = [ assetPython ];
   preBuild = ''
-    ${assetPython}/bin/python3 ${./sheng-efi-apps/tools}/build_ui_assets.py \
+    ${assetPython}/bin/python3 ${srcdir}/tools/build_ui_assets.py \
       ${buildPackages.inter}/share/fonts/truetype/Inter.ttc \
-      "$work/gen-include/sheng_ui_assets.h"
+      "$work/gen-include/sheng_ui_assets.h" "${theme}"
   '';
   extraCheck = ''
     srcdir=${srcdir}
@@ -50,23 +52,33 @@ mkShengEfiApp {
     boot=("$srcdir"/src/{sheng_input,sheng_boot_ui}.c)
     "$hostcc" "''${flags[@]}" "$srcdir/tools/preview_boot_ui.c" "''${painters[@]}" -o "$work/preview"
     "$work/preview" "$work/main.ppm" "$work/android.ppm" "$work/generations.ppm"
+    for scenario in one four five six eight; do
+      "$work/preview" "$work/$scenario.ppm" - - 3048 2032 "--$scenario"
+    done
     ${if unixnu then ''
-    # 5dc6ae5 的原生分辨率双系统基线，覆盖主画面、方向键焦点与世代页。
-    (cd "$work" && sha256sum -c - <<'EOF'
-67f69c208fe36f0d6312bb0bd016732f895c1992a5a82e7c33407d73f2239d85  main.ppm
-e04e95ff3314ef63b607037983c36ad8a4d1667f6f60e41db8d45f0f8c9edc06  android.ppm
-77f21b1eeb7841f8587ae5d187226d64e744b0a5e33a40174dd743a066ee7165  generations.ppm
-EOF
-    )
+    "$work/preview" - - "$work/generations.ppm" 3048 2032 --harmony - 1 \
+      "$work/fastboot.ppm" "$work/recovery.ppm" "$work/restart.ppm" "$work/power-off.ppm" "$work/launch.ppm"
     "$work/preview" "$work/three.ppm" "$work/focus.ppm" "$work/versions.ppm" 3048 2032 --unixnu "$work/press.ppm"
     mkdir -p "$preview"
     ${assetPython}/bin/python3 - "$work" "$preview" <<'PY'
 from pathlib import Path
+import hashlib
 import sys
 from PIL import Image
 work, output = map(Path, sys.argv[1:])
-for name in ("main", "three", "focus", "press"):
+# 原生分辨率 Harmony 基线只比较 RGB 字节，避免 PNG 编码差异。
+baseline = {
+    "main": "ed66b82ac4122ba4853ce7bd6c5b22afd9de7616030345f249aaea9d9b123a8e",
+    "three": "84c378d6a1463aa805c693a7c8a7348ceec00effca4e7f47215c03b3604f81d2",
+    "focus": "8b08268d73a2022db690bcf56de00c83554774342d26cee7bdcb51b592b07e7d",
+    "generations": "8f3a5e4de1651b6e43bb5af8c8414dba286354aebb8f1fac1906ec9e92f8035a",
+}
+for name in ("one", "main", "three", "four", "five", "six", "eight", "focus", "press",
+             "generations", "fastboot", "recovery", "restart", "power-off", "launch"):
     with Image.open(work / f"{name}.ppm") as frame:
+        assert frame.size == (3048, 2032)
+        if "${theme}" == "dusk" and name in baseline:
+            assert hashlib.sha256(frame.tobytes()).hexdigest() == baseline[name], name
         frame.save(output / f"boot-ui-{name}.png")
 PY
     '' else ""}
@@ -79,12 +91,19 @@ PY
     "$hostcc" "''${flags[@]}" "$srcdir/tools/test_bls_catalog.c" "''${painters[@]}" "''${boot[@]}" -o "$work/bls-check"
     "$work/bls-check"
 
+    test "$(stat -c %s "$efi_out")" -lt 4194304
+    "$work/preview" - - - 360 640 --long-catalog - 12
     # Assert zero FP/NEON instructions in generated AArch64 disassembly.
-    if cut -f2- "$work/disasm.txt" | grep -Eq '\b(v[0-9]+\.|q[0-9]+|d[0-9]+|s[0-9]+|fmov|fadd|fmul)\b'; then
-      echo "Unexpected FP/NEON instruction in sheng-boot-ui.efi" >&2
-      exit 1
-    fi
-
+    python3 - "$work/disasm.txt" <<'PYTHON'
+import re
+import sys
+from pathlib import Path
+insns = re.findall(r"(?m)^\s*[0-9a-f]+:\s+[0-9a-f]{8}\s+(.+)$", Path(sys.argv[1]).read_text())
+assert insns, "no AArch64 instructions decoded"
+bad = [x for x in insns if re.search(r"^f[a-z]+\b|\b[vqdshb][0-9]+\b", x)]
+assert not bad, f"Unexpected FP/NEON instructions: {bad[:5]}"
+print(f"{len(insns)} AArch64 instructions, 0 FP/NEON")
+PYTHON
     # Assert required UEFI handoff contracts and UI strings are present.
     python3 -c '
 import pathlib, sys
@@ -94,7 +113,9 @@ assert "LoaderEntryOneShot".encode("utf-16le") in data, "missing LoaderEntryOneS
 assert "\\EFI\\BOOT\\BOOTAA64.EFI".encode("utf-16le") in data, "missing BOOTAA64.EFI chainload path"
 assert b"sheng_next=android-a\n" in data, "missing nested NEXT.ENV Android A fallback payload"
 assert b"Android" in data and b"NixOS" in data, "missing launch action"
-assert b"Generations" in data, "missing generation menu"
+assert b"Generation " in data and b"Default" in data, "missing generation menu"
+for label in (b"Fastboot", b"Recovery", b"Restart", b"Power Off", b"Cancel", b"Confirm"):
+    assert label in data, label
 ' "$efi_out"
   '';
 }

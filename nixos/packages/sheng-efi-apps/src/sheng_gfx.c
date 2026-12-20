@@ -154,6 +154,75 @@ VOID sheng_surf_fill_rect(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h, 
     }
 }
 
+/* 以整卡坐标采样。跨带时只裁剪输出，不改变圆心或内外边界。 */
+static VOID rounded_fill(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h, INT32 tl, INT32 tr, INT32 br,
+                         INT32 bl, SHENG_COLOR color)
+{
+    INT32 start = y < 0 ? -y : 0;
+    for (INT32 row = start; row < h && y + row < (INT32)s->height; row++) {
+        INT32 left = row < tl ? tl : row >= h - bl ? bl : 0;
+        INT32 right = row < tr ? tr : row >= h - br ? br : 0;
+        sheng_surf_fill_rect(s, x + left, y + row, w - left - right, 1, color);
+        for (INT32 side = 0; side < 2; side++) {
+            INT32 r = side ? right : left;
+            INT32 dy = row < (side ? tr : tl) ? r - row - 1 : row - (h - r);
+            INT64 rr = (INT64)r * r * 64;
+            for (INT32 dx = 0; dx < r; dx++) {
+                INT32 px = side ? x + w - r + dx : x + r - dx - 1;
+                if (px < 0 || px >= (INT32)s->width) continue;
+                if (((INT64)dx * dx + (INT64)dy * dy) * 64 >= rr) break;
+                SHENG_COLOR *p = s->pixels + (y + row) * s->width + px;
+                if (((INT64)(dx + 1) * (dx + 1) + (INT64)(dy + 1) * (dy + 1)) * 64 <= rr) {
+                    *p = color;
+                    continue;
+                }
+                UINT32 hits = 0;
+                for (INT32 j = 1; j < 8; j += 2)
+                    for (INT32 i = 1; i < 8; i += 2) {
+                        INT64 u = dx * 8 + i, v = dy * 8 + j;
+                        hits += u * u + v * v <= rr;
+                    }
+                *p = blend16(*p, color, hits);
+            }
+        }
+    }
+}
+
+VOID sheng_surf_round_rect_radii(SHENG_SURFACE *s, INT32 x, INT32 y, INT32 w, INT32 h, INT32 tl, INT32 tr,
+                                 INT32 br, INT32 bl, INT32 bw, SHENG_COLOR fill, SHENG_COLOR border)
+{
+    if (!s || !s->pixels || w <= 0 || h <= 0) return;
+    INT32 r[] = {tl, tr, br, bl};
+    /* 单个角可超过短边的一半，只有同一条边的两端之和受限。 */
+    for (UINT32 i = 0; i < 4; i++) {
+        if (r[i] < 0) r[i] = 0;
+        if (r[i] > w) r[i] = w;
+        if (r[i] > h) r[i] = h;
+    }
+    for (UINT32 i = 0; i < 4; i++) {
+        UINT32 j = (i + 1) % 4;
+        INT32 limit = (i % 2) ? h : w;
+        if (r[i] + r[j] > limit) {
+            r[i] = (INT64)limit * r[i] / (r[i] + r[j]);
+            r[j] = limit - r[i];
+        }
+    }
+    if (bw > 0) {
+        rounded_fill(s, x, y, w, h, r[0], r[1], r[2], r[3], border);
+        if (bw > (w - 1) / 2 || bw > (h - 1) / 2) return;
+        x += bw;
+        y += bw;
+        w -= 2 * bw;
+        h -= 2 * bw;
+        for (UINT32 i = 0; i < 4; i++) {
+            r[i] = r[i] > bw ? r[i] - bw : 0;
+            if (r[i] > w) r[i] = w;
+            if (r[i] > h) r[i] = h;
+        }
+    }
+    rounded_fill(s, x, y, w, h, r[0], r[1], r[2], r[3], fill);
+}
+
 static VOID fill_rect_grad_band(
     SHENG_SURFACE *s,
     INT32 x,
@@ -600,150 +669,5 @@ VOID sheng_surf_alpha_mask_scaled(
             }
             dst_row[px] = blend255(dst_row[px], color, a);
         }
-    }
-}
-
-/* [UTF-8 Decoder for ASCII + Middle Dot U+00B7] */
-static UINT32 next_glyph_slot(const char **p)
-{
-    const UINT8 *s = (const UINT8 *)(*p);
-    UINT8 c = s[0];
-
-    if (c == 0) {
-        return SHENG_FONT_GLYPH_COUNT;
-    }
-    /* UTF-8 U+00B7 middle dot: 0xC2 0xB7 */
-    if (c == 0xC2U && s[1] == 0xB7U) {
-        *p += 2;
-        return SHENG_FONT_MIDDOT_IDX;
-    }
-    /* Skip other multi-byte UTF-8 sequences gracefully as '?' */
-    if (c >= 0x80U) {
-        (*p)++;
-        while (((UINT8)(**p) & 0xC0U) == 0x80U) {
-            (*p)++;
-        }
-        return (UINT32)('?' - 0x20U);
-    }
-    (*p)++;
-    if (c < 0x20U || c > 0x7EU) {
-        return (UINT32)('?' - 0x20U);
-    }
-    return (UINT32)(c - 0x20U);
-}
-
-/* [Anti-Aliased Inter Typography] */
-UINT32 sheng_font_measure(SHENG_FONT_ID font_id, const char *utf8, INT32 tracking)
-{
-    const SHENG_FONT_BANK *bank;
-    const char *p = utf8;
-    UINT32 total = 0;
-    UINT32 count = 0;
-
-    if (!utf8 || font_id >= SHENG_FONT_BANK_COUNT) {
-        return 0;
-    }
-    bank = &SHENG_FONT_BANKS[font_id];
-    while (*p) {
-        UINT32 slot = next_glyph_slot(&p);
-        if (slot >= SHENG_FONT_GLYPH_COUNT) {
-            break;
-        }
-        if (count > 0 && tracking > 0) {
-            total += (UINT32)tracking;
-        }
-        total += SHENG_AA_GLYPHS[bank->glyph_start + slot].advance;
-        count++;
-    }
-    return total;
-}
-
-INT32 sheng_font_cap_y(SHENG_FONT_ID font_id, INT32 box_y, INT32 box_h)
-{
-    const SHENG_FONT_BANK *bank;
-    if (font_id >= SHENG_FONT_BANK_COUNT) {
-        return box_y;
-    }
-    bank = &SHENG_FONT_BANKS[font_id];
-    /* Place optical capital-letter vertical midpoint at box_y + box_h / 2. */
-    return box_y + (box_h - (INT32)bank->cap_height) / 2 - (INT32)bank->cap_top;
-}
-
-static VOID draw_aa_glyph(
-    SHENG_SURFACE *s,
-    INT32 pen_x,
-    INT32 line_y,
-    const SHENG_AA_GLYPH *g,
-    SHENG_COLOR fg)
-{
-    if (!g || g->width == 0 || g->height == 0) {
-        return;
-    }
-    sheng_surf_alpha_mask(
-        s,
-        pen_x + (INT32)g->x_off,
-        line_y + (INT32)g->y_off,
-        SHENG_FONT_ALPHA + g->offset,
-        g->width,
-        g->height,
-        fg,
-        255U);
-}
-
-VOID sheng_surf_draw_inter(
-    SHENG_SURFACE *s,
-    INT32 x,
-    INT32 y,
-    const char *utf8,
-    SHENG_FONT_ID font_id,
-    INT32 tracking,
-    SHENG_COLOR fg,
-    INT32 max_width)
-{
-    const SHENG_FONT_BANK *bank;
-    UINT32 full_w;
-    UINT32 ellipsis_w = 0;
-    INT32 limit = max_width;
-    BOOLEAN truncate = FALSE;
-    const char *p = utf8;
-    INT32 pen_x = x;
-
-    if (!s || !s->pixels || !utf8 || font_id >= SHENG_FONT_BANK_COUNT) {
-        return;
-    }
-    bank = &SHENG_FONT_BANKS[font_id];
-
-    if (max_width > 0) {
-        full_w = sheng_font_measure(font_id, utf8, tracking);
-        if ((INT32)full_w > max_width) {
-            ellipsis_w = sheng_font_measure(font_id, "...", tracking);
-            truncate = TRUE;
-            limit = max_width - (INT32)ellipsis_w;
-            if (limit < 0) {
-                limit = 0;
-            }
-        }
-    }
-
-    while (*p) {
-        UINT32 slot = next_glyph_slot(&p);
-        const SHENG_AA_GLYPH *g;
-        INT32 step;
-        if (slot >= SHENG_FONT_GLYPH_COUNT) {
-            break;
-        }
-        g = &SHENG_AA_GLYPHS[bank->glyph_start + slot];
-        step = (INT32)g->advance + (tracking > 0 ? tracking : 0);
-        if (truncate && (pen_x - x) + (INT32)g->advance > limit) {
-            const SHENG_AA_GLYPH *dot = &SHENG_AA_GLYPHS[bank->glyph_start + (UINT32)('.' - 0x20U)];
-            UINT32 d;
-            for (d = 0; d < 3U; d++) {
-                draw_aa_glyph(s, pen_x, y, dot, fg);
-                pen_x += (INT32)dot->advance + (tracking > 0 ? tracking : 0);
-            }
-            return;
-        }
-        draw_aa_glyph(s, pen_x, y, g, fg);
-        pen_x += step;
     }
 }
