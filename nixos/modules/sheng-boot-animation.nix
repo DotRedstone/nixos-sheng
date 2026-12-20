@@ -28,10 +28,24 @@ in
   systemd.services."getty@tty2".enable = false;
   systemd.services."kmsconvt@tty2".enable = false;
 
-  boot.postBootCommands = lib.mkAfter (lib.optionalString (!hasDisplayManager) (
-    builtins.replaceStrings [ "@painter@" "@control@" ] [ painter control ]
-      (builtins.readFile ../scripts/sheng-minimal-boot-console.sh)
-  ));
+  # Keep the stage-1 animation alive across stage-2 startup on minimal systems
+  # until logind and user sessions are ready, avoiding a multi-second black VT3.
+  systemd.services.sheng-minimal-boot-console = lib.mkIf (!hasDisplayManager) {
+    description = "Hand off Sheng boot animation to minimal KMSCON console";
+    wantedBy = [ "multi-user.target" ];
+    after = [ "systemd-user-sessions.service" "systemd-logind.service" ];
+    before = [ "getty.target" ];
+    conflicts = [ "shutdown.target" "emergency.target" "rescue.target" "sheng-offline-charging.target" "sheng-offline-charging.service" ];
+    unitConfig.ConditionPathExists = [ "!${control}.disabled" ];
+    serviceConfig = {
+      Type = "oneshot";
+      RemainAfterExit = true;
+      ExecStart = pkgs.writeShellScript "sheng-minimal-boot-console" (
+        builtins.replaceStrings [ "@painter@" "@control@" ] [ painter control ]
+          (builtins.readFile ../scripts/sheng-minimal-boot-console.sh)
+      );
+    };
+  };
 
   systemd.services.sheng-boot-splash = {
     description = "Sheng rounded boot animation";

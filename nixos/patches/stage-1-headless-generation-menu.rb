@@ -1272,7 +1272,6 @@ class Tasks::SwitchRoot
   def selected_generation()
     return @selected_generation if @selected_generation
 
-    ShengBootAnimation.stop()
     efi_boot = ShengHeadlessGenerationMenu.efi_boot?()
     pending_generation = ShengHeadlessGenerationMenu.consume_pending_selection(self) unless efi_boot
     # A valid pending choice is an explicit normal boot request, including on
@@ -1295,6 +1294,7 @@ class Tasks::SwitchRoot
     elsif wants_menu &&
        ShengHeadlessStage1.enabled? &&
        ShengHeadlessGenerationMenu.enabled?
+      ShengBootAnimation.stop()
       ShengHeadlessGenerationMenu.consume_request()
       @selected_generation, manual_selection = ShengHeadlessGenerationMenu.choose(self)
       ShengBootAnimation.start("start")
@@ -1302,9 +1302,11 @@ class Tasks::SwitchRoot
         ShengHeadlessGenerationMenu.reboot_with_pending_selection(@selected_generation)
       end
     elsif wants_menu && !ShengHeadlessStage1.enabled?
+      ShengBootAnimation.stop()
       Tasks::Splash.instance.quit("Continuing to recovery menu")
       @selected_generation = choose_generation()
     else
+      ShengBootAnimation.stop()
       @selected_generation = NixOSGeneration.new(default_selection_path())
       if will_kexec?()
         Tasks::Splash.instance.quit("Rebooting in generation kernel", sticky: true)

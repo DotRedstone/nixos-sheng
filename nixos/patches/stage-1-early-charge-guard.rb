@@ -309,6 +309,7 @@ module ShengEarlyChargeGuard
       "Early charge guard: battery is at #{capacity}%; charging with the display off until #{boot_capacity()}% " \
       "(for at most #{max_wait_seconds()} seconds)."
     )
+    ShengBootAnimation.stop() if Object.const_defined?(:ShengBootAnimation)
     blank_display()
     last_report = nil
     offline_checks = 0

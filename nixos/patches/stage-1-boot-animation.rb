@@ -30,12 +30,14 @@ module ShengBootAnimation
       return if ShengEarlyChargeGuard.charger_mode?()
     end
     File.write("#{CONTROL}.normal", "normal\n")
+    handoff = (phase == "start") && File.exist?("#{CONTROL}.ready")
     File.delete("#{CONTROL}.ready") if File.exist?("#{CONTROL}.ready")
-    @pid = System.spawn(PAINTER, "--animate", ASSETS, phase, CONTROL)
+    mode = handoff ? "--animate-handoff" : "--animate"
+    @pid = System.spawn(PAINTER, mode, ASSETS, phase, CONTROL)
     # Before switch_root unlinks the old initrd, the child must have loaded its
     # frames and opened the control/VT descriptors it carries across the move.
     if phase == "start"
-      100.times do
+      300.times do
         return if File.exist?("#{CONTROL}.ready")
         sleep(0.01)
       end

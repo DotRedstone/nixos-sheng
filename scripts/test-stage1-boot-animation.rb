@@ -64,6 +64,12 @@ Dir.mktmpdir("sheng-stage1-animation-") do |directory|
   System.arguments = ["androidboot.force_normal_boot=1"]
   splash.run
   raise "Normal boot lacks early animation" unless System.spawns.last.include?("prepare")
+  raise "Initial prepare must not use handoff" unless System.spawns.last.include?("--animate")
+  ShengBootAnimation.start("start")
+  raise "Ready prepare -> start must use seamless handoff" unless System.spawns.last.include?("--animate-handoff")
+  File.delete("#{System.control}.ready") if File.exist?("#{System.control}.ready")
+  ShengBootAnimation.start("start")
+  raise "Cold start without active prepare must use --animate" unless System.spawns.last.include?("--animate")
   System.arguments = ["sheng.boot-ui=0"]
   previous = System.spawns.length
   splash.run
