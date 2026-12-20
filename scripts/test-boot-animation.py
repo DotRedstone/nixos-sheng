@@ -3,6 +3,7 @@
 import hashlib
 from pathlib import Path
 import signal
+import struct
 import subprocess
 import sys
 import tempfile
@@ -15,9 +16,17 @@ assert len(asset_paths) == 243, 'Expected two resolutions of both boot phases, c
 for asset in asset_paths:
     data = asset.read_bytes()
     assert data[:4] == b'SFB1' and (len(data) - 4) % 12 == 0, f'Invalid frame: {asset}'
-    for offset in range(4, len(data), 12):
-        red, green, blue = data[offset + 8:offset + 11]
+    extent = 112 if asset.name == 'menu-logo.sfb' else 1440 if '-hd-' in asset.name else 720
+    assert 0 < (len(data) - 4) // 12 <= 10000, asset
+    colors = set()
+    for x, y, width, height, red, green, blue, glyph in struct.iter_unpack('<HHHHBBBB', data[4:]):
+        assert not glyph and x < x + width <= extent and y < y + height <= extent, asset
+        colors.add((red, green, blue))
         assert red <= green <= blue, f'Color outside the blue/neutral palette in {asset}'
+    if not asset.name.startswith('credit'):
+        assert {(247, 251, 255), (82, 119, 195), (126, 186, 228)} <= colors, asset
+        if extent != 112:
+            assert (235, 244, 255) in colors, asset
 for suffix in ('', '-hd'):
     for index in range(60):
         assert (assets / f'prepare{suffix}-{index:02d}.sfb').read_bytes() == \
@@ -66,11 +75,16 @@ with tempfile.TemporaryDirectory(prefix='sheng-boot-test-') as temporary:
                 assert any(pixel[0] for pixel in corner), 'Corner credit is missing'
                 assert all(pixel[0] == pixel[1] == pixel[2] for pixel in corner), 'Credit is not neutral'
                 assert max(pixel[0] for pixel in corner) < 150, 'Credit overpowers the logo'
-                assert (frames / '000.raw').read_bytes()[-stride * 130:] == data[-stride * 130:], \
-                    'Corner credit flickers between frames'
+                # 底部中央的胶囊会运动，只比较角标所在的右下区域。
+                initial = (frames / '000.raw').read_bytes()
+                assert all(initial[y * stride + (width - min(330, width // 2)) * 4:(y + 1) * stride] ==
+                           data[y * stride + (width - min(330, width // 2)) * 4:(y + 1) * stride]
+                           for y in range(height - min(130, height // 4), height)), 'Corner credit flickers'
                 # Count colored columns around the logo to catch accidental
                 # reuse of the 720px asset on a high-resolution display.
-                row = data[(height // 2 - (120 if min(width, height) >= 1600 else 60)) * stride:]
+                span = min(width, height)
+                offset = 166 if span >= 1600 else round(83 * min(span, 800) / 800)
+                row = data[(height // 2 - offset) * stride:]
                 colored = [x for x in range(width) if row[x * 4] > row[x * 4 + 2] + 15]
                 assert colored, 'Blue snowflake missing'
                 if min(width, height) >= 1600:
@@ -81,6 +95,19 @@ with tempfile.TemporaryDirectory(prefix='sheng-boot-test-') as temporary:
     subprocess.run(command(count=61), check=True, timeout=15)
     assert (frames / '000.raw').read_bytes() == (frames / '060.raw').read_bytes(), 'Loop seam changes pixels'
     assert (frames / '000.raw').read_bytes() != (frames / '015.raw').read_bytes(), 'Animation is static'
+
+    # 比较跨周期与相邻帧的实际变化，避免只验证播放器在第 60 帧回到第 0 帧。
+    def delta(a, b):
+        left = (frames / f'{a:03d}.raw').read_bytes()[::4]
+        right = (frames / f'{b:03d}.raw').read_bytes()[::4]
+        return sum(abs(x - y) for x, y in zip(left, right))
+
+    assert 0 < delta(59, 0) < 2 * delta(0, 1), 'Badge or loading dots jump at the seam'
+    for tick, widest in ((0, 0), (10, 1), (20, 2)):
+        y = round(360 + (693 - 360) * .9)
+        row = (frames / f'{tick:03d}.raw').read_bytes()[y * (720 * 4 + 96):][:720 * 4:4]
+        dots = [len(run) for run in row.split(b'\0') if run]
+        assert len(dots) == 3 and dots[widest] == max(dots) > 40, 'Missing capsule pulse'
 
     # A second writer must not erase the first writer's ready marker or pixels.
     process = subprocess.Popen(command(count=2400, output='-'))
