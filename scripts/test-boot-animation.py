@@ -153,6 +153,19 @@ with tempfile.TemporaryDirectory(prefix='sheng-boot-test-') as temporary:
         if process.poll() is None:
             process.kill(); process.wait()
 
+    # Fade-console handoff dims the framebuffer smoothly to black and disables replay.
+    process = subprocess.Popen(command(count=2400, output='-'))
+    try:
+        wait_ready(process, control)
+        subprocess.run([str(painter), '--fade-console', str(control)], check=True, timeout=4)
+        assert process.wait(timeout=2) == 0
+        assert Path(str(control) + '.disabled').exists()
+        assert not any(raw.read_bytes()), 'Fade-console did not fade framebuffer to black'
+    finally:
+        if process.poll() is None:
+            process.kill(); process.wait()
+    Path(str(control) + '.disabled').unlink()
+
     # The test mode must never switch a host VT, even for the diagnostics path.
     process = subprocess.Popen(command(count=2400, output='-'))
     try:

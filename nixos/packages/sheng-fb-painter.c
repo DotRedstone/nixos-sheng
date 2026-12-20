@@ -397,8 +397,11 @@ int main(int argc, char **argv) {
   if (argc > 1 && (!strcmp(argv[1], "--animate") || !strcmp(argv[1], "--animate-file") ||
       !strcmp(argv[1], "--animate-handoff") || !strcmp(argv[1], "--animate-file-handoff")))
     return boot_animate(argc, argv);
-  if (argc == 3 && (!strcmp(argv[1], "--stop") || !strcmp(argv[1], "--details")))
-    return boot_request_stop(argv[2], !strcmp(argv[1], "--details"));
+  if (argc == 3 && (!strcmp(argv[1], "--stop") || !strcmp(argv[1], "--details") ||
+      !strcmp(argv[1], "--fade-console"))) {
+    int mode = !strcmp(argv[1], "--fade-console") ? 2 : !strcmp(argv[1], "--details") ? 1 : 0;
+    return boot_request_stop(argv[2], mode);
+  }
   const char *command_path;
   struct target target;
   struct stat command_status;

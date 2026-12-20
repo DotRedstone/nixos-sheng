@@ -33,19 +33,18 @@ static int boot_marker_at(int directory, const char *name, const char *value) {
   return written == (ssize_t)length ? 0 : -1;
 }
 
-static void boot_details(const char *control) {
-  char path[4096];
-  if (snprintf(path, sizeof(path), "%s.disabled", control) < (int)sizeof(path))
-    (void)boot_control_write(path, "details\n");
+static void boot_switch_vt3(int reset_tty3) {
   /* Linux change_console() ignores VT_ACTIVATE while the active VT stays in
-   * KD_GRAPHICS + VT_AUTO. Restore tty2/tty3 to KD_TEXT and close tty3 before
-   * switching so logind does not treat tty3 as busy. */
+   * KD_GRAPHICS + VT_AUTO. Restore tty2 to KD_TEXT first; only reset tty3 on
+   * diagnostics so a pre-started KMSCON session on tty3 stays undisturbed. */
   int tty2 = open("/dev/tty2", O_RDWR | O_CLOEXEC);
   if (tty2 >= 0) (void)ioctl(tty2, KDSETMODE, KD_TEXT);
-  int tty3 = open("/dev/tty3", O_RDWR | O_CLOEXEC);
-  if (tty3 >= 0) {
-    (void)ioctl(tty3, KDSETMODE, KD_TEXT);
-    close(tty3);
+  if (reset_tty3) {
+    int tty3 = open("/dev/tty3", O_RDWR | O_CLOEXEC);
+    if (tty3 >= 0) {
+      (void)ioctl(tty3, KDSETMODE, KD_TEXT);
+      close(tty3);
+    }
   }
   int switcher = tty2 >= 0 ? tty2 : open("/dev/tty0", O_RDWR | O_CLOEXEC);
   if (switcher >= 0) {
@@ -60,6 +59,13 @@ static void boot_details(const char *control) {
   }
 }
 
+static void boot_details(const char *control) {
+  char path[4096];
+  if (snprintf(path, sizeof(path), "%s.disabled", control) < (int)sizeof(path))
+    (void)boot_control_write(path, "details\n");
+  boot_switch_vt3(1);
+}
+
 static int boot_lock(const char *control, int create) {
   char path[4096];
   if (snprintf(path, sizeof(path), "%s.lock", control) >= (int)sizeof(path)) return -1;
@@ -71,19 +77,24 @@ static int boot_try_lock(int fd) {
   return fcntl(fd, F_SETLK, &lock);
 }
 
-static int boot_request_stop(const char *control, int details) {
+static int boot_request_stop(const char *control, int mode) {
   int fd = boot_lock(control, 0);
   int saved_errno = errno;
-  if (details) {
+  const char *command = mode == 2 ? "fade" : mode == 1 ? "details" : "stop";
+  if (fd >= 0 && boot_control_write(control, command) < 0) { close(fd); return 1; }
+  if (mode) {
     char disabled[4096];
     if (snprintf(disabled, sizeof(disabled), "%s.disabled", control) >= (int)sizeof(disabled) ||
-        boot_control_write(disabled, "details\n") < 0) { if (fd >= 0) close(fd); return 1; }
+        boot_control_write(disabled, mode == 2 ? "console\n" : "details\n") < 0) {
+      if (fd >= 0) close(fd);
+      return 1;
+    }
   }
   if (fd < 0) {
-    if (details) boot_details(control);
+    if (mode == 1) boot_details(control);
+    else if (mode == 2) boot_switch_vt3(0);
     return saved_errno == ENOENT ? 0 : 1;
   }
-  if (boot_control_write(control, details ? "details" : "stop") < 0) { close(fd); return 1; }
   struct timespec start;
   clock_gettime(CLOCK_MONOTONIC, &start);
   while (boot_try_lock(fd) < 0) {
@@ -92,10 +103,11 @@ static int boot_request_stop(const char *control, int details) {
     }
     /* A starting writer may still initialize its control file to "run".
      * Keep the request asserted until ownership has actually been released. */
-    if (boot_control_write(control, details ? "details" : "stop") < 0) { close(fd); return 1; }
+    if (boot_control_write(control, command) < 0) { close(fd); return 1; }
     struct timespec delay = {0, 10000000}; nanosleep(&delay, NULL);
   }
-  if (details) boot_details(control);
+  if (mode == 1) boot_details(control);
+  else if (mode == 2) boot_switch_vt3(0);
   close(fd);
   return 0;
 }
@@ -195,7 +207,7 @@ static int boot_animate(int argc, char **argv) {
   struct target target = { .fd = -1 };
   struct boot_frame frames[BOOT_FRAME_COUNT] = {{0}};
   struct boot_frame credit = {0};
-  int lock_fd = -1, tty_fd = -1, result = 1, details = 0, owns_vt = 0;
+  int lock_fd = -1, tty_fd = -1, result = 1, details = 0, fade_console = 0, owns_vt = 0;
   int control_fd = -1, directory_fd = -1, diagnostic_fd = -1;
   char parent[4096], ready_name[4096], disabled_name[4096];
   int input_fds[64]; size_t input_count = 0;
@@ -296,11 +308,12 @@ static int boot_animate(int argc, char **argv) {
   struct timespec lifetime;
   clock_gettime(CLOCK_MONOTONIC, &lifetime);
   for (unsigned tick = 0; tick < max_frames && !boot_stop; tick++) {
-    if (faccessat(directory_fd, disabled_name, F_OK, 0) == 0) { details = 1; break; }
     char request[16] = {0};
     if (pread(control_fd, request, sizeof(request)-1, 0) < 0) request[0] = 0;
+    if (!strncmp(request, "fade", 4)) { fade_console = 1; break; }
     if (!strncmp(request, "details", 7)) { details = 1; break; }
     if (!strncmp(request, "stop", 4)) break;
+    if (faccessat(directory_fd, disabled_name, F_OK, 0) == 0) { details = 1; break; }
     if (!testing) {
       struct vt_stat state;
       if (ioctl(tty_fd, VT_GETSTATE, &state) < 0 || state.v_active != 2) break;
@@ -343,19 +356,37 @@ static int boot_animate(int argc, char **argv) {
     }
     if (!testing && tick + 1 == max_frames) details = 1;
   }
+  if (fade_console && !boot_stop) {
+    for (int level = 9; level >= 0 && !boot_stop; level--) {
+      struct timespec started_at;
+      clock_gettime(CLOCK_MONOTONIC, &started_at);
+      unsigned frame_index = testing ? (unsigned)(9 - level) % BOOT_FRAME_COUNT :
+        ((uint64_t)started_at.tv_sec * 20 + started_at.tv_nsec / 50000000) % BOOT_FRAME_COUNT;
+      if (boot_paint_frame(&target, &frames[frame_index], &started_at, (unsigned)level) < 0 ||
+          boot_paint_frame(&target, &credit, &started_at, (unsigned)level) < 0) break;
+      if (!testing) {
+        long remaining = 20 - elapsed_ms(&started_at);
+        if (remaining > 0) { struct timespec delay = {0, remaining * 1000000}; nanosleep(&delay, NULL); }
+      }
+    }
+  }
   result = 0;
 out:
   for (size_t i = 0; i < input_count; i++) close(input_fds[i]);
   for (unsigned i = 0; i < BOOT_FRAME_COUNT; i++) free(frames[i].data);
   free(credit.data);
   int reveal_details = details || (!testing && result && result != 75);
-  if (tty_fd >= 0 && (reveal_details || (owns_vt && (details || result))))
+  if (tty_fd >= 0 && (reveal_details || fade_console || (owns_vt && (details || result))))
     (void)ioctl(tty_fd, KDSETMODE, KD_TEXT);
-  if (reveal_details) {
-    if (directory_fd >= 0) (void)boot_marker_at(directory_fd, disabled_name, "details");
+  if (reveal_details || fade_console) {
+    if (directory_fd >= 0)
+      (void)boot_marker_at(directory_fd, disabled_name, fade_console ? "console\n" : "details");
     if (!testing) {
-      if (diagnostic_fd >= 0) {
+      if (reveal_details && diagnostic_fd >= 0) {
         (void)ioctl(diagnostic_fd, KDSETMODE, KD_TEXT);
+        close(diagnostic_fd);
+        diagnostic_fd = -1;
+      } else if (diagnostic_fd >= 0) {
         close(diagnostic_fd);
         diagnostic_fd = -1;
       }
@@ -367,7 +398,8 @@ out:
             struct timespec delay = {0, 10000000}; nanosleep(&delay, NULL);
           }
         }
-      } else boot_details(control);
+      } else if (reveal_details) boot_details(control);
+      else boot_switch_vt3(0);
     }
   }
   if (tty_fd >= 0) close(tty_fd);
