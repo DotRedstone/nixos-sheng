@@ -37,11 +37,26 @@ static void boot_details(const char *control) {
   char path[4096];
   if (snprintf(path, sizeof(path), "%s.disabled", control) < (int)sizeof(path))
     (void)boot_control_write(path, "details\n");
-  int fd = open("/dev/tty3", O_RDWR | O_CLOEXEC);
-  if (fd >= 0) {
-    (void)ioctl(fd, KDSETMODE, KD_TEXT);
-    (void)ioctl(fd, VT_ACTIVATE, 3);
-    close(fd);
+  /* Linux change_console() ignores VT_ACTIVATE while the active VT stays in
+   * KD_GRAPHICS + VT_AUTO. Restore tty2/tty3 to KD_TEXT and close tty3 before
+   * switching so logind does not treat tty3 as busy. */
+  int tty2 = open("/dev/tty2", O_RDWR | O_CLOEXEC);
+  if (tty2 >= 0) (void)ioctl(tty2, KDSETMODE, KD_TEXT);
+  int tty3 = open("/dev/tty3", O_RDWR | O_CLOEXEC);
+  if (tty3 >= 0) {
+    (void)ioctl(tty3, KDSETMODE, KD_TEXT);
+    close(tty3);
+  }
+  int switcher = tty2 >= 0 ? tty2 : open("/dev/tty0", O_RDWR | O_CLOEXEC);
+  if (switcher >= 0) {
+    if (ioctl(switcher, VT_ACTIVATE, 3) == 0) {
+      struct vt_stat state = {0};
+      for (unsigned attempt = 0; attempt < 50; attempt++) {
+        if (ioctl(switcher, VT_GETSTATE, &state) < 0 || state.v_active == 3) break;
+        struct timespec delay = {0, 10000000}; nanosleep(&delay, NULL);
+      }
+    }
+    close(switcher);
   }
 }
 
@@ -334,21 +349,29 @@ out:
   for (size_t i = 0; i < input_count; i++) close(input_fds[i]);
   for (unsigned i = 0; i < BOOT_FRAME_COUNT; i++) free(frames[i].data);
   free(credit.data);
-  if (tty_fd >= 0) {
-    /* A normal handoff preserves graphics mode and the last frame. Only the
-     * diagnostic path returns to text; toggling here exposed fbcon mid-boot. */
-    if (owns_vt && (details || result)) (void)ioctl(tty_fd, KDSETMODE, KD_TEXT);
-    close(tty_fd);
-  }
-  if (details || (!testing && result && result != 75)) {
+  int reveal_details = details || (!testing && result && result != 75);
+  if (tty_fd >= 0 && (reveal_details || (owns_vt && (details || result))))
+    (void)ioctl(tty_fd, KDSETMODE, KD_TEXT);
+  if (reveal_details) {
     if (directory_fd >= 0) (void)boot_marker_at(directory_fd, disabled_name, "details");
     if (!testing) {
       if (diagnostic_fd >= 0) {
         (void)ioctl(diagnostic_fd, KDSETMODE, KD_TEXT);
-        (void)ioctl(diagnostic_fd, VT_ACTIVATE, 3);
+        close(diagnostic_fd);
+        diagnostic_fd = -1;
+      }
+      if (tty_fd >= 0) {
+        if (ioctl(tty_fd, VT_ACTIVATE, 3) == 0) {
+          struct vt_stat state = {0};
+          for (unsigned attempt = 0; attempt < 50; attempt++) {
+            if (ioctl(tty_fd, VT_GETSTATE, &state) < 0 || state.v_active == 3) break;
+            struct timespec delay = {0, 10000000}; nanosleep(&delay, NULL);
+          }
+        }
       } else boot_details(control);
     }
   }
+  if (tty_fd >= 0) close(tty_fd);
   if (diagnostic_fd >= 0) close(diagnostic_fd);
   if (directory_fd >= 0) { unlinkat(directory_fd, ready_name, 0); close(directory_fd); }
   if (control_fd >= 0) close(control_fd);
