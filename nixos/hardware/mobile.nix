@@ -4,9 +4,12 @@
 # Scope: System
 # ---
 
-{ config, lib, pkgs, stage2Only ? false, ... }:
+{ config, lib, pkgs, liveImage, rootPartition, stage2Only ? false, ... }:
 
 let
+  rootFilesystemUUID =
+    if liveImage then "8fe20c31-5c24-4cef-a8eb-fbdcd6c98ffa"
+    else "ee8d3593-59b1-480e-a3b6-4fefb17ee7d8";
   headlessStage1Source = pkgs.writeText "sheng-headless-stage1.rb" (
     (builtins.readFile ../patches/stage-1-headless-no-gui.rb)
     + "\n"
@@ -74,12 +77,12 @@ in
   mobile.enable = true;
 
   mobile.generatedFilesystems.rootfs = lib.mkForce {
-    name = "nixos-sheng-rootfs";
+    name = if liveImage then "sheng-live" else "nixos-sheng-rootfs";
     filesystem = "ext4";
-    label = "linux";
-    ext4.partitionID = "ee8d3593-59b1-480e-a3b6-4fefb17ee7d8";
-    location = "/rootfs.img";
-    extraPadding = 1024 * 1024 * 1024;
+    label = rootPartition;
+    ext4.partitionID = rootFilesystemUUID;
+    location = if liveImage then "/sheng-live.img" else "/rootfs.img";
+    extraPadding = (if liveImage then 256 else 1024) * 1024 * 1024;
 
     # 使用 e2fsprogs 生成带元数据校验和的 ext4，并在 fakeroot 中
     # 保留 Nix 系统属主；容量预估在 mkfs 前重新按 4 KiB 对齐。
@@ -87,7 +90,7 @@ in
     buildPhases.copyPhase = lib.mkForce ''
       bash ${../../scripts/sheng-rootfs-image.sh} create \
         "$img" "$blockSize" "${toString config.users.groups.nixbld.gid}" \
-        ee8d3593-59b1-480e-a3b6-4fefb17ee7d8
+        ${lib.escapeShellArg rootFilesystemUUID} ${lib.escapeShellArg rootPartition}
     '';
 
     # 新建镜像应当无错；不得依赖自动修复掩盖打包缺陷。
@@ -139,6 +142,9 @@ in
       else
         echo "WARNING: sheng kernel modules tree has no lib/modules directory"
       fi
+    '' + lib.optionalString liveImage ''
+      mkdir -p ./boot/sheng-live
+      cp ${config.system.build.shengLiveEfi}/* ./boot/sheng-live/
     '';
 
     additionalCommands = ''
@@ -154,7 +160,7 @@ in
   };
 
   fileSystems."/" = lib.mkForce {
-    device = "/dev/disk/by-partlabel/linux";
+    device = "/dev/disk/by-partlabel/${rootPartition}";
     fsType = "ext4";
     neededForBoot = true;
     autoResize = true;

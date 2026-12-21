@@ -38,6 +38,10 @@ The separate [graphical boot image](docs/uboot-ui-entry-preview_zh.md) starts
 the UI on normal boots when the application is installed on `linux-boot`.
 The DirectV4 image retains its text menu.
 
+An experimental GNOME Live image uses a dedicated `linux-live` partition.
+See the [build and boot guide](docs/sheng-live_zh.md) for prerequisites and
+pending device acceptance.
+
 If this project helps you, or if you simply want to see NixOS become more real
 on mobile devices, please consider giving the repository a star. It helps other
 sheng users find the port and makes the late-night boot-image archaeology feel
