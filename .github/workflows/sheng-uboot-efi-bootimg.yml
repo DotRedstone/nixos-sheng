@@ -18,6 +18,8 @@ on:
       - nixos/packages/sheng-uboot-android-direct.env
       - scripts/sheng-android-rom-config.py
       - scripts/test-sheng-android-rom-config.py
+      - nixos/packages/sheng-boot-ui.nix
+      - nixos/packages/sheng-efi-apps/**
       - nixos/patches/u-boot/**
       - .github/workflows/sheng-uboot-efi-bootimg.yml
   pull_request:
@@ -30,6 +32,8 @@ on:
       - nixos/packages/sheng-uboot-esp.h
       - nixos/packages/sheng-uboot.env
       - nixos/packages/sheng-uboot-android-direct.env
+      - nixos/packages/sheng-boot-ui.nix
+      - nixos/packages/sheng-efi-apps/**
       - scripts/sheng-android-rom-config.py
       - scripts/test-sheng-android-rom-config.py
       - nixos/patches/u-boot/**
@@ -68,6 +72,21 @@ jobs:
           test -s out/sheng-u-boot-android-direct-v4-boot_b.img
           (cd out && sha256sum sheng-u-boot-android-direct-v4-boot_b.img > sheng-u-boot-android-direct-v4-boot_b.img.sha256)
           printf '%s\n' "$GITHUB_SHA" > out/sheng-u-boot-android-direct-v4-boot_b.img.source-revision
+      - name: Build graphical UI primary-entry U-Boot image
+        run: |
+          nix build --no-update-lock-file ./nixos#shengUbootUiPreviewBootimg \
+            --out-link out/sheng-u-boot-ui-preview-boot_b.img
+          test -s out/sheng-u-boot-ui-preview-boot_b.img
+          (cd out && sha256sum sheng-u-boot-ui-preview-boot_b.img > sheng-u-boot-ui-preview-boot_b.img.sha256)
+          printf '%s\n' "$GITHUB_SHA" > out/sheng-u-boot-ui-preview-boot_b.img.source-revision
+      - name: Build Harmony graphical EFI boot UI
+        run: |
+          nix build --no-update-lock-file ./nixos#shengBootUi \
+            --out-link out/sheng-boot-ui-pkg
+          cp out/sheng-boot-ui-pkg/EFI/sheng/sheng-boot-ui.efi out/sheng-boot-ui.efi
+          test -s out/sheng-boot-ui.efi
+          (cd out && sha256sum sheng-boot-ui.efi > sheng-boot-ui.efi.sha256)
+          printf '%s\n' "$GITHUB_SHA" > out/sheng-boot-ui.efi.source-revision
       - name: Upload experimental boot image
         uses: actions/upload-artifact@v4
         with:
@@ -85,4 +104,22 @@ jobs:
             out/sheng-u-boot-android-direct-v4-boot_b.img
             out/sheng-u-boot-android-direct-v4-boot_b.img.sha256
             out/sheng-u-boot-android-direct-v4-boot_b.img.source-revision
+          if-no-files-found: error
+      - name: Upload graphical UI primary-entry U-Boot image
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-u-boot-ui-preview-boot_b-experimental
+          path: |
+            out/sheng-u-boot-ui-preview-boot_b.img
+            out/sheng-u-boot-ui-preview-boot_b.img.sha256
+            out/sheng-u-boot-ui-preview-boot_b.img.source-revision
+          if-no-files-found: error
+      - name: Upload Harmony graphical EFI boot UI
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-boot-ui-efi-experimental
+          path: |
+            out/sheng-boot-ui.efi
+            out/sheng-boot-ui.efi.sha256
+            out/sheng-boot-ui.efi.source-revision
           if-no-files-found: error

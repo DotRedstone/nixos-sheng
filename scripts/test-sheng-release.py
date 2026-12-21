@@ -109,8 +109,18 @@ esac
             command = (self.root / "published").read_text()
             self.assertIn("--verify-tag", command)
             self.assertNotIn("--target", command)
+            self.assertNotIn("--prerelease", command)
             (self.root / "published").unlink()
             self.call("git", "tag", "-d", TAG)
+
+    def test_prerelease_tag_sets_flag(self):
+        rc_tag = "v0.4.0-rc.1"
+        self.call("git", "tag", rc_tag)
+        self.call("bash", "-c", PUBLISH, RELEASE_TAG=rc_tag, GITHUB_REF=f"refs/tags/{rc_tag}")
+        command = (self.root / "published").read_text()
+        self.assertIn("--verify-tag", command)
+        self.assertIn("--prerelease", command)
+        self.call("git", "tag", "-d", rc_tag)
 
     def test_creation_is_manual_and_create_only(self):
         cmd = ("bash", "scripts/sheng-release-tag.sh", "create")

@@ -60,7 +60,7 @@ jobs:
     name: Publish Combined Release
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      contents: write
       actions: read
     steps:
       - name: Checkout
@@ -200,7 +200,7 @@ jobs:
 
       - name: Create Combined Release
         env:
-          GH_TOKEN: ${{ secrets.RELEASE_TOKEN }}
+          GH_TOKEN: ${{ secrets.RELEASE_TOKEN || secrets.GITHUB_TOKEN }}
           RELEASE_TAG: ${{ inputs.tag_name || github.ref_name }}
           RELEASE_NAME: ${{ inputs.release_name }}
           KERNEL_VERSION: ${{ steps.artifacts.outputs.kernel_version }}
@@ -209,6 +209,10 @@ jobs:
           set -euo pipefail
           test "$RELEASE_SHA" = "$GITHUB_SHA"
           bash scripts/sheng-release-tag.sh verify
-          gh release create "$RELEASE_TAG" release-upload/* --verify-tag \
+          prerelease_args=()
+          if [[ $RELEASE_TAG == *-* ]]; then
+            prerelease_args+=(--prerelease)
+          fi
+          gh release create "$RELEASE_TAG" release-upload/* --verify-tag "${prerelease_args[@]}" \
             --title "${RELEASE_NAME:-NixOS Sheng $RELEASE_TAG (kernel $KERNEL_VERSION)}" \
             --notes-file release-body.md
